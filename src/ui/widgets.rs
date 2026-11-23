@@ -1,5 +1,7 @@
 //! Piezas visuales reutilizables.
 
+use std::sync::atomic::{AtomicU8, Ordering};
+
 use ratatui::Frame;
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Margin, Rect};
@@ -8,13 +10,15 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Clear, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState};
 
 use super::theme::{self, *};
+use crate::config::SpinnerStyle;
 use crate::util;
 
 // ---------------------------------------------------------------- logo
 
 /// Fuente de 6 px de alto que se pinta en 3 filas con medios bloques.
 const GLYPHS: &[(char, [&str; 6])] = &[
-    ('*', ["..#..", "#.#.#", ".###.", ".###.", "#.#.#", "..#.."]),
+    // La marca: el cheurón `❯` (5 columnas, como el asterisco al que sustituye).
+    ('>', ["##...", ".##..", "..##.", "..##.", ".##..", "##..."]),
     ('c', ["....", "....", ".###", "#...", "#...", ".###"]),
     ('l', ["#.", "#.", "#.", "#.", "#.", ".#"]),
     ('a', [".....", ".....", ".####", "#...#", "#...#", ".####"]),
@@ -25,10 +29,10 @@ const GLYPHS: &[(char, [&str; 6])] = &[
 
 pub const LOGO_WIDTH: u16 = 40;
 
-/// Logo `✳ claunch` con degradado y un brillo que recorre las letras
+/// Logo `❯ claunch` con degradado y un brillo que recorre las letras
 /// mientras `shimmer` está en (0, 1).
 pub fn logo(buf: &mut Buffer, area: Rect, shimmer: Option<f32>) {
-    let word = "*claunch";
+    let word = ">claunch";
     let mut columns: Vec<(bool, [bool; 6])> = Vec::new();
     for (i, ch) in word.chars().enumerate() {
         let Some((_, g)) = GLYPHS.iter().find(|(c, _)| *c == ch) else { continue };
@@ -82,13 +86,64 @@ pub fn logo(buf: &mut Buffer, area: Rect, shimmer: Option<f32>) {
 
 // ---------------------------------------------------------------- textos
 
-pub const SPINNER: [&str; 6] = ["·", "✢", "✳", "✶", "✻", "✽"];
+/// Duración de cada fotograma del spinner, igual en todos los estilos.
+const SPINNER_FRAME_MS: u128 = 110;
 
-/// Spinner estilo Claude Code (ida y vuelta).
+/// Fotogramas de cada estilo de `[general] spinner`.
+fn spinner_frames(style: SpinnerStyle) -> &'static [&'static str] {
+    match style {
+        SpinnerStyle::Cuadrante => &["▖", "▘", "▝", "▗"],
+        SpinnerStyle::Braille => &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"],
+        SpinnerStyle::Pulso => &["·", "∙", "•", "●", "•", "∙"],
+        SpinnerStyle::Clasico => &["·", "✢", "✳", "✶", "✻", "✽"],
+    }
+}
+
+/// Estilo elegido en la config. Es un global porque `spinner(ms)` se llama desde
+/// muchos sitios que no tienen la config a mano; lo fija `App::new`.
+static SPINNER_STYLE: AtomicU8 = AtomicU8::new(0);
+
+const SPINNER_STYLES: [SpinnerStyle; 4] = [SpinnerStyle::Cuadrante, SpinnerStyle::Braille, SpinnerStyle::Pulso, SpinnerStyle::Clasico];
+
+pub fn set_spinner(style: SpinnerStyle) {
+    let i = SPINNER_STYLES.iter().position(|s| *s == style).unwrap_or(0);
+    SPINNER_STYLE.store(i as u8, Ordering::Relaxed);
+}
+
+fn spinner_style() -> SpinnerStyle {
+    SPINNER_STYLES.get(SPINNER_STYLE.load(Ordering::Relaxed) as usize).copied().unwrap_or_default()
+}
+
+/// Fotograma del estilo `style` a los `ms` milisegundos. Función pura: las
+/// pruebas la usan a ella y no el global, que comparten los tests en paralelo.
+pub fn spinner_at(style: SpinnerStyle, ms: u128) -> &'static str {
+    let frames = spinner_frames(style);
+    let n = frames.len() as u128;
+    let i = ms / SPINNER_FRAME_MS;
+    let i = match style {
+        // El clásico va y vuelve (como en Claude Code), sin repetir los extremos.
+        SpinnerStyle::Clasico => {
+            let i = i % (2 * n - 2);
+            if i < n { i } else { 2 * n - 2 - i }
+        }
+        _ => i % n,
+    };
+    frames[i as usize]
+}
+
+/// Spinner animado del estilo elegido en la config.
 pub fn spinner(ms: u128) -> &'static str {
-    let n = SPINNER.len() as u128;
-    let i = (ms / 110) % (2 * n - 2);
-    SPINNER[if i < n { i } else { 2 * n - 2 - i } as usize]
+    spinner_at(spinner_style(), ms)
+}
+
+/// Fotograma fijo para los «trabajando» que no se animan (conteos de la
+/// cabecera, leyenda del mapa): el tercero, el mismo que fija `snapshot`.
+pub fn spinner_icon() -> &'static str {
+    spinner_icon_at(spinner_style())
+}
+
+fn spinner_icon_at(style: SpinnerStyle) -> &'static str {
+    spinner_frames(style)[2]
 }
 
 /// Barra de progreso fina: `▰▰▰▱▱`.
@@ -100,13 +155,15 @@ pub fn progress(done: usize, total: usize, width: usize) -> Vec<Span<'static>> {
     ]
 }
 
-/// Atajos de teclado del pie: tecla resaltada + descripción tenue.
+/// Atajos de teclado del pie: tecla resaltada + descripción tenue. Los que no
+/// caben enteros no salen (nunca uno cortado a mitad).
 pub fn key_hints(hints: &[(&str, &str)], width: u16) -> Line<'static> {
     let mut spans = vec![Span::raw(" ")];
     let mut used = 1;
     for (k, label) in hints {
-        let w = util::width(k) + util::width(label) + 4;
-        if used + w > width as usize {
+        // « k » + « label  »; los dos espacios del final pueden quedar fuera.
+        let w = util::width(k) + util::width(label) + 5;
+        if used + w - 2 > width as usize {
             break;
         }
         spans.push(Span::styled(format!(" {k} "), Style::new().fg(TEXT).bg(SURFACE_HI)));
@@ -380,4 +437,76 @@ pub fn modal_frame(f: &mut Frame, rect: Rect, title: Line<'static>, color: Color
     let inner = block.inner(rect).inner(Margin::new(2, 1));
     f.render_widget(block, rect);
     inner
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui::testutil::{render, row_text};
+
+    /// Fotogramas a 0, 110, 220… ms.
+    fn frames(style: SpinnerStyle, n: u128) -> Vec<&'static str> {
+        (0..n).map(|k| spinner_at(style, k * SPINNER_FRAME_MS)).collect()
+    }
+
+    #[test]
+    fn spinners_follow_their_sequence() {
+        assert_eq!(frames(SpinnerStyle::Cuadrante, 6), ["▖", "▘", "▝", "▗", "▖", "▘"]);
+        assert_eq!(frames(SpinnerStyle::Braille, 12), ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏", "⠋", "⠙"]);
+        assert_eq!(frames(SpinnerStyle::Pulso, 8), ["·", "∙", "•", "●", "•", "∙", "·", "∙"]);
+        // El clásico va y vuelve sin repetir los extremos.
+        assert_eq!(frames(SpinnerStyle::Clasico, 12), ["·", "✢", "✳", "✶", "✻", "✽", "✻", "✶", "✳", "✢", "·", "✢"]);
+        // Dentro de un fotograma no cambia.
+        assert_eq!(spinner_at(SpinnerStyle::Cuadrante, 109), "▖");
+        assert_eq!(SpinnerStyle::default(), SpinnerStyle::Cuadrante);
+    }
+
+    #[test]
+    fn spinner_frames_are_one_column_and_the_static_icon_is_the_snapshot_frame() {
+        for style in SPINNER_STYLES {
+            for f in spinner_frames(style) {
+                assert_eq!(unicode_width::UnicodeWidthStr::width(*f), 1, "{style:?} {f}");
+            }
+            // `snapshot` fija 250 ms: el icono estático es ese mismo fotograma.
+            assert_eq!(spinner_icon_at(style), spinner_at(style, 250), "{style:?}");
+        }
+        let icons: Vec<&str> = SPINNER_STYLES.iter().map(|s| spinner_icon_at(*s)).collect();
+        assert_eq!(icons, ["▝", "⠹", "•", "✳"]);
+        assert_eq!(unicode_width::UnicodeWidthStr::width("❯"), 1);
+    }
+
+    #[test]
+    fn the_chevron_logo_fits_its_width() {
+        // Sin recortar: la última columna con tinta cae dentro de `LOGO_WIDTH`.
+        let mut buf = Buffer::empty(Rect::new(0, 0, 60, 3));
+        logo(&mut buf, Rect::new(2, 0, 58, 3), None);
+        let inked = |x: u16| (0..3).any(|y| buf[(x, y)].symbol() != " ");
+        let last = (0..60).rev().find(|&x| inked(x)).unwrap();
+        assert!(last < 2 + LOGO_WIDTH, "la «h» acaba en x = {last}");
+        // El cheurón: `▀█▄` / `  ██` / `▄█▀`, en el color de la marca.
+        let row = |y: u16| (2..7).map(|x| buf[(x, y)].symbol()).collect::<String>();
+        assert_eq!([row(0), row(1), row(2)], ["▀█▄  ", "  ██ ", "▄█▀  "]);
+        assert_eq!(buf[(3, 0)].fg, ACCENT);
+    }
+
+    #[test]
+    fn header_and_minimum_screen_carry_the_chevron() {
+        let mut app = crate::ui::demo::app();
+        // Sin el brillo del logo, que dura 1,4 s desde `App::new`.
+        app.fx = super::super::fx::Fx::new(false);
+        let buf = render(&mut app, 140, 40);
+        let mut marks = 0;
+        for y in 0..3 {
+            for x in 2..7 {
+                if buf[(x, y)].symbol() != " " {
+                    assert_eq!(buf[(x, y)].fg, ACCENT, "({x}, {y})");
+                    marks += 1;
+                }
+            }
+        }
+        assert_eq!(marks, 8);
+        // Por debajo de 64×18 solo queda la marca en texto.
+        let buf = render(&mut app, 63, 18);
+        assert!((0..18).any(|y| row_text(&buf, y).contains("❯ claunch")));
+    }
 }

@@ -2,3 +2,6 @@
 * text=auto
 # Scripts de shell para Linux: siempre LF, también en checkouts de Windows.
 *.sh text eol=lf
+# Icono del ejecutable (assets/icono.ps1): binarios, sin conversión de finales de línea.
+*.ico binary
+*.res binary

@@ -27,6 +27,13 @@ windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_System_Threading",
     "Win32_System_Console",
+    # Sesiones externas (`data/procs.rs`): procesos, su argv y carpeta, y quién retiene un archivo.
+    "Wdk_System_SystemInformation",
+    "Wdk_System_Threading",
+    "Win32_System_Kernel",
+    "Win32_System_Diagnostics_Debug",
+    "Wdk_Storage_FileSystem",
+    "Win32_System_IO",
 ] }
 
 [target.'cfg(unix)'.dependencies]

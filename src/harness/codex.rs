@@ -8,8 +8,10 @@
 //! y únicamente se deserializan las pocas que aportan datos.
 //!
 //! Los nombres de hilo (`/rename`) viven aparte, en `session_index.jsonl`:
-//! `finish` los aplica tras indexar. Los rollouts son la única fuente: no se
-//! abre ninguna base SQLite de Codex ni se sondean sus locks.
+//! `finish` los aplica tras indexar. Para el índice los rollouts son la única
+//! fuente: no se abre ninguna base SQLite de Codex. Sus locks
+//! (`thread-writer-locks/<id>.lock`) no los mira este módulo sino
+//! `data::external`, que con ellos marca las sesiones abiertas fuera de claunch.
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};

@@ -53,7 +53,8 @@ pub const INFO: Info = Info {
 };
 
 /// Carpetas de datos bajo `~/.gemini`: la del CLI y la de la aplicación/IDE.
-const DATA_DIRS: [&str; 2] = ["antigravity-cli", "antigravity"];
+/// `data::external` busca en ellas los locks de `presence/`.
+pub(crate) const DATA_DIRS: [&str; 2] = ["antigravity-cli", "antigravity"];
 const SUMMARIES: &str = "conversation_summaries.db";
 /// Cada cuánto como mucho se recalculan las conversaciones archivadas.
 const ARCHIVE_REFRESH: Duration = Duration::from_secs(30);
@@ -623,7 +624,7 @@ fn last_blob(conn: &Connection, table: &str) -> Option<Vec<u8>> {
 }
 
 /// El IDE envuelve el mensaje en `<USER_REQUEST>`: se queda con el interior.
-fn unwrap_request(s: &str) -> &str {
+pub(crate) fn unwrap_request(s: &str) -> &str {
     const OPEN: &str = "<USER_REQUEST>";
     match s.find(OPEN) {
         Some(i) => {
@@ -740,7 +741,7 @@ fn uri_to_path(uri: &str) -> Option<String> {
 
 /// Valor de un campo protobuf.
 #[derive(Clone, Copy)]
-enum Val<'a> {
+pub(crate) enum Val<'a> {
     Varint(u64),
     Bytes(&'a [u8]),
 }
@@ -808,7 +809,7 @@ impl<'a> Iterator for Fields<'a> {
 
 /// Valor del campo al que lleva la ruta de números (`[9, 4]` = campo 4 del
 /// mensaje del campo 9).
-fn pb_get<'a>(b: &'a [u8], path: &[u64]) -> Option<Val<'a>> {
+pub(crate) fn pb_get<'a>(b: &'a [u8], path: &[u64]) -> Option<Val<'a>> {
     let (first, rest) = path.split_first()?;
     for (num, v) in (Fields { b, p: 0 }) {
         if num != *first {

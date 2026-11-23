@@ -52,6 +52,50 @@ impl Target {
     }
 }
 
+/// Animación de «trabajando» (`[general] spinner`). Un valor desconocido no
+/// invalida la config: se lee como el de por defecto.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(from = "String", into = "String")]
+pub enum SpinnerStyle {
+    /// `▖ ▘ ▝ ▗`
+    #[default]
+    Cuadrante,
+    /// `⠋ ⠙ ⠹ ⠸ ⠼ ⠴ ⠦ ⠧ ⠇ ⠏`
+    Braille,
+    /// `· ∙ • ● • ∙`
+    Pulso,
+    /// `· ✢ ✳ ✶ ✻ ✽`, ida y vuelta (el de Claude Code).
+    Clasico,
+}
+
+impl SpinnerStyle {
+    pub fn id(self) -> &'static str {
+        match self {
+            SpinnerStyle::Cuadrante => "cuadrante",
+            SpinnerStyle::Braille => "braille",
+            SpinnerStyle::Pulso => "pulso",
+            SpinnerStyle::Clasico => "clasico",
+        }
+    }
+}
+
+impl From<String> for SpinnerStyle {
+    fn from(s: String) -> Self {
+        match crate::util::fold(s.trim()).as_str() {
+            "braille" => SpinnerStyle::Braille,
+            "pulso" => SpinnerStyle::Pulso,
+            "clasico" => SpinnerStyle::Clasico,
+            _ => SpinnerStyle::Cuadrante,
+        }
+    }
+}
+
+impl From<SpinnerStyle> for String {
+    fn from(s: SpinnerStyle) -> Self {
+        s.id().to_string()
+    }
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "kebab-case")]
 pub enum SetLayout {
@@ -190,8 +234,13 @@ pub struct General {
     pub scan_roots: Vec<String>,
     pub scan_depth: usize,
     pub scan_exclude: Vec<String>,
-    /// Harness de «Nueva sesión» mientras no se elija otro.
-    pub default_harness: Harness,
+    /// Harness de «Nueva sesión» mientras no se elija otro. Sin escribir (`None`)
+    /// es el primero instalado; no se escribe para que una instalación nueva no
+    /// quede atada a Claude. Las configs que ya dicen `"claude"` siguen igual.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_harness: Option<Harness>,
+    /// Animación de «trabajando» (la aplica `App::new` con `widgets::set_spinner`).
+    pub spinner: SpinnerStyle,
     /// Ejecutable de Claude y argumentos previos; vacío = `claude` del PATH.
     /// Equivale a `[harness.claude] command`, que tiene prioridad.
     pub claude_command: Vec<String>,
@@ -209,16 +258,21 @@ pub struct General {
     pub exit_after_launch: bool,
     /// Perfil de Windows Terminal del que heredar icono y colores ("" = ninguno; Windows).
     pub wt_profile: String,
+    /// Color de pestaña para todas las sesiones; "" = cada agente con el suyo.
     pub tab_color: String,
     pub animations: bool,
-    /// Barra de uso del plan de Claude en la cabecera (lee el token OAuth de
-    /// `~/.claude/.credentials.json` y consulta api.anthropic.com cada minuto).
+    /// Fila de límites de todos los agentes en la cabecera y panel `u` (ver
+    /// `docs/limites.md`: API de Claude con su token OAuth cada minuto, registros
+    /// locales, `opencode api` cada 5 min y agy solo a petición). Con `false` no
+    /// se lanza nada y la fila muestra los agentes instalados.
     pub show_usage: bool,
 }
 
-/// Color de pestaña de fábrica (el de Claude). Mientras `general.tab_color`
-/// siga así, cada harness usa el suyo.
-pub const DEFAULT_TAB_COLOR: &str = "#D97757";
+/// Valor de fábrica de `general.tab_color` hasta la 0.4. Lo escribieron la TUI y
+/// `claunch setup` en casi todas las configs y significaba «cada agente con su
+/// color»: se sigue leyendo así (sin distinguir mayúsculas) y `Config::load` lo
+/// cambia por "" para no volver a escribirlo.
+pub const LEGACY_AUTO_TAB_COLOR: &str = "#D97757";
 
 /// Carpetas donde se suelen guardar los repos. Las que no existen se ignoran.
 #[cfg(windows)]
@@ -241,7 +295,8 @@ impl Default for General {
             ]
             .map(String::from)
             .to_vec(),
-            default_harness: Harness::Claude,
+            default_harness: None,
+            spinner: SpinnerStyle::default(),
             claude_command: Vec::new(),
             git_bash: String::new(),
             terminal: Vec::new(),
@@ -250,7 +305,7 @@ impl Default for General {
             keep_shell_open: true,
             exit_after_launch: false,
             wt_profile: String::new(),
-            tab_color: DEFAULT_TAB_COLOR.into(),
+            tab_color: String::new(),
             animations: true,
             show_usage: true,
         }
@@ -270,11 +325,17 @@ pub struct HarnessCfg {
     /// Carpeta de datos del harness; vacía = la suya por defecto.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub home: String,
+    /// Modelo predeterminado de claunch para este agente (sin escribir = el del agente).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Modo de permisos predeterminado (un `Perm::value` del agente).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub permission_mode: Option<String>,
 }
 
 impl Default for HarnessCfg {
     fn default() -> Self {
-        HarnessCfg { enabled: true, command: Vec::new(), home: String::new() }
+        HarnessCfg { enabled: true, command: Vec::new(), home: String::new(), model: None, permission_mode: None }
     }
 }
 
@@ -295,16 +356,21 @@ pub struct Config {
 
 const HEADER: &str = "\
 # claunch — configuración y sets de sesiones.
-# La TUI reescribe este archivo al editar sets (se pierden comentarios propios).
+# La TUI reescribe este archivo al editar sets o guardar predeterminados con
+# Ctrl+S (se pierden comentarios propios).
 #
 # [[set]] layout: \"tabs\" | \"panes\" | \"windows\"   window: \"new\" | \"current\"
 # [[set.entry]] session: \"new\" | \"latest\" | \"<id>\"
 #   harness: \"claude\" (por defecto) | \"codex\" | \"opencode\" | \"antigravity\" | \"pi\"
 #   shell (Windows): \"git-bash\" | \"powershell\" | \"cmd\"   model: \"opus\" | \"sonnet\" | ...
 #   permission_mode: \"plan\" | \"acceptEdits\" | ... (según el harness)   fork = true   name / worktree (solo nuevas)
-# [general] default_harness: harness de «Nueva sesión»
+# [general] default_harness: agente de «Nueva sesión» (sin la clave, el primero instalado)
+#   spinner: \"cuadrante\" | \"braille\" | \"pulso\" | \"clasico\"
+#   tab_color: \"\" = cada agente con su color | \"#RRGGBB\" = el mismo para todas las pestañas
 #   terminal (Linux): [\"tmux\"] | [\"kitty\"] | [\"gnome-terminal\", \"--\"] | [] = autodetectar
 # [harness.codex] enabled = false | command = [\"codex\"] | home = \"~/.codex\"   (igual para los demás)
+#   model / permission_mode: predeterminados de claunch para ese agente, en sesiones nuevas y
+#   traspasos (no al reanudar); Ctrl+S en las opciones de una sesión nueva los guarda aquí
 
 ";
 
@@ -322,7 +388,7 @@ impl Config {
     pub fn load() -> (Config, Option<String>) {
         let p = path();
         match std::fs::read_to_string(&p) {
-            Ok(text) => match toml::from_str::<Config>(&text) {
+            Ok(text) => match Config::parse(&text) {
                 Ok(c) => (c, None),
                 Err(e) => {
                     let msg = format!("{} inválido: {}", p.display(), e.message());
@@ -336,6 +402,22 @@ impl Config {
                 crate::warn_log!("{msg}");
                 (Config::default(), Some(msg))
             }
+        }
+    }
+
+    /// Lo que hace `load` con el texto del archivo: deserializar y normalizar.
+    /// Aparte para probarlo sin la ruta real de la config.
+    fn parse(text: &str) -> Result<Config, toml::de::Error> {
+        let mut c: Config = toml::from_str(text)?;
+        c.normalize();
+        Ok(c)
+    }
+
+    /// Lleva los valores heredados de versiones anteriores a su forma actual,
+    /// para que la siguiente vez que se guarde la config ya no se escriban.
+    pub fn normalize(&mut self) {
+        if self.general.tab_color.trim().eq_ignore_ascii_case(LEGACY_AUTO_TAB_COLOR) {
+            self.general.tab_color.clear();
         }
     }
 
@@ -374,6 +456,20 @@ impl Config {
     /// Harness activos con su carpeta de datos.
     pub fn harness_sources(&self) -> Vec<(Harness, PathBuf)> {
         Harness::ALL.into_iter().filter(|h| self.harness_enabled(*h)).map(|h| (h, self.harness_home(h))).collect()
+    }
+
+    /// Modelo y permisos predeterminados de claunch para el agente
+    /// (`[harness.<id>]`); un valor vacío cuenta como no escrito. Solo se
+    /// aplican a sesiones nuevas y a traspasos: al reanudar, la sesión sigue
+    /// con lo suyo (dec §9, Q-3).
+    pub fn harness_defaults(&self, h: Harness) -> LaunchOptions {
+        let cfg = self.harness.get(&h);
+        let pick = |v: Option<&Option<String>>| v.and_then(|s| s.as_deref()).map(str::trim).filter(|s| !s.is_empty()).map(String::from);
+        LaunchOptions {
+            model: pick(cfg.map(|c| &c.model)),
+            permission_mode: pick(cfg.map(|c| &c.permission_mode)),
+            ..LaunchOptions::default()
+        }
     }
 }
 
@@ -433,7 +529,7 @@ home = "~/codex-datos"
 enabled = false
 "#;
         let c: Config = toml::from_str(text).unwrap();
-        assert_eq!(c.general.default_harness, Harness::Pi);
+        assert_eq!(c.general.default_harness, Some(Harness::Pi));
         assert_eq!(c.harness_command(Harness::Codex), ["npx", "codex"]);
         assert_eq!(c.harness_home(Harness::Codex), paths::home().join("codex-datos"));
         assert!(!c.harness_enabled(Harness::Opencode));
@@ -452,11 +548,38 @@ enabled = false
     fn old_config_without_harness_still_loads() {
         let text = "[[set]]\nname = \"x\"\n[[set.entry]]\nrepo = 'c:\\r\\app'\nsession = \"new\"\nmodel = \"opus\"\n";
         let c: Config = toml::from_str(text).unwrap();
+        // Una entrada sin agente sigue siendo de Claude (no cambia de significado)…
         assert_eq!(c.sets[0].entries[0].harness, Harness::Claude);
-        assert_eq!(c.general.default_harness, Harness::Claude);
+        // …pero sin `default_harness` la «Nueva sesión» es la del primero instalado.
+        assert_eq!(c.general.default_harness, None);
         assert!(c.harness.is_empty());
         // Sin tablas de harness, la config guardada no gana secciones nuevas.
         assert!(!toml::to_string_pretty(&c).unwrap().contains("[harness"));
+    }
+
+    #[test]
+    fn default_harness_is_only_written_when_chosen() {
+        let fresh = toml::to_string_pretty(&Config::default()).unwrap();
+        assert!(!fresh.contains("default_harness"), "{fresh}");
+        // Lo que escribió la 0.4 al guardar se conserva tal cual.
+        let c: Config = toml::from_str("[general]\ndefault_harness = \"claude\"\n").unwrap();
+        assert_eq!(c.general.default_harness, Some(Harness::Claude));
+        assert!(toml::to_string_pretty(&c).unwrap().contains("default_harness = \"claude\""));
+    }
+
+    #[test]
+    fn legacy_tab_color_means_automatic_and_is_not_written_again() {
+        assert_eq!(Config::default().general.tab_color, "");
+        // Por `parse`, el camino de `Config::load`: si dejara de normalizar, esto fallaría.
+        for legacy in ["#D97757", "#d97757", " #D97757 "] {
+            let c = Config::parse(&format!("[general]\ntab_color = \"{legacy}\"\n")).unwrap();
+            assert_eq!(c.general.tab_color, "", "{legacy}");
+            assert!(toml::to_string_pretty(&c).unwrap().contains("tab_color = \"\""));
+        }
+        // Un color propio no se toca.
+        let c = Config::parse("[general]\ntab_color = \"#123456\"\n").unwrap();
+        assert_eq!(c.general.tab_color, "#123456");
+        assert!(Config::parse("[general]\ntab_color = 3\n").is_err());
     }
 
     #[test]
@@ -465,5 +588,37 @@ enabled = false
         assert_eq!(c.general.scan_depth, 2);
         assert!(c.general.keep_shell_open);
         assert!(c.sets.is_empty());
+    }
+
+    #[test]
+    fn spinner_key_is_lenient_and_roundtrips() {
+        // Sin la clave (configs de la 0.4): el de por defecto.
+        assert_eq!(Config::default().general.spinner, SpinnerStyle::Cuadrante);
+        for (text, style) in [("braille", SpinnerStyle::Braille), ("Pulso", SpinnerStyle::Pulso), ("clásico", SpinnerStyle::Clasico)] {
+            let c: Config = toml::from_str(&format!("[general]\nspinner = \"{text}\"\n")).unwrap();
+            assert_eq!(c.general.spinner, style, "{text}");
+            let back: Config = toml::from_str(&toml::to_string_pretty(&c).unwrap()).unwrap();
+            assert_eq!(back.general.spinner, style);
+        }
+        // Un valor desconocido no invalida la config.
+        let c: Config = toml::from_str("[general]\nspinner = \"estrellitas\"\nscan_depth = 3\n").unwrap();
+        assert_eq!((c.general.spinner, c.general.scan_depth), (SpinnerStyle::Cuadrante, 3));
+        assert!(toml::to_string_pretty(&Config::default()).unwrap().contains("spinner = \"cuadrante\""));
+    }
+
+    #[test]
+    fn harness_defaults_are_optional_and_not_written_when_empty() {
+        let text = "[harness.codex]\nmodel = \"gpt-5.6\"\npermission_mode = \"auto\"\n\n[harness.pi]\nmodel = \"  \"\n";
+        let c: Config = toml::from_str(text).unwrap();
+        let codex = c.harness_defaults(Harness::Codex);
+        assert_eq!((codex.model.as_deref(), codex.permission_mode.as_deref()), (Some("gpt-5.6"), Some("auto")));
+        // En blanco o sin tabla: sin predeterminado.
+        assert_eq!(c.harness_defaults(Harness::Pi), LaunchOptions::default());
+        assert_eq!(c.harness_defaults(Harness::Claude), LaunchOptions::default());
+        // Sin valores no se escriben las claves.
+        let empty = toml::to_string_pretty(&Config { harness: [(Harness::Opencode, HarnessCfg::default())].into(), ..Default::default() }).unwrap();
+        assert!(!empty.contains("model") && !empty.contains("permission_mode"), "{empty}");
+        let again: Config = toml::from_str(&format!("{HEADER}{}", toml::to_string_pretty(&c).unwrap())).unwrap();
+        assert_eq!(again, c);
     }
 }

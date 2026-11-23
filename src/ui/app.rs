@@ -11,10 +11,13 @@ use ratatui::layout::Rect;
 use tachyonfx::Motion;
 
 use super::fx::Fx;
+use super::handoff_view::{HandoffModal, HandoffState};
+use super::limits_view::UsagePanel;
 use super::widgets::{ListState, TextInput};
 use crate::config::{Config, LaunchOptions, SessionRef, SessionSet, SetEntry, SetLayout, SetWindow, Shell, Target};
 use crate::data::graph::{self, Graph};
-use crate::data::{Aliases, Catalog, LiveSession, UsageState, WorkerCmd};
+use crate::data::prompt_index::PromptIndex;
+use crate::data::{Aliases, Catalog, LiveSession, Session, WorkerCmd};
 use crate::claude_settings::{self, BypassStatus};
 use crate::harness::{Harness, ModelInput};
 use crate::launch::{Env, LaunchItem, Mode, Placement};
@@ -194,7 +197,10 @@ impl Field {
 pub enum OptPurpose {
     /// `existing`: id de la sesión que se reanuda o bifurca; `file`, su archivo.
     Launch { cwd: PathBuf, label: String, title: String, existing: Option<String>, file: Option<PathBuf> },
-    Entry { ctx: PickCtx, repo: String, cwd: Option<String>, session: SessionRef },
+    /// `own`: opciones que la entrada ya tenía escritas al abrir el modal; un
+    /// modelo o unos permisos propios no se quitan aunque coincidan con el
+    /// predeterminado del agente (el set no cambia de significado).
+    Entry { ctx: PickCtx, repo: String, cwd: Option<String>, session: SessionRef, own: LaunchOptions },
 }
 
 pub struct OptionsModal {
@@ -205,11 +211,35 @@ pub struct OptionsModal {
     pub focus: usize,
     /// Harness de la sesión: el suyo si ya existe; si es nueva, el del campo «Agente».
     pub harness: Harness,
+    /// Predeterminados de claunch del agente del modal (`[harness.<id>]`), solo
+    /// si el modal es de una sesión nueva: al reanudar no se aplican (dec §9,
+    /// Q-3) y `Ctrl+S` no se ofrece. `Some` vacío = el agente no tiene.
+    pub defaults: Option<LaunchOptions>,
+}
+
+/// Rellena con los predeterminados lo que `o` deja en blanco (modelo y permisos).
+fn with_defaults(mut o: LaunchOptions, d: &LaunchOptions) -> LaunchOptions {
+    let blank = |v: &Option<String>| v.as_deref().is_none_or(|s| s.trim().is_empty());
+    if blank(&o.model) {
+        o.model = d.model.clone();
+    }
+    if blank(&o.permission_mode) {
+        o.permission_mode = d.permission_mode.clone();
+    }
+    o
 }
 
 impl OptionsModal {
     pub fn field(&self, id: FieldId) -> Option<&Field> {
         self.fields.iter().find(|f| f.id == id)
+    }
+    /// Opciones con las que se lanzaría: en una sesión nueva, lo que quede en
+    /// blanco sigue al predeterminado del agente.
+    pub fn launch_options(&self) -> LaunchOptions {
+        match &self.defaults {
+            Some(d) => with_defaults(self.options(), d),
+            None => self.options(),
+        }
     }
     fn get(&self, id: FieldId) -> Option<String> {
         self.field(id).map(Field::value).filter(|v| !v.is_empty())
@@ -237,7 +267,7 @@ impl OptionsModal {
     }
     /// Vista previa del comando (`claude …`, `codex …`).
     pub fn preview(&self) -> String {
-        let opts = self.options();
+        let opts = self.launch_options();
         let (mode, file) = match &self.purpose {
             OptPurpose::Launch { existing: Some(id), file, .. } => {
                 (if opts.fork { Mode::Fork(id.clone()) } else { Mode::Resume(id.clone()) }, file.as_deref())
@@ -284,6 +314,8 @@ pub struct Planned {
     pub fixed_title: bool,
     pub mode: Mode,
     pub opts: LaunchOptions,
+    /// Primer prompt que el agente envía solo (sesión nueva nacida de un traspaso).
+    pub first_prompt: Option<crate::handoff::FirstPrompt>,
 }
 
 pub struct LaunchRequest {
@@ -312,16 +344,22 @@ pub struct GuardModal {
 pub enum GuardChoice {
     Fork,
     OpenAnyway,
+    /// «Continuar en…»: sesión nueva (de otro agente o del mismo) con el historial.
+    Continue,
     Cancel,
 }
 
 impl GuardModal {
-    /// Opciones que se ofrecen, en orden.
+    /// Opciones que se ofrecen, en orden. «Continuar en…» solo cuando se pide
+    /// una única sesión (no al abrir un set, dec §8); se deduce de la petición
+    /// para no añadir campos que tendría que rellenar quien abre la guarda.
     pub fn choices(&self) -> &'static [GuardChoice] {
-        if self.can_fork {
-            &[GuardChoice::Fork, GuardChoice::OpenAnyway, GuardChoice::Cancel]
-        } else {
-            &[GuardChoice::OpenAnyway, GuardChoice::Cancel]
+        let single = self.request.items.len() == 1 && !matches!(self.request.placement, Placement::Set(..));
+        match (self.can_fork, single) {
+            (true, true) => &[GuardChoice::Fork, GuardChoice::OpenAnyway, GuardChoice::Continue, GuardChoice::Cancel],
+            (true, false) => &[GuardChoice::Fork, GuardChoice::OpenAnyway, GuardChoice::Cancel],
+            (false, true) => &[GuardChoice::OpenAnyway, GuardChoice::Continue, GuardChoice::Cancel],
+            (false, false) => &[GuardChoice::OpenAnyway, GuardChoice::Cancel],
         }
     }
 }
@@ -345,6 +383,10 @@ pub enum Modal {
     Guard(GuardModal),
     Confirm(ConfirmModal),
     Help,
+    /// Panel de límites de todos los agentes (tecla `u`).
+    Usage(UsagePanel),
+    /// «Continuar en…» (tecla `c`).
+    Handoff(HandoffModal),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -387,8 +429,9 @@ pub struct App {
     pub catalog: Arc<Catalog>,
     pub live: Arc<HashMap<String, LiveSession>>,
     pub aliases: Arc<Aliases>,
-    /// Uso del plan de Claude (barra de la cabecera).
-    pub usage: UsageState,
+    /// Límites de uso de cada agente (fila de la cabecera y panel `u`); el
+    /// que aún no ha llegado se está consultando.
+    pub limits: std::collections::BTreeMap<Harness, crate::data::limits::AgentState>,
     graph_cache: Option<GraphCache>,
     pub progress: Option<(usize, usize)>,
     pub loaded: bool,
@@ -419,20 +462,45 @@ pub struct App {
     demo_epoch: u64,
     /// Si es `Some`, los lanzamientos se registran aquí en vez de ejecutarse (tests).
     pub dry_run: Option<Vec<(Vec<LaunchItem>, Placement, bool)>>,
+    /// Traspasos en curso («Continuar en…»).
+    pub handoff: HandoffState,
+    /// Prompts del usuario de cada sesión: el filtro `/` busca también en ellos
+    /// (lo manda el hilo de `data::prompt_index`).
+    pub prompts: Arc<PromptIndex>,
+    prompt_memo: std::cell::RefCell<PromptMemo>,
+}
+
+/// Qué palabras del filtro están en los prompts de cada sesión. Las filas se
+/// recalculan en cada fotograma y en cada tecla, y buscar cada vez en megas de
+/// texto se notaría: vale mientras no cambien el filtro, el catálogo ni el
+/// índice. Los `Weak` impiden que un catálogo nuevo ocupe la dirección del
+/// anterior y se confunda con él.
+#[derive(Default)]
+struct PromptMemo {
+    words: Vec<String>,
+    catalog: std::sync::Weak<Catalog>,
+    index: std::sync::Weak<PromptIndex>,
+    /// Por sesión del catálogo, máscara de las palabras (las 64 primeras) que están en sus prompts.
+    found: HashMap<usize, u64>,
 }
 
 impl App {
     pub fn new(cfg: Config, cfg_error: Option<String>, worker: Option<Sender<WorkerCmd>>) -> App {
         let env = Env::resolve(&cfg).map_err(|e| format!("{e:#}"));
         let animations = cfg.general.animations && std::env::var_os("CLAUNCH_NO_ANIM").is_none();
+        // Aquí y no al dibujar: así lo heredan también `snapshot` y la demo.
+        super::widgets::set_spinner(cfg.general.spinner);
         let mut app = App {
             env,
-            new_harness: cfg.general.default_harness,
+            // Sin elegir, Claude: si no está instalado, `new_session_harness` cae al
+            // primero que sí (y Claude es el primero de `Harness::ALL`), así que
+            // equivale a «el primero instalado» sin mirar aquí el `Env` real.
+            new_harness: cfg.general.default_harness.unwrap_or_default(),
             cfg_error,
             catalog: Arc::new(Catalog::default()),
             live: Arc::new(HashMap::new()),
             aliases: Arc::new(Aliases::new()),
-            usage: if cfg.general.show_usage { UsageState::Loading } else { UsageState::Disabled },
+            limits: Default::default(),
             graph_cache: None,
             progress: None,
             loaded: false,
@@ -463,6 +531,9 @@ impl App {
             demo: false,
             demo_epoch: 0,
             dry_run: None,
+            handoff: HandoffState::default(),
+            prompts: Arc::new(PromptIndex::default()),
+            prompt_memo: Default::default(),
             cfg,
         };
         if let Some(e) = app.cfg_error.clone() {
@@ -500,7 +571,7 @@ impl App {
         self.fx.toast = true;
     }
 
-    fn save_config(&mut self) -> bool {
+    pub(crate) fn save_config(&mut self) -> bool {
         if self.read_only {
             return true;
         }
@@ -547,7 +618,7 @@ impl App {
         self.cfg.sets.get(i).map(|s| s.name.clone()).unwrap_or_default()
     }
 
-    fn default_shell(&self) -> Shell {
+    pub(crate) fn default_shell(&self) -> Shell {
         self.cfg.general.default_shell
     }
 
@@ -564,9 +635,10 @@ impl App {
     }
 
     /// Palabra con la que el filtro encuentra las sesiones de un harness
-    /// («codex» deja solo las suyas). Con un solo harness no aporta nada.
+    /// («codex» deja solo las suyas). Va siempre, también con un solo agente:
+    /// la etiqueta sale en cada fila y el filtro debe encontrar lo que se ve.
     fn harness_word(&self, h: Harness) -> &'static str {
-        if self.catalog.mixed() { h.tag() } else { "" }
+        h.tag()
     }
 
     /// Pasa al agente siguiente (o anterior) para «Nueva sesión».
@@ -578,10 +650,16 @@ impl App {
     }
 
     /// Color de pestaña por defecto para un harness: el de `general.tab_color`
-    /// si el usuario lo cambió; si no, el del harness.
+    /// si el usuario puso uno; si no, el del harness. El coral heredado de la
+    /// 0.4 también cuenta como automático aunque la config no pasara por
+    /// `Config::normalize` (p. ej. una `Config` montada a mano).
     pub fn tab_color(&self, h: Harness) -> String {
-        let general = &self.cfg.general.tab_color;
-        if general.eq_ignore_ascii_case(crate::config::DEFAULT_TAB_COLOR) { h.info().color.to_string() } else { general.clone() }
+        let general = self.cfg.general.tab_color.trim();
+        if general.is_empty() || general.eq_ignore_ascii_case(crate::config::LEGACY_AUTO_TAB_COLOR) {
+            h.info().color.to_string()
+        } else {
+            general.to_string()
+        }
     }
 
     /// Harness con el que se abrirá una entrada de set: el de su sesión si es
@@ -609,7 +687,10 @@ impl App {
             .collect()
     }
 
+    /// Sesiones de Recientes. Con filtro, una sesión entra si cada palabra está
+    /// en lo que muestra su fila o en sus prompts (dec §5).
     pub fn recent_rows(&self, filter: &str) -> Vec<usize> {
+        let words = util::filter_words(filter);
         let mut out = Vec::new();
         for (i, s) in self.catalog.sessions.iter().enumerate() {
             if out.len() >= RECENTS {
@@ -617,11 +698,96 @@ impl App {
             }
             let repo = self.catalog.repo(&s.repo_key).map(|r| r.name.as_str()).unwrap_or("");
             let hay = format!("{} {} {} {}", s.meta.title(), repo, s.meta.git_branch.as_deref().unwrap_or(""), self.harness_word(s.meta.harness));
-            if filter.is_empty() || util::matches(filter, &hay) {
+            if words.is_empty() || self.row_matches(i, &words, &hay) {
                 out.push(i);
             }
         }
         out
+    }
+
+    /// Cada palabra (ya plegada) está en el texto de la fila o en los prompts
+    /// de la sesión `i`; así «codex postgres» encuentra la sesión de Codex que
+    /// pidió algo de Postgres aunque su título no lo diga.
+    fn row_matches(&self, i: usize, words: &[String], hay: &str) -> bool {
+        let hay = util::fold(hay);
+        let missing: Vec<usize> = (0..words.len()).filter(|&k| !hay.contains(words[k].as_str())).collect();
+        if missing.is_empty() {
+            return true;
+        }
+        let hits = self.prompt_hits(i, words);
+        let s = &self.catalog.sessions[i];
+        missing.iter().all(|&k| match k {
+            0..64 => hits & (1 << k) != 0,
+            _ => self.prompts.text(s.meta.harness, &s.meta.id).is_some_and(|t| t.contains(words[k].as_str())),
+        })
+    }
+
+    /// Máscara de las palabras (las 64 primeras) que están en los prompts de la sesión `i`.
+    fn prompt_hits(&self, i: usize, words: &[String]) -> u64 {
+        let mut memo = self.prompt_memo.borrow_mut();
+        let current = memo.words == words
+            && std::ptr::eq(memo.catalog.as_ptr(), Arc::as_ptr(&self.catalog))
+            && std::ptr::eq(memo.index.as_ptr(), Arc::as_ptr(&self.prompts));
+        if !current {
+            *memo = PromptMemo {
+                words: words.to_vec(),
+                catalog: Arc::downgrade(&self.catalog),
+                index: Arc::downgrade(&self.prompts),
+                found: HashMap::new(),
+            };
+        }
+        *memo.found.entry(i).or_insert_with(|| {
+            let s = &self.catalog.sessions[i];
+            let Some(text) = self.prompts.text(s.meta.harness, &s.meta.id) else { return 0 };
+            words.iter().take(64).enumerate().filter(|(_, w)| text.contains(w.as_str())).fold(0, |m, (k, _)| m | 1 << k)
+        })
+    }
+
+    /// Primera palabra del filtro (ya plegada) que la fila de `s` no enseña: si
+    /// la fila está en la lista, casó por un prompt. `None` sin filtro o si la
+    /// fila ya lo dice todo.
+    pub fn hidden_word(&self, s: &Session, filter: &str) -> Option<String> {
+        let repo = self.catalog.repo(&s.repo_key).map(|r| r.name.as_str()).unwrap_or("");
+        let shown = util::fold(&format!(
+            "{} {} {} {} {}",
+            s.meta.title(),
+            repo,
+            s.meta.git_branch.as_deref().unwrap_or(""),
+            s.subpath.as_deref().unwrap_or(""),
+            self.harness_word(s.meta.harness)
+        ));
+        util::filter_words(filter).into_iter().find(|w| !shown.contains(w.as_str()))
+    }
+
+    /// Si la fila de `s` casa con el filtro solo gracias a sus prompts, el
+    /// trozo del prompt con la primera palabra que la fila no muestra (como
+    /// mucho `max` columnas), con sus mayúsculas y tildes. `None` sin filtro o
+    /// si la fila ya lo dice todo.
+    pub fn prompt_excerpt(&self, s: &Session, filter: &str, max: usize) -> Option<String> {
+        let word = self.hidden_word(s, filter)?;
+        let len = word.chars().count();
+        // Plegar casi nunca cambia el número de caracteres; si lo cambia, las
+        // posiciones del texto plegado no valen en el original.
+        let same_length = |a: &str, b: &str| a.chars().count() == b.chars().count();
+        // El primer y el último prompt están en el índice general.
+        for p in [s.meta.last_prompt.as_deref(), s.meta.first_prompt.as_deref()].into_iter().flatten() {
+            let folded = util::fold(p);
+            if let Some(at) = folded.find(word.as_str())
+                && same_length(&folded, p)
+            {
+                return Some(util::excerpt(p, folded[..at].chars().count(), len, max));
+            }
+        }
+        // Si no, el índice de prompts: se busca en el texto plegado y se enseña
+        // la misma línea del original (plegar no toca los saltos de línea).
+        let text = self.prompts.text(s.meta.harness, &s.meta.id)?;
+        let at = text.find(word.as_str())?;
+        let start = text[..at].rfind('\n').map_or(0, |n| n + 1);
+        let end = text[at..].find('\n').map_or(text.len(), |n| at + n);
+        let line = &text[start..end];
+        let nth = text[..start].matches('\n').count();
+        let original = self.prompts.original(s.meta.harness, &s.meta.id).and_then(|o| o.split('\n').nth(nth)).filter(|o| same_length(o, line));
+        Some(util::excerpt(original.unwrap_or(line), text[start..at].chars().count(), len, max))
     }
 
     pub fn set_rows(&self, filter: &str) -> Vec<Option<usize>> {
@@ -635,7 +801,10 @@ impl App {
         v
     }
 
+    /// Filas de la pantalla de un repo. El filtro busca en sus sesiones, también
+    /// en los prompts (solo las de este repo: no hay búsqueda global).
     pub fn session_rows(&self, key: &str, filter: &str, pick: bool) -> Vec<SessRow> {
+        let words = util::filter_words(filter);
         let mut v = vec![SessRow::New];
         if pick {
             v.push(SessRow::Latest);
@@ -651,7 +820,7 @@ impl App {
                     s.subpath.as_deref().unwrap_or(""),
                     self.harness_word(s.meta.harness)
                 );
-                if filter.is_empty() || util::matches(filter, &hay) {
+                if words.is_empty() || self.row_matches(i, &words, &hay) {
                     v.push(SessRow::Session(i));
                 }
             }
@@ -755,6 +924,7 @@ impl App {
             self.last_poll = now;
             self.poll_batches();
         }
+        self.poll_handoff();
         // Demo: renueva los datos para que los mensajes «en vivo» sigan frescos.
         if self.demo {
             let epoch = self.started.elapsed().as_secs() / 30;
@@ -936,6 +1106,12 @@ impl App {
             KeyCode::Char('n') => self.new_set(),
             KeyCode::Char('m') => self.open_map(),
             KeyCode::Char('B') => self.ask_bypass(),
+            KeyCode::Char('u') if !key.modifiers.contains(KeyModifiers::CONTROL) => self.open_limits_panel(),
+            KeyCode::Char('c') if focus == Panel::Recents => {
+                if let Some(&i) = self.recent_rows(&filter).get(self.home.recents.idx) {
+                    self.open_handoff(i);
+                }
+            }
             KeyCode::Char('e') if focus == Panel::Sets => {
                 if let Some(i) = self.selected_set() {
                     self.push(Screen::SetEditor { set: i, row: 0, name: TextInput::new(&self.cfg.sets[i].name) });
@@ -1017,7 +1193,7 @@ impl App {
         self.fx.screen = Some(Motion::RightToLeft);
     }
 
-    fn open_modal(&mut self, m: Modal) {
+    pub(crate) fn open_modal(&mut self, m: Modal) {
         self.modal = Some(m);
         self.fx.modal = true;
     }
@@ -1031,6 +1207,7 @@ impl App {
         if self.dry_run.is_none() {
             self.env = Env::resolve(&self.cfg).map_err(|e| format!("{e:#}"));
         }
+        self.limits_follow_installed();
         if let Some(w) = &self.worker
             && w.send(WorkerCmd::Refresh).is_ok() {
                 self.toast(ToastKind::Info, "Reescaneando repos y sesiones…");
@@ -1077,6 +1254,12 @@ impl App {
             // Agente de «Nueva sesión».
             KeyCode::Tab => self.cycle_new_harness(1),
             KeyCode::BackTab => self.cycle_new_harness(-1),
+            KeyCode::Char('u') if !key.modifiers.contains(KeyModifiers::CONTROL) => self.open_limits_panel(),
+            KeyCode::Char('c') if pick.is_none() => {
+                if let Some(SessRow::Session(i)) = rows.get(list.idx).copied() {
+                    self.open_handoff(i);
+                }
+            }
             KeyCode::Up | KeyCode::Char('k') => list.step(-1, &keys),
             KeyCode::Down | KeyCode::Char('j') => list.step(1, &keys),
             KeyCode::PageUp => list.step(-8, &keys),
@@ -1131,6 +1314,13 @@ impl App {
                 *window = (*window + 1) % MAP_WINDOWS.len();
                 self.graph_cache = None;
             }
+            KeyCode::Char('u') if !key.modifiers.contains(KeyModifiers::CONTROL) => self.open_limits_panel(),
+            KeyCode::Char('c') => {
+                let id = cur.and_then(|i| g.nodes[i].session_id.clone());
+                if let Some(si) = id.as_deref().and_then(|id| self.catalog.by_id.get(id).copied()) {
+                    self.open_handoff(si);
+                }
+            }
             KeyCode::Enter => {
                 let id = cur.and_then(|i| g.nodes[i].session_id.clone());
                 match id.as_deref().and_then(|id| self.catalog.by_id.get(id).copied()) {
@@ -1169,6 +1359,7 @@ impl App {
             KeyCode::Esc if !filter.text().is_empty() => filter.clear(),
             KeyCode::Esc | KeyCode::Backspace | KeyCode::Left => return false,
             KeyCode::Char('/') => filter.editing = true,
+            KeyCode::Char('u') if !key.modifiers.contains(KeyModifiers::CONTROL) => self.open_limits_panel(),
             KeyCode::Up | KeyCode::Char('k') => list.step(-1, &keys),
             KeyCode::Down | KeyCode::Char('j') => list.step(1, &keys),
             KeyCode::PageUp => list.step(-8, &keys),
@@ -1214,6 +1405,7 @@ impl App {
             KeyCode::Up | KeyCode::BackTab | KeyCode::Char('k') => *row = row.saturating_sub(1),
             KeyCode::Down | KeyCode::Tab | KeyCode::Char('j') => *row = (*row + 1).min(rows.len() - 1),
             KeyCode::Char('?') => self.open_modal(Modal::Help),
+            KeyCode::Char('u') if !key.modifiers.contains(KeyModifiers::CONTROL) => self.open_limits_panel(),
             KeyCode::Char('a') => self.start_pick(set, None),
             KeyCode::Left | KeyCode::Right | KeyCode::Char(' ') | KeyCode::Enter
                 if matches!(current, EdRow::Layout | EdRow::Window) =>
@@ -1337,6 +1529,10 @@ impl App {
         existing: Option<&SetEntry>,
     ) -> OptionsModal {
         let o = existing.map(|e| e.options.clone()).unwrap_or_default();
+        // Una entrada «Nueva sesión» sin modelo o permisos propios sigue a los
+        // predeterminados del agente: el modal los enseña como valor inicial.
+        let defaults = (session == SessionRef::New).then(|| self.cfg.harness_defaults(harness));
+        let shown = defaults.as_ref().map_or_else(|| o.clone(), |d| with_defaults(o.clone(), d));
         let mut fields = vec![Field::text(FieldId::Title, "Título", existing.and_then(|e| e.title.as_deref()).unwrap_or(""), &default_title)];
         if cfg!(windows) {
             fields.push(shell_field(o.shell.unwrap_or(self.default_shell())));
@@ -1346,7 +1542,7 @@ impl App {
             && let Some(f) = self.harness_field(harness) {
                 fields.push(f);
             }
-        fields.extend(harness_fields(harness, session != SessionRef::New, &o));
+        fields.extend(harness_fields(harness, session != SessionRef::New, &shown, defaults.as_ref()));
         fields.push(color_field(&existing.and_then(|e| e.tab_color.clone()).unwrap_or_else(|| self.tab_color(harness))));
         let what = match &session {
             SessionRef::New => "Nueva sesión".to_string(),
@@ -1356,10 +1552,11 @@ impl App {
         OptionsModal {
             heading: format!("{} · {}", if ctx.replace.is_some() { "Editar entrada" } else { "Añadir al set" }, util::truncate(&what, 36)),
             sub: paths::display(Path::new(cwd.as_deref().unwrap_or(&repo))),
-            purpose: OptPurpose::Entry { ctx, repo, cwd, session },
+            purpose: OptPurpose::Entry { ctx, repo, cwd, session, own: o },
             fields,
             focus: 0,
             harness,
+            defaults,
         }
     }
 
@@ -1380,14 +1577,24 @@ impl App {
     fn set_modal_harness(&self, m: &mut OptionsModal, h: Harness) {
         let old_color = self.tab_color(m.harness);
         m.harness = h;
-        let existing = match &m.purpose {
+        let existing = match &mut m.purpose {
             OptPurpose::Launch { existing, .. } => existing.is_some(),
-            OptPurpose::Entry { session, .. } => *session != SessionRef::New,
+            OptPurpose::Entry { session, own, .. } => {
+                // Lo que la entrada tenía era para el agente anterior: los campos
+                // vuelven a los predeterminados del nuevo y la entrada los sigue.
+                *own = LaunchOptions::default();
+                *session != SessionRef::New
+            }
         };
         let old: Vec<Field> = std::mem::take(&mut m.fields);
         let typed: HashMap<FieldId, String> =
             old.iter().filter(|f| matches!(f.id, FieldId::Name | FieldId::Worktree)).map(|f| (f.id, f.value())).collect();
-        let mut fresh = harness_fields(h, existing, &LaunchOptions::default());
+        // Modelo y permisos empiezan en los predeterminados del agente nuevo.
+        if m.defaults.is_some() {
+            m.defaults = Some(self.cfg.harness_defaults(h));
+        }
+        let start = m.defaults.clone().unwrap_or_default();
+        let mut fresh = harness_fields(h, existing, &start, m.defaults.as_ref());
         for f in &mut fresh {
             if let (Some(v), FieldKind::Text { input, .. }) = (typed.get(&f.id), &mut f.kind) {
                 *input = TextInput::new(v);
@@ -1449,7 +1656,10 @@ impl App {
             && let Some(a) = self.harness_field(harness) {
                 f.push(a);
             }
-        f.extend(harness_fields(harness, existing, &LaunchOptions::default()));
+        // Una sesión nueva empieza con los predeterminados del agente; al
+        // reanudar, en blanco: la sesión sigue con lo suyo.
+        let defaults = (!existing).then(|| self.cfg.harness_defaults(harness));
+        f.extend(harness_fields(harness, existing, &defaults.clone().unwrap_or_default(), defaults.as_ref()));
         f
     }
 
@@ -1470,6 +1680,7 @@ impl App {
             fields: self.launch_fields(harness, true),
             focus: 0,
             harness,
+            defaults: None,
         };
         self.open_modal(Modal::Options(modal));
     }
@@ -1490,6 +1701,7 @@ impl App {
             fields: self.launch_fields(harness, false),
             focus: 0,
             harness,
+            defaults: Some(self.cfg.harness_defaults(harness)),
         };
         self.open_modal(Modal::Options(modal));
     }
@@ -1502,6 +1714,8 @@ impl App {
             Modal::Options(m) => self.options_key(m, key),
             Modal::Guard(m) => self.guard_key(m, key),
             Modal::Confirm(m) => self.confirm_key(m, key),
+            Modal::Usage(m) => self.limits_panel_key(m, key),
+            Modal::Handoff(m) => self.handoff_key(m, key),
         }
     }
 
@@ -1514,6 +1728,8 @@ impl App {
                 self.submit_options(m);
                 return;
             }
+            // Con Ctrl: las letras sueltas van al campo de texto (dec §8).
+            KeyCode::Char('s') if key.modifiers.contains(KeyModifiers::CONTROL) => self.save_defaults(&mut m),
             KeyCode::Up | KeyCode::BackTab => m.focus = (m.focus + n - 1) % n,
             KeyCode::Down | KeyCode::Tab => m.focus = (m.focus + 1) % n,
             KeyCode::Left | KeyCode::Right | KeyCode::Char(' ') if !is_text => {
@@ -1536,8 +1752,77 @@ impl App {
         self.modal = Some(Modal::Options(m));
     }
 
+    /// `Ctrl+S`: guarda el modelo y los permisos del modal como predeterminados
+    /// del agente en `[harness.<id>]` (un campo en blanco los borra). Solo en el
+    /// modal de una sesión nueva, que es donde se aplican y donde los campos
+    /// empiezan en ellos: en el de una sesión que se reanuda los campos están
+    /// en blanco y guardar los borraría sin querer.
+    fn save_defaults(&mut self, m: &mut OptionsModal) {
+        if m.defaults.is_none() {
+            self.toast(ToastKind::Info, "Los predeterminados se guardan desde las opciones de una sesión nueva");
+            return;
+        }
+        if self.cfg_error.is_some() {
+            self.toast(ToastKind::Warn, "config.toml inválido: no se guardan cambios hasta corregirlo");
+            return;
+        }
+        let h = m.harness;
+        let before = self.cfg.harness.get(&h).cloned();
+        let entry = self.cfg.harness.entry(h).or_default();
+        // Un campo que el agente no tiene no toca lo que se escribió a mano.
+        if m.field(FieldId::Model).is_some() {
+            entry.model = m.get(FieldId::Model);
+        }
+        if m.field(FieldId::Permission).is_some() {
+            entry.permission_mode = m.get(FieldId::Permission);
+        }
+        // Sin nada propio, sin tabla: `[harness.<id>]` no se escribe vacía.
+        if *entry == crate::config::HarnessCfg::default() {
+            self.cfg.harness.remove(&h);
+        }
+        if !self.save_config() {
+            match before {
+                Some(b) => self.cfg.harness.insert(h, b),
+                None => self.cfg.harness.remove(&h),
+            };
+            return;
+        }
+        let d = self.cfg.harness_defaults(h);
+        let mut parts = Vec::new();
+        if let Some(model) = &d.model {
+            parts.push(format!("modelo {model}"));
+        }
+        if let Some(p) = &d.permission_mode {
+            let label = h.info().permissions.iter().find(|x| x.value == p).map_or(p.as_str(), |x| x.label);
+            parts.push(format!("permisos {label}"));
+        }
+        let text = if parts.is_empty() {
+            format!("Predeterminados de {} borrados", h.label())
+        } else {
+            format!("Predeterminados de {} guardados ({})", h.label(), parts.join(" · "))
+        };
+        self.toast(ToastKind::Success, text);
+        if let Some(t) = self.toasts.last_mut() {
+            t.ttl = Duration::from_secs(8);
+        }
+        // La opción en blanco pasa a nombrar el predeterminado nuevo.
+        m.defaults = Some(d.clone());
+        for f in &mut m.fields {
+            let fresh = match f.id {
+                FieldId::Model => model_field(h, &f.value(), d.model.as_deref()),
+                FieldId::Permission => permission_field(h, &f.value(), d.permission_mode.as_deref()),
+                _ => None,
+            };
+            if let Some(fresh) = fresh {
+                *f = fresh;
+            }
+        }
+    }
+
     fn submit_options(&mut self, m: OptionsModal) {
-        let opts = m.options();
+        let opts = m.launch_options();
+        // Sin rellenar con los predeterminados: distingue la opción en blanco.
+        let raw = m.options();
         let target = m.target();
         let entry_title = m.field(FieldId::Title).map(Field::value).filter(|t| !t.is_empty());
         let entry_color = m.field(FieldId::Color).map(Field::value);
@@ -1567,6 +1852,7 @@ impl App {
                     fixed_title: false,
                     mode,
                     opts: LaunchOptions { shell: None, ..opts },
+                    first_prompt: None,
                 };
                 self.request(LaunchRequest {
                     label: planned.title.clone(),
@@ -1575,13 +1861,26 @@ impl App {
                     items: vec![planned],
                 });
             }
-            OptPurpose::Entry { ctx, repo, cwd, session } => {
+            OptPurpose::Entry { ctx, repo, cwd, session, own } => {
                 let title = entry_title;
                 // El color por defecto del harness no se guarda: sigue a la config.
                 let color = entry_color.filter(|c| !c.eq_ignore_ascii_case(&self.tab_color(harness)));
                 let mut options = opts;
                 if options.shell == Some(self.default_shell()) {
                     options.shell = None;
+                }
+                // Igual con el modelo y los permisos de una «Nueva sesión»: la opción
+                // en blanco, o el predeterminado con el que empezó el modal, no se
+                // guarda y la entrada lo sigue si cambia. Si la entrada ya tenía ese
+                // valor escrito, se queda fijado aunque coincida (dec §1).
+                if let Some(d) = &m.defaults {
+                    let written = |v: &Option<String>| v.as_deref().is_some_and(|s| !s.trim().is_empty());
+                    if raw.model.is_none() || (!written(&own.model) && options.model == d.model) {
+                        options.model = None;
+                    }
+                    if raw.permission_mode.is_none() || (!written(&own.permission_mode) && options.permission_mode == d.permission_mode) {
+                        options.permission_mode = None;
+                    }
                 }
                 let entry = SetEntry { repo, cwd, session, harness, title, tab_color: color, options };
                 let Some(set) = self.cfg.sets.get_mut(ctx.set) else { return };
@@ -1609,9 +1908,15 @@ impl App {
     fn guard_key(&mut self, mut m: GuardModal, key: KeyEvent) {
         let choices = m.choices();
         let choice = match key.code {
+            // Como en la confirmación: una letra con Ctrl o Alt no elige nada.
+            KeyCode::Char(_) if key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) => {
+                self.modal = Some(Modal::Guard(m));
+                return;
+            }
             KeyCode::Esc | KeyCode::Char('n') => return,
             KeyCode::Char('f') if m.can_fork => GuardChoice::Fork,
             KeyCode::Char('a') => GuardChoice::OpenAnyway,
+            KeyCode::Char('c') if choices.contains(&GuardChoice::Continue) => GuardChoice::Continue,
             KeyCode::Up => {
                 m.choice = m.choice.saturating_sub(1);
                 self.modal = Some(Modal::Guard(m));
@@ -1640,12 +1945,28 @@ impl App {
                 self.execute(m.request);
             }
             GuardChoice::OpenAnyway => self.execute(m.request),
+            GuardChoice::Continue => {
+                let id = match m.request.items.first().map(|p| &p.mode) {
+                    Some(Mode::Resume(id) | Mode::Fork(id)) => Some(id.as_str()),
+                    _ => None,
+                };
+                match id.and_then(|id| self.catalog.by_id.get(id).copied()) {
+                    Some(i) => self.open_handoff(i),
+                    None => self.toast(ToastKind::Error, "Esa sesión no está en el catálogo: no se puede exportar"),
+                }
+            }
             GuardChoice::Cancel => {}
         }
     }
 
     fn confirm_key(&mut self, mut m: ConfirmModal, key: KeyEvent) {
         let yes = match key.code {
+            // Una letra con Ctrl o Alt no es una respuesta (§6.1): Ctrl+S es
+            // «guardar» en el modal de opciones y no debe borrar ni activar nada.
+            KeyCode::Char(_) if key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) => {
+                self.modal = Some(Modal::Confirm(m));
+                return;
+            }
             KeyCode::Char('s') | KeyCode::Char('y') => true,
             KeyCode::Char('n') | KeyCode::Esc => return,
             KeyCode::Left | KeyCode::Right | KeyCode::Tab => {
@@ -1683,7 +2004,7 @@ impl App {
 
     // ------------------------------------------------------------ lanzar
 
-    fn planned_for_session(&self, i: usize, opts: LaunchOptions) -> Planned {
+    pub(crate) fn planned_for_session(&self, i: usize, opts: LaunchOptions) -> Planned {
         let s = &self.catalog.sessions[i];
         let label = self.catalog.repo(&s.repo_key).map(|r| r.name.clone()).unwrap_or_default();
         let harness = s.meta.harness;
@@ -1698,10 +2019,11 @@ impl App {
             fixed_title: false,
             mode: if opts.fork && harness.info().fork { Mode::Fork(s.meta.id.clone()) } else { Mode::Resume(s.meta.id.clone()) },
             opts,
+            first_prompt: None,
         }
     }
 
-    fn single_placement(&self) -> (Placement, bool) {
+    pub(crate) fn single_placement(&self) -> (Placement, bool) {
         match self.cfg.general.default_target {
             Target::Tab => (Placement::NewTab, false),
             Target::Window => (Placement::NewWindow, false),
@@ -1737,7 +2059,9 @@ impl App {
             tab_color: Some(self.tab_color(harness)),
             fixed_title: false,
             mode: Mode::New,
-            opts: LaunchOptions::default(),
+            // Sin elegir nada: los predeterminados del agente (`[harness.<id>]`).
+            opts: self.cfg.harness_defaults(harness),
+            first_prompt: None,
         };
         let (placement, here) = self.single_placement();
         self.request(LaunchRequest { label: p.title.clone(), items: vec![p], placement, here });
@@ -1782,6 +2106,13 @@ impl App {
                 None => Mode::New,
             };
             let title = e.title.clone().unwrap_or_else(|| default_entry_title(&repo_name, &e.session, harness, &self.catalog));
+            // Lo que la entrada deja en blanco sigue al predeterminado del
+            // agente, pero solo si la sesión es nueva: la que se retoma sigue
+            // con lo suyo (también una «última» que encuentra sesión).
+            let opts = match mode {
+                Mode::New => with_defaults(e.options.clone(), &self.cfg.harness_defaults(harness)),
+                _ => e.options.clone(),
+            };
             items.push(Planned {
                 cwd: dir,
                 label: repo_name,
@@ -1792,7 +2123,8 @@ impl App {
                 shell: e.options.shell.unwrap_or(self.default_shell()),
                 tab_color: Some(e.tab_color.clone().unwrap_or_else(|| self.tab_color(harness))),
                 mode,
-                opts: e.options.clone(),
+                opts,
+                first_prompt: None,
             });
         }
         if !skipped.is_empty() {
@@ -1805,7 +2137,7 @@ impl App {
     }
 
     /// Revisa conflictos (sesión ya abierta) y lanza o abre la guarda.
-    fn request(&mut self, req: LaunchRequest) {
+    pub(crate) fn request(&mut self, req: LaunchRequest) {
         let now = self.now_ms();
         let mut conflicts = Vec::new();
         for (i, p) in req.items.iter().enumerate() {
@@ -1823,11 +2155,14 @@ impl App {
                     ""
                 };
                 let since = util::relative_time(l.started_ms, now);
-                conflicts.push(Conflict {
-                    item: i,
-                    title: p.title.clone(),
-                    detail: format!("abierta en {} · pid {}{state} · desde {since}", if surface.is_empty() { "otra superficie" } else { surface }, l.pid),
-                });
+                let detail = if l.external {
+                    // Vista por su proceso: no hay superficie, y «inactiva» solo
+                    // diría que el agente guardó el turno entero.
+                    format!("abierta fuera de claunch · pid {}{} · desde {since}", l.pid, if l.is_busy() { " · trabajando" } else { "" })
+                } else {
+                    format!("abierta en {} · pid {}{state} · desde {since}", if surface.is_empty() { "otra superficie" } else { surface }, l.pid)
+                };
+                conflicts.push(Conflict { item: i, title: p.title.clone(), detail });
             } else if let Some(s) = self.catalog.session(id)
                 && now - s.meta.mtime_ms < RECENT_ACTIVITY_MS {
                     conflicts.push(Conflict {
@@ -1846,12 +2181,16 @@ impl App {
         }
     }
 
-    fn execute(&mut self, req: LaunchRequest) {
+    pub(crate) fn execute(&mut self, req: LaunchRequest) {
         let items: Vec<LaunchItem> = req
             .items
             .iter()
             .map(|p| {
-                let (args, session_id) = p.harness.args(&p.mode, &p.opts, p.file.as_deref());
+                let (mut args, session_id) = p.harness.args(&p.mode, &p.opts, p.file.as_deref());
+                // Traspaso: el primer prompt, siempre detrás de todo lo demás.
+                if let Some(fp) = &p.first_prompt {
+                    args.extend(crate::handoff::launch::prompt_args(p.harness, &p.opts, fp));
+                }
                 LaunchItem {
                     cwd: p.harness.launch_cwd(&p.cwd),
                     harness: p.harness,
@@ -1862,6 +2201,7 @@ impl App {
                     tab_color: p.tab_color.clone(),
                     fixed_title: p.fixed_title,
                     session_id,
+                    first_prompt: p.first_prompt.is_some(),
                 }
             })
             .collect();
@@ -1886,11 +2226,15 @@ impl App {
         }
         self.fx.flash = true;
         if req.here {
+            // Los traspasos se apuntan cuando el lanzamiento salió bien: solo
+            // aquí se conoce el id de la sesión nueva de Claude y Pi.
+            self.record_handoffs(&req, &items);
             self.run_here = items.into_iter().next();
             return;
         }
         match env.launch(&items, req.placement) {
             Ok(tokens) => {
+                self.record_handoffs(&req, &items);
                 let n = tokens.len();
                 self.batches.push(Batch {
                     label: req.label.clone(),
@@ -2048,6 +2392,12 @@ impl App {
             "map" => self.stack.push(Screen::Map { sel: None, window: 1 }),
             "map-week" => self.stack.push(Screen::Map { sel: None, window: 2 }),
             "bypass" => self.ask_bypass(),
+            "limits" => self.open_limits_panel(),
+            "handoff" => {
+                if let Some(&i) = self.recent_rows("").first() {
+                    self.open_handoff(i);
+                }
+            }
             "repo" | "options" | "new" | "guard" => {
                 self.open_repo(repo_key.clone(), None);
                 if let Some(Screen::Repo { list, .. }) = self.stack.last_mut() {
@@ -2106,14 +2456,18 @@ fn mode_field(fork: bool) -> Field {
 
 /// Campos que dependen del harness: modo (reanudar o fork), modelo, permisos
 /// y, para sesiones nuevas, nombre y worktree. Solo los que el harness admite.
-fn harness_fields(h: Harness, existing: bool, o: &LaunchOptions) -> Vec<Field> {
+/// `o` trae los valores iniciales; `defaults`, los predeterminados de claunch
+/// cuando se aplican (sesión nueva), para rotular la opción en blanco.
+fn harness_fields(h: Harness, existing: bool, o: &LaunchOptions, defaults: Option<&LaunchOptions>) -> Vec<Field> {
     let info = h.info();
     let mut f = Vec::new();
     if existing && info.fork {
         f.push(mode_field(o.fork));
     }
-    f.extend(model_field(h, o.model.as_deref().unwrap_or("")));
-    f.extend(permission_field(h, o.permission_mode.as_deref().unwrap_or("")));
+    let default_model = defaults.and_then(|d| d.model.as_deref());
+    let default_perm = defaults.and_then(|d| d.permission_mode.as_deref());
+    f.extend(model_field(h, o.model.as_deref().unwrap_or(""), default_model));
+    f.extend(permission_field(h, o.permission_mode.as_deref().unwrap_or(""), default_perm));
     if !existing {
         if info.name {
             f.push(Field::text(FieldId::Name, "Nombre", o.name.as_deref().unwrap_or(""), "opcional"));
@@ -2125,30 +2479,47 @@ fn harness_fields(h: Harness, existing: bool, o: &LaunchOptions) -> Vec<Field> {
     f
 }
 
+/// Rótulo de la opción en blanco cuando hay predeterminado de claunch: elegirla
+/// es seguirlo (en una sesión nueva lo que queda en blanco se rellena con él).
+fn follows_default(shown: &str) -> String {
+    format!("predeterminado ({shown})")
+}
+
 /// Campo de modelo: lista cerrada, texto libre o nada, según el harness.
-fn model_field(h: Harness, current: &str) -> Option<Field> {
+fn model_field(h: Harness, current: &str, default: Option<&str>) -> Option<Field> {
     match h.info().model {
         ModelInput::Choice(models) => {
+            let blank = default.map_or_else(|| "por defecto".to_string(), follows_default);
             let mut opts: Vec<(String, String)> =
-                models.iter().map(|m| (m.to_string(), if m.is_empty() { "por defecto".into() } else { m.to_string() })).collect();
+                models.iter().map(|m| (m.to_string(), if m.is_empty() { blank.clone() } else { m.to_string() })).collect();
             // Un modelo escrito a mano en la config no se pierde al editar.
             if !models.contains(&current) {
                 opts.push((current.to_string(), current.to_string()));
             }
             Some(Field::cycle(FieldId::Model, "Modelo", opts, current))
         }
-        ModelInput::Free(example) => Some(Field::text(FieldId::Model, "Modelo", current, &format!("por defecto · p. ej. {example}"))),
+        ModelInput::Free(example) => {
+            let placeholder = default.map_or_else(|| format!("por defecto · p. ej. {example}"), follows_default);
+            Some(Field::text(FieldId::Model, "Modelo", current, &placeholder))
+        }
         ModelInput::None => None,
     }
 }
 
 /// Campo de permisos con los modos del harness; `None` si solo tiene el de por defecto.
-fn permission_field(h: Harness, current: &str) -> Option<Field> {
+fn permission_field(h: Harness, current: &str, default: Option<&str>) -> Option<Field> {
     let perms = h.info().permissions;
     if perms.len() < 2 {
         return None;
     }
-    let mut opts: Vec<(String, String)> = perms.iter().map(|p| (p.value.to_string(), p.label.to_string())).collect();
+    let label = |v: &str| perms.iter().find(|p| p.value == v).map_or_else(|| v.to_string(), |p| p.label.to_string());
+    let mut opts: Vec<(String, String)> = perms
+        .iter()
+        .map(|p| (p.value.to_string(), match default {
+            Some(d) if p.value.is_empty() => follows_default(&label(d)),
+            _ => p.label.to_string(),
+        }))
+        .collect();
     let mut hints: Vec<&'static str> = perms.iter().map(|p| p.hint).collect();
     if !perms.iter().any(|p| p.value == current) {
         opts.push((current.to_string(), current.to_string()));
@@ -2176,13 +2547,11 @@ pub fn folder_name(p: &str) -> String {
     Path::new(p).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| p.to_string())
 }
 
-/// «repo» para Claude y «repo · codex» para los demás: así dos pestañas del
-/// mismo repo con agentes distintos no se llaman igual.
-fn repo_and_agent(repo_name: &str, harness: Harness) -> String {
-    match harness {
-        Harness::Claude => repo_name.to_string(),
-        h => format!("{repo_name} · {}", h.tag()),
-    }
+/// «repo · claude», «repo · codex»…: el agente se nombra siempre (Claude ya no
+/// es el implícito), así dos pestañas del mismo repo con agentes distintos no
+/// se llaman igual.
+pub(crate) fn repo_and_agent(repo_name: &str, harness: Harness) -> String {
+    format!("{repo_name} · {}", harness.tag())
 }
 
 /// Título de pestaña de una sesión nueva.
@@ -2215,96 +2584,7 @@ pub fn entry_label(e: &SetEntry, catalog: &Catalog) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::data::SessionMeta;
-
-    fn key(c: KeyCode) -> KeyEvent {
-        KeyEvent::new(c, KeyModifiers::NONE)
-    }
-    fn ch(c: char) -> KeyEvent {
-        key(KeyCode::Char(c))
-    }
-    fn typed(app: &mut App, s: &str) {
-        for c in s.chars() {
-            app.on_key(ch(c));
-        }
-    }
-
-    /// Entorno de pruebas con estos agentes «instalados», sin mirar el equipo.
-    fn test_env(installed: &[Harness]) -> Env {
-        Env {
-            commands: installed.iter().map(|h| (*h, vec![h.info().program.to_string()])).collect(),
-            problems: Default::default(),
-            git_bash: None,
-            terminal: crate::launch::Terminal::Unavailable,
-            self_exe: PathBuf::from("claunch"),
-            general: crate::config::General::default(),
-        }
-    }
-
-    /// Dos repos: beta (sesión s3, la más reciente) y alpha (s1, s2), con solo
-    /// Claude instalado.
-    fn fixture(name: &str) -> (App, PathBuf, PathBuf) {
-        fixture_with(name, &[Harness::Claude], &[])
-    }
-
-    /// Como `fixture`, con estos agentes instalados y sesiones extra:
-    /// (id, harness, en beta, antigüedad en ms, título).
-    fn fixture_with(name: &str, installed: &[Harness], extra: &[(&str, Harness, bool, i64, &str)]) -> (App, PathBuf, PathBuf) {
-        let base = std::env::temp_dir().join("claunch-tests").join(name);
-        let alpha = base.join("alpha");
-        let beta = base.join("beta");
-        for r in [&alpha, &beta] {
-            std::fs::create_dir_all(r.join(".git")).unwrap();
-        }
-        let now = util::now_ms();
-        let meta = |id: &str, harness: Harness, cwd: &Path, age: i64, title: &str| SessionMeta {
-            harness,
-            id: id.into(),
-            file: base.join(format!("{id}.jsonl")),
-            mtime_ms: now - age,
-            cwd: Some(cwd.to_string_lossy().into_owned()),
-            ai_title: Some(title.into()),
-            has_messages: true,
-            prompts: 3,
-            ..Default::default()
-        };
-        let mut metas = vec![
-            meta("s1", Harness::Claude, &alpha, 3_600_000, "Primera alfa"),
-            meta("s2", Harness::Claude, &alpha, 7_200_000, "Segunda alfa"),
-            meta("s3", Harness::Claude, &beta, 600_000, "Beta reciente"),
-        ];
-        for (id, harness, in_beta, age, title) in extra {
-            metas.push(meta(id, *harness, if *in_beta { &beta } else { &alpha }, *age, title));
-        }
-        let mut cfg = Config::default();
-        cfg.general.animations = false;
-        let mut app = App::new(cfg, None, None);
-        app.env = Ok(test_env(installed));
-        app.catalog = Arc::new(Catalog::build(&metas, &[]));
-        app.loaded = true;
-        app.read_only = true;
-        app.dry_run = Some(Vec::new());
-        app.toasts.clear();
-        app.sync_lists();
-        (app, paths::normalize(&alpha), paths::normalize(&beta))
-    }
-
-    /// Los cinco agentes instalados y, además de las de Claude, una sesión de
-    /// Codex en beta (x1, la más reciente de todas) y una de Pi en alpha (p1).
-    fn mixed(name: &str) -> (App, PathBuf, PathBuf) {
-        fixture_with(
-            name,
-            &Harness::ALL,
-            &[("x1", Harness::Codex, true, 300_000, "Codex en beta"), ("p1", Harness::Pi, false, 900_000, "Pi en alfa")],
-        )
-    }
-
-    fn options(app: &App) -> &OptionsModal {
-        match &app.modal {
-            Some(Modal::Options(m)) => m,
-            _ => panic!("se esperaba el modal de opciones"),
-        }
-    }
+    use crate::ui::testutil::*;
 
     /// El modal ofrece exactamente lo que el harness admite.
     fn assert_fields_match(m: &OptionsModal, h: Harness, existing: bool) {
@@ -2316,10 +2596,6 @@ mod tests {
         assert_eq!(has(FieldId::Name), !existing && info.name, "{}: nombre", info.id);
         assert_eq!(has(FieldId::Worktree), !existing && info.worktree, "{}: worktree", info.id);
         assert!(m.preview().starts_with(info.program), "{}: {}", info.id, m.preview());
-    }
-
-    fn launched(app: &App) -> &Vec<(Vec<LaunchItem>, Placement, bool)> {
-        app.dry_run.as_ref().unwrap()
     }
 
     #[test]
@@ -2342,6 +2618,8 @@ mod tests {
         assert_eq!(items[0].args[0], "--session-id");
         assert_eq!(*placement, Placement::NewTab);
         assert!(!here);
+        // Claude se nombra en la pestaña como cualquier otro agente.
+        assert_eq!(items[0].title, "beta · claude · nueva");
     }
 
     #[test]
@@ -2442,7 +2720,7 @@ mod tests {
         // Los harness que no son Claude arrancan con la ruta como la da el sistema.
         assert_eq!(items[0].cwd, paths::natural(&beta));
         assert_eq!(items[0].tab_color.as_deref(), Some(Harness::Pi.info().color));
-        // Con otro agente que no sea Claude, el título de la pestaña lo nombra.
+        // El título de la pestaña nombra al agente.
         assert_eq!(items[0].title, "beta · pi · nueva");
     }
 
@@ -2462,6 +2740,35 @@ mod tests {
         assert_eq!(app.tab_color(Harness::Codex), Harness::Codex.info().color);
         app.cfg.general.tab_color = "#123456".into();
         assert_eq!(app.tab_color(Harness::Codex), "#123456");
+    }
+
+    #[test]
+    fn without_default_harness_new_sessions_use_the_first_installed_agent() {
+        let (mut app, _a, _b) = fixture_with("first-installed", &[Harness::Codex, Harness::Pi], &[]);
+        assert_eq!(app.cfg.general.default_harness, None);
+        assert_eq!(app.new_session_harness(), Harness::Codex);
+        // Con Claude instalado es Claude: el primero de la lista.
+        app.env = Ok(test_env(&[Harness::Pi, Harness::Claude]));
+        assert_eq!(app.new_session_harness(), Harness::Claude);
+        // Elegido en la config, manda.
+        let mut cfg = Config::default();
+        cfg.general.animations = false;
+        cfg.general.default_harness = Some(Harness::Pi);
+        let mut app = App::new(cfg, None, None);
+        app.env = Ok(test_env(&Harness::ALL));
+        assert_eq!(app.new_session_harness(), Harness::Pi);
+    }
+
+    #[test]
+    fn legacy_coral_tab_color_still_means_each_agent_its_own() {
+        let (mut app, _a, _b) = fixture("legacy-tab-color");
+        for auto in ["", "#d97757", "#D97757"] {
+            app.cfg.general.tab_color = auto.into();
+            assert_eq!(app.tab_color(Harness::Pi), Harness::Pi.info().color, "{auto:?}");
+            assert_eq!(app.tab_color(Harness::Claude), Harness::Claude.info().color, "{auto:?}");
+        }
+        app.cfg.general.tab_color = "#123456".into();
+        assert_eq!(app.tab_color(Harness::Pi), "#123456");
     }
 
     #[test]
@@ -2509,7 +2816,7 @@ mod tests {
             options: LaunchOptions::default(),
         };
         // Mismo repo, dos agentes: títulos distintos.
-        assert_eq!(entry_label(&entry(SessionRef::Latest, Harness::Claude), &app.catalog), "beta · última");
+        assert_eq!(entry_label(&entry(SessionRef::Latest, Harness::Claude), &app.catalog), "beta · claude · última");
         assert_eq!(entry_label(&entry(SessionRef::Latest, Harness::Codex), &app.catalog), "beta · codex · última");
         assert_eq!(entry_label(&entry(SessionRef::New, Harness::Opencode), &app.catalog), "beta · opencode · nueva");
         // Una sesión concreta manda sobre el harness de la entrada: color y agente son los suyos.
@@ -2536,7 +2843,7 @@ mod tests {
             FieldKind::Text { placeholder, .. } => placeholder.clone(),
             _ => unreachable!(),
         };
-        assert_eq!(placeholder(&app), "beta · nueva");
+        assert_eq!(placeholder(&app), "beta · claude · nueva");
         let agent = options(&app).fields.iter().position(|f| f.id == FieldId::Harness).unwrap();
         for _ in 0..agent {
             app.on_key(key(KeyCode::Down));
@@ -2622,7 +2929,7 @@ mod tests {
         app.on_key(key(KeyCode::Enter));
         let Some(Modal::Guard(g)) = &app.modal else { panic!("se esperaba la guarda") };
         assert!(!g.can_fork);
-        assert_eq!(g.choices(), [GuardChoice::OpenAnyway, GuardChoice::Cancel]);
+        assert!(!g.choices().contains(&GuardChoice::Fork) && g.choices()[0] == GuardChoice::OpenAnyway);
         assert!(!g.conflicts[0].detail.contains("inactiva"), "solo se sabe que está abierta: {}", g.conflicts[0].detail);
         app.on_key(ch('f')); // sin fork, la tecla no hace nada
         assert!(matches!(app.modal, Some(Modal::Guard(_))));
@@ -2640,8 +2947,319 @@ mod tests {
         assert_eq!(ids("codex"), ["x1"]);
         assert_eq!(ids("claude").len(), 3);
         assert_eq!(ids("pi alfa"), ["p1"]);
-        // Con un solo harness la palabra no filtra nada (no está en ningún título).
+        // Con un solo agente también: la etiqueta sale en cada fila y el filtro la encuentra.
         let (solo, _a, _b) = fixture("filter-agent-solo");
-        assert!(solo.recent_rows("claude").is_empty());
+        assert_eq!(solo.recent_rows("claude").len(), 3);
+        assert!(solo.recent_rows("codex").is_empty());
+    }
+
+    fn screen_text(app: &mut App) -> String {
+        let buf = render(app, 140, 40);
+        (0..40).map(|y| row_text(&buf, y)).collect::<Vec<_>>().join("\n")
+    }
+
+    #[test]
+    fn the_filter_also_searches_the_prompts_of_the_list_in_view() {
+        let (mut app, alpha, beta) = mixed("filtro-prompts");
+        // Una palabra que solo está en un prompt antiguo de s2 (alpha) y otra en x1 (Codex, beta).
+        app.prompts = Arc::new(PromptIndex::with(&[
+            (Harness::Claude, "s2", &["Primero", "Migración a Postgres 17", "último"]),
+            (Harness::Codex, "x1", &["tests de integración"]),
+        ]));
+        let ids = |app: &App, f: &str| app.recent_rows(f).into_iter().map(|i| app.catalog.sessions[i].meta.id.clone()).collect::<Vec<_>>();
+        assert_eq!(ids(&app, "postgres"), ["s2"]);
+        assert_eq!(ids(&app, "MIGRACIÓN"), ["s2"], "sin tildes ni mayúsculas");
+        // Cada palabra vale en la fila o en los prompts: el agente y algo que se pidió.
+        assert_eq!(ids(&app, "codex integracion"), ["x1"]);
+        assert!(ids(&app, "claude integracion").is_empty());
+        // En un repo, solo sus sesiones; Repositorios sigue buscando nombres y rutas.
+        let s2 = app.catalog.by_id["s2"];
+        assert_eq!(app.session_rows(&paths::key(&alpha), "postgres", false), [SessRow::New, SessRow::Session(s2)]);
+        assert_eq!(app.session_rows(&paths::key(&beta), "postgres", false), [SessRow::New]);
+        assert!(app.repo_rows("postgres").is_empty());
+        // Con el filtro escrito, la fila enseña el prompt por el que está ahí,
+        // tal como se escribió (aunque se busque en el texto plegado).
+        app.on_key(ch('2'));
+        app.on_key(ch('/'));
+        typed(&mut app, "postgres");
+        let all = screen_text(&mut app);
+        assert!(all.contains("«Migración a Postgres 17»"), "{all}");
+        // Otro índice (llega uno nuevo del hilo): lo recordado ya no vale.
+        app.prompts = Arc::new(PromptIndex::with(&[(Harness::Claude, "s1", &["postgres en alfa"])]));
+        assert_eq!(ids(&app, "postgres"), ["s1"]);
+    }
+
+    #[test]
+    fn a_match_in_the_last_prompt_is_shown_as_it_was_written() {
+        let (mut app, _a, beta) = mixed("filtro-ultimo");
+        {
+            let c = Arc::get_mut(&mut app.catalog).unwrap();
+            let s3 = c.by_id["s3"];
+            c.sessions[s3].meta.first_prompt = Some("Arranca el proyecto".into());
+            c.sessions[s3].meta.last_prompt = Some("Revisa la Migración del almacén".into());
+        }
+        app.prompts = Arc::new(PromptIndex::with(&[(Harness::Claude, "s3", &["Arranca el proyecto", "Revisa la Migración del almacén"])]));
+        let s3 = app.catalog.session("s3").unwrap().clone();
+        assert_eq!(app.prompt_excerpt(&s3, "migracion", 60).as_deref(), Some("Revisa la Migración del almacén"));
+        // Lo que ya se ve en la fila (título, agente) no necesita fragmento.
+        assert_eq!(app.prompt_excerpt(&s3, "beta claude", 60), None);
+        assert_eq!(app.prompt_excerpt(&s3, "", 60), None);
+        // En la pantalla del repo, el fragmento ocupa el sitio del último prompt.
+        app.open_repo(paths::key(&beta), None);
+        if let Some(Screen::Repo { filter, .. }) = app.stack.last_mut() {
+            filter.input = TextInput::new("almacen");
+        }
+        let all = screen_text(&mut app);
+        assert!(all.contains("«Revisa la Migración del almacén»"), "{all}");
+    }
+
+    fn set_defaults(app: &mut App, h: Harness, model: Option<&str>, perm: Option<&str>) {
+        let cfg = crate::config::HarnessCfg { model: model.map(Into::into), permission_mode: perm.map(Into::into), ..Default::default() };
+        app.cfg.harness.insert(h, cfg);
+    }
+
+    fn has_pair(args: &[String], a: &str, b: &str) -> bool {
+        args.windows(2).any(|w| w[0] == a && w[1] == b)
+    }
+
+    fn ctrl_s() -> KeyEvent {
+        KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL)
+    }
+
+    /// Lleva el foco del modal de opciones al campo `id`.
+    fn focus_field(app: &mut App, id: FieldId) {
+        let target = options(app).fields.iter().position(|f| f.id == id).expect("campo");
+        while options(app).focus != target {
+            app.on_key(key(KeyCode::Down));
+        }
+    }
+
+    fn cycle_labels(m: &OptionsModal, id: FieldId) -> Vec<String> {
+        match &m.field(id).unwrap().kind {
+            FieldKind::Cycle { opts, .. } => opts.iter().map(|(_, l)| l.clone()).collect(),
+            FieldKind::Text { .. } => panic!("se esperaba un ciclo"),
+        }
+    }
+
+    #[test]
+    fn defaults_apply_to_new_sessions_but_not_when_resuming() {
+        let (mut app, _a, _b) = fixture("predeterminados");
+        set_defaults(&mut app, Harness::Claude, Some("opus"), Some("plan"));
+        app.on_key(key(KeyCode::Enter)); // entra a beta
+        app.on_key(key(KeyCode::Enter)); // «Nueva sesión»
+        let args = &launched(&app)[0].0[0].args;
+        assert!(has_pair(args, "--model", "opus") && has_pair(args, "--permission-mode", "plan"), "{args:?}");
+        // Reanudar con ⏎: la sesión sigue con lo suyo (dec §9, Q-3).
+        app.on_key(key(KeyCode::Down));
+        app.on_key(key(KeyCode::Enter));
+        assert_eq!(launched(&app)[1].0[0].args, ["-r", "s3"]);
+        // Tampoco las opciones de una sesión que se reanuda empiezan en ellos.
+        app.on_key(ch('o'));
+        assert_eq!(options(&app).field(FieldId::Model).unwrap().value(), "");
+        assert_eq!(cycle_labels(options(&app), FieldId::Model)[0], "por defecto");
+    }
+
+    #[test]
+    fn the_options_modal_starts_on_the_defaults_and_ctrl_s_saves_them() {
+        let (mut app, _a, _b) = fixture("predeterminados-modal");
+        set_defaults(&mut app, Harness::Claude, Some("opus"), None);
+        app.on_key(key(KeyCode::Enter)); // beta
+        app.on_key(ch('o')); // opciones de «Nueva sesión»
+        let m = options(&app);
+        assert_eq!(m.field(FieldId::Model).unwrap().value(), "opus");
+        // La opción en blanco dice qué predeterminado sigue.
+        assert_eq!(cycle_labels(m, FieldId::Model)[0], "predeterminado (opus)");
+        assert_eq!(cycle_labels(m, FieldId::Permission)[0], "por defecto");
+        assert!(m.preview().contains("--model opus"), "{}", m.preview());
+        assert!(screen_text(&mut app).contains("ctrl+s"), "el pie anuncia el atajo");
+
+        // Permisos «plan» y Ctrl+S: los dos quedan como predeterminados (en memoria: solo lectura).
+        focus_field(&mut app, FieldId::Permission);
+        while options(&app).field(FieldId::Permission).unwrap().value() != "plan" {
+            app.on_key(key(KeyCode::Right));
+        }
+        app.on_key(ctrl_s());
+        let saved = &app.cfg.harness[&Harness::Claude];
+        assert_eq!((saved.model.as_deref(), saved.permission_mode.as_deref()), (Some("opus"), Some("plan")));
+        let toast = &app.toasts.last().unwrap().text;
+        assert_eq!(*toast, format!("Predeterminados de {} guardados (modelo opus · permisos plan)", Harness::Claude.label()));
+        assert!(matches!(app.modal, Some(Modal::Options(_))), "el modal sigue abierto");
+        assert_eq!(cycle_labels(options(&app), FieldId::Permission)[0], "predeterminado (plan)");
+
+        // Vaciar los dos y guardar: se borran, y sin nada propio no queda tabla.
+        while options(&app).field(FieldId::Permission).unwrap().value() != "" {
+            app.on_key(key(KeyCode::Right));
+        }
+        focus_field(&mut app, FieldId::Model);
+        while options(&app).field(FieldId::Model).unwrap().value() != "" {
+            app.on_key(key(KeyCode::Left));
+        }
+        app.on_key(ctrl_s());
+        assert!(!app.cfg.harness.contains_key(&Harness::Claude));
+        assert_eq!(app.toasts.last().unwrap().text, format!("Predeterminados de {} borrados", Harness::Claude.label()));
+        assert_eq!(cycle_labels(options(&app), FieldId::Model)[0], "por defecto");
+
+        // En las opciones de una sesión que se reanuda, Ctrl+S no guarda nada.
+        set_defaults(&mut app, Harness::Claude, Some("opus"), None);
+        app.on_key(key(KeyCode::Esc));
+        app.on_key(key(KeyCode::Down));
+        app.on_key(ch('o'));
+        assert!(!screen_text(&mut app).contains("ctrl+s"));
+        app.on_key(ctrl_s());
+        assert_eq!(app.cfg.harness[&Harness::Claude].model.as_deref(), Some("opus"));
+    }
+
+    #[test]
+    fn a_blank_field_follows_the_default() {
+        let (mut app, _a, _b) = mixed("predeterminados-texto");
+        set_defaults(&mut app, Harness::Codex, Some("gpt-5.6"), None);
+        app.new_harness = Harness::Codex;
+        app.on_key(key(KeyCode::Enter)); // beta
+        app.on_key(ch('o'));
+        let field = |app: &App| match &options(app).field(FieldId::Model).unwrap().kind {
+            FieldKind::Text { input, placeholder } => (input.value.clone(), placeholder.clone()),
+            FieldKind::Cycle { .. } => panic!("Codex escribe el modelo"),
+        };
+        assert_eq!(field(&app), ("gpt-5.6".to_string(), "predeterminado (gpt-5.6)".to_string()));
+        // Borrado a mano, sigue al predeterminado: se lanza con él.
+        focus_field(&mut app, FieldId::Model);
+        app.on_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        assert_eq!(field(&app).0, "");
+        assert!(options(&app).preview().contains("--model gpt-5.6"), "{}", options(&app).preview());
+        app.on_key(key(KeyCode::Enter));
+        let args = &launched(&app)[0].0[0].args;
+        assert!(has_pair(args, "--model", "gpt-5.6"), "{args:?}");
+    }
+
+    #[test]
+    fn set_entries_follow_the_defaults_only_for_new_sessions() {
+        let (mut app, _alpha, beta) = mixed("predeterminados-set");
+        set_defaults(&mut app, Harness::Codex, Some("gpt-5.6"), Some("ask"));
+        let entry = |session: SessionRef| SetEntry {
+            repo: beta.to_string_lossy().into_owned(),
+            cwd: None,
+            session,
+            harness: Harness::Codex,
+            title: None,
+            tab_color: None,
+            options: LaunchOptions::default(),
+        };
+        app.cfg.sets.push(SessionSet { name: "S".into(), entries: vec![entry(SessionRef::New), entry(SessionRef::Latest)], ..Default::default() });
+        app.launch_set(0);
+        let items = &launched(&app)[0].0;
+        assert!(has_pair(&items[0].args, "--model", "gpt-5.6"), "{:?}", items[0].args);
+        // «Última» encuentra x1: se reanuda sin modelo ni permisos.
+        assert_eq!(items[1].session_id.as_deref(), Some("x1"));
+        assert!(!items[1].args.iter().any(|a| a == "--model"), "{:?}", items[1].args);
+        // Lo que dice la entrada manda sobre el predeterminado.
+        app.cfg.sets[0].entries[0].options.model = Some("gpt-5.5".into());
+        app.launch_set(0);
+        assert!(has_pair(&launched(&app)[1].0[0].args, "--model", "gpt-5.5"));
+
+        // Al añadir una «Nueva sesión» al set, el modal empieza en el
+        // predeterminado y la entrada no lo copia: lo sigue si cambia.
+        set_defaults(&mut app, Harness::Claude, Some("opus"), None);
+        app.entry_options(PickCtx { set: 0, replace: None }, &paths::key(&beta), SessRow::New);
+        assert_eq!(options(&app).harness, Harness::Claude);
+        assert_eq!(options(&app).field(FieldId::Model).unwrap().value(), "opus");
+        app.on_key(key(KeyCode::Enter)); // guardar
+        let added = app.cfg.sets[0].entries.last().unwrap();
+        assert_eq!((added.harness, &added.session, added.options.model.as_deref()), (Harness::Claude, &SessionRef::New, None));
+    }
+
+    #[test]
+    fn editing_an_entry_keeps_what_it_had_written_even_if_it_matches_the_default() {
+        let (mut app, _alpha, beta) = mixed("predeterminados-entrada-fija");
+        set_defaults(&mut app, Harness::Claude, Some("opus"), Some("plan"));
+        // Una entrada de la 0.4 con modelo y permisos escritos, iguales al predeterminado.
+        let written = LaunchOptions { model: Some("opus".into()), permission_mode: Some("plan".into()), ..Default::default() };
+        let entry = SetEntry {
+            repo: beta.to_string_lossy().into_owned(),
+            cwd: None,
+            session: SessionRef::New,
+            harness: Harness::Claude,
+            title: None,
+            tab_color: None,
+            options: written,
+        };
+        app.cfg.sets.push(SessionSet { name: "S".into(), entries: vec![entry], ..Default::default() });
+        let own = |app: &App| {
+            let o = &app.cfg.sets[0].entries[0].options;
+            (o.model.clone(), o.permission_mode.clone())
+        };
+        let fixed = (Some("opus".to_string()), Some("plan".to_string()));
+
+        // Editar y guardar sin tocar nada: la entrada sigue fijada.
+        app.edit_entry(0, 0);
+        app.on_key(key(KeyCode::Enter));
+        assert_eq!(own(&app), fixed);
+        // Ctrl+S con sus mismos valores, tampoco la suelta.
+        app.edit_entry(0, 0);
+        app.on_key(ctrl_s());
+        app.on_key(key(KeyCode::Enter));
+        assert_eq!(own(&app), fixed);
+        // Cambiar después el predeterminado no cambia lo que abre el set.
+        set_defaults(&mut app, Harness::Claude, Some("sonnet"), Some("bypassPermissions"));
+        app.launch_set(0);
+        let args = &launched(&app)[0].0[0].args;
+        assert!(has_pair(args, "--model", "opus") && has_pair(args, "--permission-mode", "plan"), "{args:?}");
+
+        // Elegir a propósito la opción en blanco sí la pasa a seguir el predeterminado.
+        app.edit_entry(0, 0);
+        focus_field(&mut app, FieldId::Permission);
+        while !options(&app).field(FieldId::Permission).unwrap().value().is_empty() {
+            app.on_key(key(KeyCode::Right));
+        }
+        app.on_key(key(KeyCode::Enter));
+        assert_eq!(own(&app), (Some("opus".to_string()), None));
+    }
+
+    #[test]
+    fn the_new_shortcuts_fit_in_the_home_footer_at_100_columns() {
+        let (mut app, _a, _b) = mixed("pie-inicio");
+        // El estado real del bypass del equipo no cuenta en la prueba.
+        app.bypass = Ok(crate::claude_settings::BypassStatus { enabled: false, mode: None, blocked_by_policy: false });
+        app.on_key(ch('2')); // Recientes, con una sesión elegida
+        let footer = |app: &mut App, w: u16| {
+            let buf = render(app, w, 30);
+            (0..30).map(|y| row_text(&buf, y)).find(|r| r.contains(" mover ")).expect("pie")
+        };
+        let f = footer(&mut app, 100);
+        assert!(f.contains(" u ") && f.contains("límites") && f.contains("continuar en…"), "{f}");
+        // Lo que no cabe entero no sale: ningún atajo cortado a mitad.
+        assert!(f.trim_end().ends_with("continuar en…"), "{f}");
+        assert!(footer(&mut app, 140).contains("bypass"));
+        // Sin Claude, el bypass global (que es suyo) no se ofrece.
+        app.env = Ok(test_env(&[Harness::Codex, Harness::Pi]));
+        assert!(!footer(&mut app, 140).contains("bypass"));
+    }
+
+    #[test]
+    fn letters_with_ctrl_do_not_answer_the_confirmation_or_the_guard() {
+        let (mut app, _a, _b) = fixture("confirmar-ctrl");
+        app.cfg.sets.push(SessionSet { name: "S".into(), ..Default::default() });
+        app.on_key(ch('3')); // Sets
+        app.on_key(ch('g'));
+        app.on_key(ch('d'));
+        assert!(matches!(app.modal, Some(Modal::Confirm(_))));
+        // Ctrl+S es «guardar» en las opciones: aquí no borra el set.
+        app.on_key(ctrl_s());
+        assert!(matches!(app.modal, Some(Modal::Confirm(_))), "sigue preguntando");
+        assert_eq!(app.cfg.sets.len(), 1);
+        app.on_key(ch('s'));
+        assert!(app.cfg.sets.is_empty());
+
+        // En la guarda de «ya abierta», Ctrl+A no abre la sesión.
+        let mut live = HashMap::new();
+        live.insert("s3".to_string(), LiveSession { harness: Harness::Claude, pid: 7, session_id: "s3".into(), entrypoint: "cli".into(), ..Default::default() });
+        app.live = Arc::new(live);
+        app.on_key(ch('2')); // Recientes: s3 es la más reciente
+        app.on_key(key(KeyCode::Enter));
+        assert!(matches!(app.modal, Some(Modal::Guard(_))));
+        app.on_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL));
+        assert!(matches!(app.modal, Some(Modal::Guard(_))));
+        assert!(launched(&app).is_empty());
+        app.on_key(ch('a'));
+        assert_eq!(launched(&app)[0].0[0].session_id.as_deref(), Some("s3"));
     }
 }

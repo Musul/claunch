@@ -1,24 +1,27 @@
-//! Paleta cálida inspirada en Claude, en truecolor.
+//! Paleta Grafito: grises neutros y marfil; el único color de identidad es el de cada agente.
+//!
+//! Las constantes `ACCENT*` conservan el nombre (marco con foco, selección,
+//! logo), pero ya no son coral: el coral es el color de Claude y confundía la
+//! marca de claunch con uno de los agentes. Verde, ámbar y rojo quedan solo
+//! para estados y barras de límites.
 
 use ratatui::style::{Color, Modifier, Style};
 
-pub const BG: Color = Color::Rgb(0x17, 0x16, 0x13);
-pub const SURFACE: Color = Color::Rgb(0x1f, 0x1e, 0x1a);
-pub const SURFACE_HI: Color = Color::Rgb(0x2d, 0x2a, 0x24);
-pub const BORDER: Color = Color::Rgb(0x38, 0x35, 0x2f);
+pub const BG: Color = Color::Rgb(0x14, 0x14, 0x14);
+pub const SURFACE: Color = Color::Rgb(0x1b, 0x1b, 0x1b);
+pub const SURFACE_HI: Color = Color::Rgb(0x29, 0x29, 0x29);
+pub const BORDER: Color = Color::Rgb(0x34, 0x34, 0x34);
 pub const TEXT: Color = Color::Rgb(0xee, 0xea, 0xe0);
-pub const TEXT_DIM: Color = Color::Rgb(0xa9, 0xa3, 0x95);
-pub const TEXT_FAINT: Color = Color::Rgb(0x6e, 0x69, 0x5f);
-pub const ACCENT: Color = Color::Rgb(0xd9, 0x77, 0x57);
-pub const ACCENT_SOFT: Color = Color::Rgb(0xec, 0xa9, 0x8e);
-pub const ACCENT_DEEP: Color = Color::Rgb(0xb5, 0x55, 0x37);
-pub const ACCENT_BG: Color = Color::Rgb(0x3a, 0x26, 0x1e);
-pub const HIGHLIGHT: Color = Color::Rgb(0xff, 0xf3, 0xe8);
+pub const TEXT_DIM: Color = Color::Rgb(0xa3, 0xa3, 0xa3);
+pub const TEXT_FAINT: Color = Color::Rgb(0x6a, 0x6a, 0x6a);
+pub const ACCENT: Color = Color::Rgb(0xf2, 0xee, 0xe4);
+pub const ACCENT_SOFT: Color = Color::Rgb(0xdc, 0xd8, 0xce);
+pub const ACCENT_DEEP: Color = Color::Rgb(0x9a, 0x95, 0x8a);
+pub const ACCENT_BG: Color = Color::Rgb(0x30, 0x30, 0x30);
+pub const HIGHLIGHT: Color = Color::Rgb(0xff, 0xff, 0xff);
 pub const GREEN: Color = Color::Rgb(0x93, 0xc4, 0x80);
 pub const AMBER: Color = Color::Rgb(0xe8, 0xb9, 0x4f);
 pub const RED: Color = Color::Rgb(0xe8, 0x65, 0x5a);
-pub const BLUE: Color = Color::Rgb(0x7a, 0xaa, 0xe0);
-pub const VIOLET: Color = Color::Rgb(0xb9, 0x97, 0xe0);
 
 pub fn text() -> Style {
     Style::new().fg(TEXT)
@@ -55,11 +58,13 @@ pub fn lerp(a: Color, b: Color, t: f32) -> Color {
 
 /// Color del punto de superficie (CLI, VS Code, Desktop) de una sesión. Claude
 /// guarda sus propios nombres; los demás harness se indexan ya normalizados.
+/// Sin azul ni violeta: son los colores de Antigravity y de Pi, y una sesión de
+/// Claude en VS Code parecería de otro agente.
 pub fn entrypoint(e: &str) -> (&'static str, Color) {
     match e {
-        "claude-vscode" | "vscode" => ("VS Code", BLUE),
-        "claude-desktop" | "desktop" => ("Desktop", VIOLET),
-        "ide" => ("IDE", BLUE),
+        "claude-vscode" | "vscode" => ("VS Code", ACCENT_SOFT),
+        "claude-desktop" | "desktop" => ("Desktop", TEXT_DIM),
+        "ide" => ("IDE", ACCENT_SOFT),
         "cli" => ("CLI", TEXT_DIM),
         "sdk-cli" | "sdk-ts" | "sdk-py" | "sdk" => ("SDK", TEXT_DIM),
         "web" => ("Web", TEXT_DIM),
@@ -73,7 +78,9 @@ pub fn harness_color(h: crate::harness::Harness) -> Color {
     parse_hex(h.info().color).unwrap_or(ACCENT)
 }
 
-/// Colores de pestaña ofrecidos al configurar entradas de set.
+/// Colores de pestaña ofrecidos al configurar entradas de set. Coral, azul y
+/// violeta coinciden con Claude, Antigravity y Pi a propósito: es la paleta que
+/// el usuario elige a mano para sus pestañas, no la de la interfaz.
 pub const TAB_COLORS: [(&str, &str); 7] = [
     ("#D97757", "coral"),
     ("#93C480", "verde"),

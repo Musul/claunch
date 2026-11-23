@@ -1,12 +1,16 @@
 //! Catálogo de repos y sesiones, y el hilo que lo mantiene al día.
 
+pub mod external;
 pub mod graph;
+pub mod limits;
 pub mod live;
+mod procs;
+pub mod prompt_index;
 pub mod repos;
 pub mod sessions;
 pub mod usage;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
@@ -21,7 +25,6 @@ use crate::paths;
 pub use live::LiveSession;
 pub use repos::RootKind;
 pub use sessions::SessionMeta;
-pub use usage::UsageState;
 
 /// `uds:<tubería>` / `bridge:<id>` → id de sesión local, aprendido de las
 /// sesiones vivas (sirve para reconocer remitentes ya cerrados).
@@ -37,6 +40,8 @@ pub struct Session {
     pub cwd_exists: bool,
     pub subpath: Option<String>,
     pub worktree: Option<String>,
+    /// Origen y destinos de traspaso (ver `handoff::decorate`).
+    pub handoff: crate::handoff::Marks,
 }
 
 #[derive(Debug, Clone)]
@@ -58,8 +63,6 @@ pub struct Catalog {
     pub by_id: HashMap<String, usize>,
     pub repos: Vec<Repo>,
     pub repo_by_key: HashMap<String, usize>,
-    /// Harness con al menos una sesión, en su orden habitual.
-    pub harnesses: Vec<Harness>,
 }
 
 impl Catalog {
@@ -107,6 +110,7 @@ impl Catalog {
                 repo_key,
                 subpath: p.subpath.clone(),
                 worktree: p.worktree.clone(),
+                handoff: Default::default(),
             });
         }
 
@@ -127,13 +131,7 @@ impl Catalog {
             by_id.entry(s.meta.id.clone()).or_insert(i);
         }
         let repo_by_key = repo_list.iter().enumerate().map(|(i, r)| (r.key.clone(), i)).collect();
-        let harnesses = Harness::ALL.into_iter().filter(|h| sessions.iter().any(|s| s.meta.harness == *h)).collect();
-        Catalog { sessions, by_id, repos: repo_list, repo_by_key, harnesses }
-    }
-
-    /// Hay sesiones de más de un harness: las filas indican de cuál es cada una.
-    pub fn mixed(&self) -> bool {
-        self.harnesses.len() > 1
+        Catalog { sessions, by_id, repos: repo_list, repo_by_key }
     }
 
     pub fn session(&self, id: &str) -> Option<&Session> {
@@ -196,7 +194,8 @@ fn parse_index(bytes: &[u8]) -> IndexFile {
 
 fn save_index(sessions: &[SessionMeta], roots: &[PathBuf], aliases: &Aliases) {
     let file = IndexFile { version: INDEX_VERSION, sessions: sessions.to_vec(), roots: roots.to_vec(), aliases: aliases.clone() };
-    let result = serde_json::to_vec(&file).map_err(anyhow::Error::from).and_then(|b| crate::util::write_atomic(&index_path(), &b));
+    // Privado (0600 en Unix): lleva el primer y el último prompt de cada sesión.
+    let result = serde_json::to_vec(&file).map_err(anyhow::Error::from).and_then(|b| crate::util::write_private(&index_path(), &b));
     if let Err(e) = result {
         crate::warn_log!("no se pudo guardar el índice: {e}");
     }
@@ -204,17 +203,25 @@ fn save_index(sessions: &[SessionMeta], roots: &[PathBuf], aliases: &Aliases) {
 
 // ---------------------------------------------------------------- worker
 
-#[derive(Clone)]
+/// `Default` es para las pruebas: así un campo nuevo no rompe las que
+/// construyen la suya con `..Default::default()`.
+#[derive(Clone, Default)]
 pub struct ScanConfig {
     /// Harness activos con su carpeta de datos.
     pub sources: Vec<(Harness, PathBuf)>,
     pub roots: Vec<PathBuf>,
     pub depth: usize,
     pub exclude: Vec<String>,
-    /// Consultar el uso del plan de Claude (`general.show_usage`).
+    /// Consultar los límites de los agentes (`general.show_usage`).
     pub usage: bool,
+    /// Comandos de los agentes instalados (`Env::resolve`): los usan las
+    /// consultas de límites que le preguntan al propio agente.
+    pub commands: BTreeMap<Harness, Vec<String>>,
     /// Carpeta con los avisos de sesiones abiertas por claunch (`live::markers_dir`).
     pub markers: PathBuf,
+    /// Archivo del índice de prompts (`paths::prompt_index_path`). `None`: no se
+    /// construye (órdenes de un momento como `claunch open`, que no filtran).
+    pub prompts: Option<PathBuf>,
 }
 
 impl ScanConfig {
@@ -229,12 +236,17 @@ pub enum WorkerMsg {
     Catalog(Arc<Catalog>),
     Live(Arc<HashMap<String, LiveSession>>),
     Aliases(Arc<Aliases>),
-    Usage(UsageState),
+    /// Límites de uso de un agente (hilo de límites).
+    Limits(Harness, limits::AgentState),
+    /// Prompts del usuario de cada sesión, para el filtro (hilo de prompts).
+    Prompts(Arc<prompt_index::PromptIndex>),
 }
 
 pub enum WorkerCmd {
     /// Reescanea carpetas raíz y sesiones.
     Refresh,
+    /// Orden para el hilo de límites (p. ej. la `r` de su panel).
+    Limits(limits::LimitsCmd),
 }
 
 struct State {
@@ -245,6 +257,10 @@ struct State {
     aliases: Aliases,
     /// Última escritura del índice; con sesiones activas cambia cada pocos segundos.
     saved_at: Option<Instant>,
+    /// Sesiones abiertas fuera de claunch (procesos, locks y su caché).
+    external: external::Tracker,
+    /// Hilo del índice de prompts, si lo hay: recibe las sesiones tras cada publicación.
+    prompts: Option<Sender<Vec<SessionMeta>>>,
 }
 
 const SAVE_EVERY: Duration = Duration::from_secs(20);
@@ -273,7 +289,7 @@ impl State {
                 metas.entry(m.harness).or_default().insert(m.harness.index_key(&m), m);
             }
         }
-        State { cfg, metas, roots: cached.roots, aliases: cached.aliases, saved_at: None }
+        State { cfg, metas, roots: cached.roots, aliases: cached.aliases, saved_at: None, external: external::Tracker::default(), prompts: None }
     }
 
     fn all_metas(&self) -> Vec<SessionMeta> {
@@ -328,10 +344,17 @@ impl State {
 
     fn publish(&mut self, tx: &Sender<WorkerMsg>, force_save: bool) -> bool {
         let metas = self.all_metas();
-        let catalog = Catalog::build(&metas, &self.roots);
+        let mut catalog = Catalog::build(&metas, &self.roots);
+        crate::handoff::decorate(&mut catalog);
         if force_save || self.saved_at.is_none_or(|t| t.elapsed() >= SAVE_EVERY) {
             save_index(&metas, &self.roots, &self.aliases);
             self.saved_at = Some(Instant::now());
+        }
+        // Si el hilo de prompts se cayó, el catálogo sigue: solo se pierde la búsqueda en prompts.
+        if let Some(p) = &self.prompts
+            && p.send(metas).is_err()
+        {
+            self.prompts = None;
         }
         tx.send(WorkerMsg::Catalog(Arc::new(catalog))).is_ok()
     }
@@ -355,8 +378,12 @@ impl State {
             let file = claude.and_then(|metas| metas.values().find(|m| m.id == l.session_id)).map(|m| m.file.clone());
             l.subagents = file.map(|f| active_subagents(&f)).unwrap_or(0);
         }
-        let markers = live::scan_markers(&self.cfg.markers).into_iter().filter(|m| self.cfg.home(m.harness).is_some()).collect();
+        let markers: Vec<live::Marker> =
+            live::scan_markers(&self.cfg.markers).into_iter().filter(|m| self.cfg.home(m.harness).is_some()).collect();
+        // Procesos que abrió claunch: ni ellos ni sus descendientes son externos.
+        let own: Vec<(u32, Option<String>)> = markers.iter().map(|m| (m.pid, m.proc_start.clone())).collect();
         self.add_markers(&mut live, markers);
+        self.external.scan(&self.cfg, &self.metas, &own, &mut live);
         (live, learned)
     }
 
@@ -488,27 +515,53 @@ fn active_subagents(session_file: &Path) -> usize {
 pub fn spawn_worker(cfg: ScanConfig) -> (Receiver<WorkerMsg>, Sender<WorkerCmd>) {
     let (tx, rx) = mpsc::channel();
     let (cmd_tx, cmd_rx) = mpsc::channel();
-    // El uso del plan es de Claude: sin su carpeta de datos no hay nada que consultar.
-    match cfg.home(Harness::Claude).filter(|home| cfg.usage && home.is_dir()) {
-        Some(home) => usage::spawn(home.to_path_buf(), tx.clone()),
-        None => {
-            let _ = tx.send(WorkerMsg::Usage(UsageState::Disabled));
-        }
-    }
+    let (index_tx, index_rx) = mpsc::channel();
+    let limits = limits::spawn(&cfg, &tx);
+    let prompts = cfg.prompts.clone().map(|path| prompt_index::spawn(path, tx.clone()));
     std::thread::Builder::new()
         .name("claunch-index".into())
-        .spawn(move || worker(cfg, tx, cmd_rx))
+        .spawn(move || worker(cfg, tx, index_rx, prompts))
         .expect("no se pudo crear el hilo de índice");
+    std::thread::Builder::new()
+        .name("claunch-router".into())
+        .spawn(move || route(cmd_rx, index_tx, limits))
+        .expect("no se pudo crear el hilo de órdenes");
     (rx, cmd_tx)
 }
 
-fn worker(cfg: ScanConfig, tx: Sender<WorkerMsg>, cmds: Receiver<WorkerCmd>) {
+/// Reparte las órdenes de la interfaz. El hilo del índice pasa segundos (minutos
+/// en el primer índice de un historial grande) sin mirar su canal: si las de
+/// límites pasaran por él, la `r` del panel esperaría a que terminara. Cuando
+/// la interfaz suelta su emisor, se acaba y el índice se entera.
+fn route(cmds: Receiver<WorkerCmd>, index: Sender<WorkerCmd>, limits: Option<Sender<limits::LimitsCmd>>) {
+    for cmd in cmds {
+        match cmd {
+            WorkerCmd::Refresh => {
+                if index.send(WorkerCmd::Refresh).is_err() {
+                    return;
+                }
+            }
+            WorkerCmd::Limits(c) => {
+                if let Some(l) = &limits {
+                    let _ = l.send(c);
+                }
+            }
+        }
+    }
+}
+
+fn worker(cfg: ScanConfig, tx: Sender<WorkerMsg>, cmds: Receiver<WorkerCmd>, prompts: Option<Sender<Vec<SessionMeta>>>) {
     let mut st = State::new(cfg, load_index());
+    // Solo desde las publicaciones tras reindexar: el índice de disco puede
+    // traer huellas viejas, y leer con ellas sería trabajo perdido.
+    st.prompts = prompts;
     let (mut last_live, _) = st.scan_live();
     let _ = tx.send(WorkerMsg::Live(Arc::new(last_live.clone())));
     let _ = tx.send(WorkerMsg::Aliases(Arc::new(st.aliases.clone())));
     if !st.metas.is_empty() || !st.roots.is_empty() {
-        let _ = tx.send(WorkerMsg::Catalog(Arc::new(Catalog::build(&st.all_metas(), &st.roots))));
+        let mut catalog = Catalog::build(&st.all_metas(), &st.roots);
+        crate::handoff::decorate(&mut catalog);
+        let _ = tx.send(WorkerMsg::Catalog(Arc::new(catalog)));
     }
 
     let full = |st: &mut State, tx: &Sender<WorkerMsg>| {
@@ -529,6 +582,8 @@ fn worker(cfg: ScanConfig, tx: Sender<WorkerMsg>, cmds: Receiver<WorkerCmd>) {
                 }
                 continue;
             }
+            // Van al hilo de límites (`route`); aquí no llegan.
+            Ok(WorkerCmd::Limits(_)) => continue,
             Err(RecvTimeoutError::Disconnected) => return,
             Err(RecvTimeoutError::Timeout) => {}
         }
@@ -559,7 +614,7 @@ mod tests {
         let base = std::env::temp_dir().join("claunch-tests").join(name);
         let _ = std::fs::remove_dir_all(&base);
         let sources = harnesses.iter().map(|h| (*h, base.join(h.id()))).collect();
-        ScanConfig { sources, roots: Vec::new(), depth: 0, exclude: Vec::new(), usage: false, markers: base.join("live") }
+        ScanConfig { sources, markers: base.join("live"), ..Default::default() }
     }
 
     fn meta(h: Harness, id: &str, cwd: &str, started_ms: i64) -> SessionMeta {
@@ -632,20 +687,18 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let cwd = dir.to_string_lossy().into_owned();
         let c = Catalog::build(&[meta(Harness::Claude, "c1", &cwd, 10), meta(Harness::Pi, "p1", &format!("{cwd}{}", paths::SEP), 20)], &[]);
-        assert_eq!(c.harnesses, [Harness::Claude, Harness::Pi]);
-        assert!(c.mixed());
+        let harnesses = |c: &Catalog| c.sessions.iter().map(|s| s.meta.harness).collect::<Vec<_>>();
+        assert_eq!(harnesses(&c), [Harness::Pi, Harness::Claude]);
         // Las dos caen en el mismo repo, la más reciente primero.
         assert_eq!(c.repos.len(), 1);
         assert_eq!(c.sessions[0].meta.id, "p1");
         // Claude se reanuda con la unidad en minúscula; el resto, como la da el sistema.
         assert_eq!(c.session("c1").unwrap().launch_cwd, paths::normalize(&dir));
         assert_eq!(c.session("p1").unwrap().launch_cwd, paths::natural(&dir));
-        assert!(!Catalog::build(&[meta(Harness::Codex, "x", &cwd, 1)], &[]).mixed());
         // Las ocultas (subagentes, archivadas) siguen en el índice pero no se listan.
         let hidden = SessionMeta { hidden: true, ..meta(Harness::Codex, "hija", &cwd, 30) };
         let c = Catalog::build(&[meta(Harness::Claude, "c1", &cwd, 10), hidden], &[]);
-        assert_eq!(c.sessions.len(), 1);
-        assert_eq!(c.harnesses, [Harness::Claude]);
+        assert_eq!(harnesses(&c), [Harness::Claude]);
     }
 
     #[test]
@@ -886,5 +939,29 @@ mod tests {
         assert!(parse_index(br#"{"version":1,"sessions":[],"roots":["/r"]}"#).roots.is_empty());
         assert!(parse_index(br#"{"version":99,"sessions":[],"roots":["/r"]}"#).roots.is_empty());
         assert_eq!(parse_index(b"no es json").version, 0);
+    }
+
+    #[test]
+    fn limits_orders_do_not_wait_for_the_index() {
+        let (ui, cmds) = mpsc::channel();
+        // El índice no lee su canal (está reindexando).
+        let (index, _busy) = mpsc::channel();
+        let (limits_tx, limits_rx) = mpsc::channel();
+        let router = std::thread::spawn(move || route(cmds, index, Some(limits_tx)));
+        ui.send(WorkerCmd::Refresh).unwrap();
+        ui.send(WorkerCmd::Limits(limits::LimitsCmd::Refresh { antigravity: true })).unwrap();
+        let got = limits_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(matches!(got, limits::LimitsCmd::Refresh { antigravity: true }));
+        // Sin hilo de límites (`show_usage = false`) se descartan; al soltar la interfaz, acaba.
+        drop(ui);
+        router.join().unwrap();
+        let (ui, cmds) = mpsc::channel();
+        let (index, index_rx) = mpsc::channel();
+        ui.send(WorkerCmd::Limits(limits::LimitsCmd::Refresh { antigravity: false })).unwrap();
+        ui.send(WorkerCmd::Refresh).unwrap();
+        drop(ui);
+        route(cmds, index, None);
+        assert!(matches!(index_rx.try_recv(), Ok(WorkerCmd::Refresh)));
+        assert!(index_rx.try_recv().is_err());
     }
 }

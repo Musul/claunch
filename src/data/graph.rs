@@ -10,7 +10,6 @@
 use std::collections::HashMap;
 
 use super::{Aliases, Catalog, LiveSession};
-use crate::harness::Harness;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Status {
@@ -212,13 +211,9 @@ fn node(key: &str, last_ms: i64, catalog: &Catalog, live: &HashMap<String, LiveS
             .map(|r| r.name.clone())
             .or_else(|| l.and_then(|l| std::path::Path::new(&l.cwd).file_name().map(|n| n.to_string_lossy().into_owned())))
             .unwrap_or_default();
-        // Las sesiones que no son de Claude dicen de qué agente son.
+        // Cada ficha dice de qué agente es, también las de Claude: ya no es el implícito.
         let harness = s.map(|s| s.meta.harness).or(l.map(|l| l.harness)).unwrap_or_default();
-        let sub = match (harness, repo.is_empty()) {
-            (Harness::Claude, _) => repo,
-            (h, true) => h.tag().to_string(),
-            (h, false) => format!("{} · {repo}", h.tag()),
-        };
+        let sub = if repo.is_empty() { harness.tag().to_string() } else { format!("{} · {repo}", harness.tag()) };
         let status = match l {
             Some(l) if l.is_busy() => Status::Busy,
             Some(l) if l.is_waiting() => Status::Waiting,
@@ -256,6 +251,7 @@ mod tests {
     use super::*;
     use crate::data::SessionMeta;
     use crate::data::sessions::PeerLink;
+    use crate::harness::Harness;
     use std::path::PathBuf;
 
     fn meta(id: &str, links: Vec<PeerLink>) -> SessionMeta {
@@ -304,7 +300,8 @@ mod tests {
         }
         let g = build(&catalog, &live, &Aliases::new(), 1_000, 10_000, 20);
         let sub = |id: &str| g.nodes.iter().find(|n| n.session_id.as_deref() == Some(id)).map(|n| n.sub.clone()).unwrap();
-        assert!(!sub("A").contains("claude"), "{}", sub("A"));
+        // Claude se nombra como los demás.
+        assert!(sub("A").starts_with("claude · "), "{}", sub("A"));
         assert!(sub("X").starts_with("codex · "), "{}", sub("X"));
         // Abierta por claunch y aún sin sesión en el índice: el agente y la carpeta.
         assert_eq!(sub("claunch:9"), "pi · app");

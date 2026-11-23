@@ -4,6 +4,7 @@
 mod claude_settings;
 mod config;
 mod data;
+mod handoff;
 mod harness;
 mod launch;
 mod log;
@@ -16,8 +17,8 @@ mod util;
 use std::process::ExitCode;
 
 const HELP: &str = "\
-claunch — launcher de sesiones de agentes de código
-          (Claude Code, Codex, opencode, Antigravity y Pi)
+claunch — el centro de mando de tus agentes de código
+          Claude Code, Codex, opencode, Antigravity y Pi
 
 uso:
   claunch                       abre la TUI
@@ -27,7 +28,9 @@ uso:
                                 (--installed: solo los nombres de los instalados)
   claunch bypass [status|on|off] [--yes]
                                 bypass global de permisos de Claude (~/.claude/settings.json)
-  claunch usage [--json]        uso del plan de Claude (ventanas de 5 h y 7 días)
+  claunch usage [--json] [--agy]
+                                límites y consumo de hoy de todos los agentes
+                                (--agy: pregunta también a Antigravity)
   claunch demo                  la interfaz con datos de ejemplo (para mostrarla)
 ";
 
@@ -58,7 +61,7 @@ fn main() -> ExitCode {
         Some("setup") => setup::main(rest),
         Some("open") => open_set(rest),
         Some("agents" | "harness" | "harnesses") => report(ui::agents(rest)),
-        Some("usage") => data::usage::cli(rest),
+        Some("usage") => data::limits::cli(rest),
         Some("snapshot") => report(ui::snapshot(rest)),
         Some("demo") => report(ui::run_demo()),
         Some("-h" | "--help" | "help") => {

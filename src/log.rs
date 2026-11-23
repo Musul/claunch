@@ -20,7 +20,15 @@ pub fn write(level: &str, msg: &str) {
         let _ = std::fs::rename(&path, dir.join("claunch.log.1"));
     }
     let now = jiff::Timestamp::now();
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true).append(true);
+    // Puede citar títulos de sesión (sacados de los prompts): 0600 al crearlo.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    if let Ok(mut f) = opts.open(&path) {
         let _ = writeln!(f, "{now} {level} {msg}");
     }
 }

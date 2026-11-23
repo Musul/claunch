@@ -49,6 +49,9 @@ pub struct LaunchItem {
     pub fixed_title: bool,
     /// Id de la sesión, si se conoce antes de arrancar.
     pub session_id: Option<String>,
+    /// Lleva un primer prompt (traspaso): el programa no puede ser un shim
+    /// `.cmd`, que no admite saltos de línea (ver `paths::resolve_npm_shim`).
+    pub first_prompt: bool,
 }
 
 /// Cómo se reparten los elementos (pestañas de Windows Terminal o ventanas de tmux).
@@ -195,13 +198,18 @@ impl Env {
 
     fn spec_for(&self, item: &LaunchItem) -> anyhow::Result<RunSpec> {
         let cmd = self.command(item.harness)?;
+        // Con primer prompt, el shim de npm se cambia por su programa real.
+        let (program, prefix) = match item.first_prompt.then(|| paths::resolve_npm_shim(Path::new(&cmd[0]))).flatten() {
+            Some(real) => (PathBuf::from(&real[0]), real[1..].to_vec()),
+            None => (PathBuf::from(&cmd[0]), Vec::new()),
+        };
         Ok(RunSpec {
             token: uuid::Uuid::new_v4().simple().to_string(),
             // Claude compara el `cwd` como texto: siempre con la unidad en minúscula.
             cwd: if item.harness == Harness::Claude { paths::normalize(&item.cwd) } else { item.cwd.clone() },
             harness: item.harness,
-            program: PathBuf::from(&cmd[0]),
-            args: cmd[1..].iter().cloned().chain(item.args.iter().cloned()).collect(),
+            program,
+            args: prefix.into_iter().chain(cmd[1..].iter().cloned()).chain(item.args.iter().cloned()).collect(),
             title: item.title.clone(),
             label: item.label.clone(),
             session_id: item.session_id.clone(),
@@ -294,7 +302,8 @@ impl Env {
         let mut tokens = Vec::with_capacity(items.len());
         for (item, spec) in items.iter().zip(specs) {
             let spec_path = dir.join(format!("{}.json", spec.token));
-            crate::util::write_atomic(&spec_path, &serde_json::to_vec_pretty(&spec)?)?;
+            // 0600 en Unix: puede llevar un primer prompt con extractos de la conversación.
+            crate::util::write_private(&spec_path, &serde_json::to_vec_pretty(&spec)?)?;
             let cmd = self.shell_cmdline(item, &spec_path)?;
             tokens.push((spec.token.clone(), item.title.clone()));
             prepared.push((item, cmd));
@@ -502,10 +511,22 @@ fn ignore_ctrl_c() {
 #[cfg(not(any(windows, unix)))]
 fn ignore_ctrl_c() {}
 
-const ACCENT: &str = "\x1b[38;2;217;119;87m";
+/// Marfil de la paleta Grafito (`theme::ACCENT`), en ANSI truecolor.
+const ACCENT: &str = "\x1b[38;2;242;238;228m";
 const DIM: &str = "\x1b[2m";
 const BOLD: &str = "\x1b[1m";
 const RESET: &str = "\x1b[0m";
+
+/// Primera línea de cada pestaña: `❯ claunch · <repo> · <título> · <Agente>`.
+/// El agente va siempre, también Claude: ya no es el implícito.
+fn banner(spec: &RunSpec) -> String {
+    format!(
+        "{ACCENT}❯{RESET} {DIM}claunch ·{RESET} {BOLD}{}{RESET} {DIM}· {} · {}{RESET}",
+        spec.label,
+        spec.title,
+        spec.harness.label()
+    )
+}
 
 /// Arranca el harness y espera. `markers` es la carpeta donde se avisa de que
 /// la sesión está abierta (la de la TUI que la lanzó).
@@ -513,8 +534,7 @@ fn run_spec(spec: &RunSpec, set_title: bool, markers: &Path) -> anyhow::Result<i
     if set_title {
         print!("\x1b]0;{}\x07", spec.title.replace(['\x07', '\x1b'], ""));
     }
-    let agent = if spec.harness == Harness::Claude { String::new() } else { format!(" {DIM}· {}{RESET}", spec.harness.label()) };
-    println!("{ACCENT}✳{RESET} {DIM}claunch ·{RESET} {BOLD}{}{RESET} {DIM}· {}{RESET}{agent}", spec.label, spec.title);
+    println!("{}", banner(spec));
     // Lo que este ejecutable no admite se quita antes de arrancar (la consulta
     // puede tardar unos segundos: Ctrl+C aún corta). El aviso se repite al
     // salir, por si el harness limpia la pantalla.
@@ -618,6 +638,7 @@ mod tests {
             tab_color: Some("#D97757".into()),
             fixed_title: false,
             session_id: None,
+            first_prompt: false,
         }
     }
 
@@ -680,6 +701,32 @@ mod tests {
     }
 
     #[test]
+    fn a_first_prompt_skips_the_npm_shim() {
+        let dir = std::env::temp_dir().join("claunch-tests").join(format!("spec-shim-{}", std::process::id()));
+        let exe = dir.join("node_modules").join("@demo").join("cli").join("bin").join("demo.exe");
+        std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        std::fs::write(&exe, "").unwrap();
+        let shim = dir.join("demo.cmd");
+        std::fs::write(&shim, "@ECHO off\r\nSETLOCAL\r\n\"%dp0%\\node_modules\\@demo\\cli\\bin\\demo.exe\"   %*\r\n").unwrap();
+        let e = env(&[(Harness::Opencode, &[shim.to_str().unwrap(), "--previo"])]);
+        let mut it = item("x");
+        it.harness = Harness::Opencode;
+        it.args = vec!["--prompt=hola\nadiós".into()];
+        // Sin primer prompt se lanza lo configurado, tal cual.
+        assert_eq!(e.spec_for(&it).unwrap().program, shim);
+        it.first_prompt = true;
+        let spec = e.spec_for(&it).unwrap();
+        if cfg!(windows) {
+            assert_eq!(spec.program, exe);
+        } else {
+            // En Linux no hay shims `.cmd`: nada que resolver.
+            assert_eq!(spec.program, shim);
+        }
+        assert_eq!(spec.args, ["--previo", "--prompt=hola\nadiós"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn markers_go_next_to_the_spec() {
         let data = std::env::temp_dir().join("claunch-tests").join("datos-tui");
         assert_eq!(markers_dir_for(&data.join("launch").join("abc.json")), data.join("live"));
@@ -719,6 +766,18 @@ mod tests {
         let new = RunSpec { harness: Harness::Opencode, ..spec };
         let back: RunSpec = serde_json::from_str(&serde_json::to_string(&new).unwrap()).unwrap();
         assert_eq!(back.harness, Harness::Opencode);
+    }
+
+    #[test]
+    fn banner_names_the_agent_even_for_claude() {
+        let old = r#"{"token":"t","cwd":"/r","program":"claude","args":[],"title":"app · claude · nueva","label":"app","session_id":null}"#;
+        let spec: RunSpec = serde_json::from_str(old).unwrap();
+        // Sin las secuencias ANSI (todas acaban en «m»).
+        let plain = |s: String| s.split('\x1b').map(|p| p.split_once('m').map_or(p, |(_, t)| t)).collect::<String>();
+        let claude = banner(&spec);
+        assert!(!claude.contains("217;119;87"), "la marca ya no es coral: {claude:?}");
+        assert_eq!(plain(claude), "❯ claunch · app · app · claude · nueva · Claude Code");
+        assert_eq!(plain(banner(&RunSpec { harness: Harness::Pi, ..spec })), "❯ claunch · app · app · claude · nueva · Pi");
     }
 
     #[test]

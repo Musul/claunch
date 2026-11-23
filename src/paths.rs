@@ -47,6 +47,97 @@ pub fn launch_dir() -> PathBuf {
     data_dir().join("launch")
 }
 
+/// Últimos datos de uso de cada agente (`<agente>.json`). El `usage.json` de
+/// Claude sigue en `data_dir()`: lo comparten las ventanas de la 0.4.
+pub fn usage_dir() -> PathBuf {
+    data_dir().join("usage")
+}
+
+/// Traspasos: una subcarpeta `<token>` por traspaso y el registro `links.json`.
+pub fn handoff_dir() -> PathBuf {
+    data_dir().join("handoff")
+}
+
+/// Índice de los prompts del usuario para el filtro (`data::prompt_index`).
+/// Aparte de `index.json`, que se reescribe entero cada 20 s.
+pub fn prompt_index_path() -> PathBuf {
+    data_dir().join("prompt-index.json")
+}
+
+/// Programa real detrás de un shim `.cmd` de npm, con sus argumentos previos
+/// (`opencode.cmd` → `[…\opencode.exe]`; `pi.cmd` → `[node, …\dist\cli.js]`).
+/// `None` si no es un shim que se sepa resolver: se lanza tal cual.
+///
+/// Hace falta para pasar un primer prompt: hacia un `.cmd`, Rust se niega a
+/// lanzar argumentos con saltos de línea y cmd.exe corta la línea hacia los
+/// 8 000 caracteres. El shim de npm no fija nada más que el programa, así que
+/// lanzar este directamente es equivalente. En Linux npm crea enlaces a
+/// scripts con shebang, que no tienen ese problema: siempre `None`.
+#[cfg(windows)]
+pub fn resolve_npm_shim(program: &Path) -> Option<Vec<String>> {
+    let ext = program.extension()?.to_string_lossy().to_ascii_lowercase();
+    if ext != "cmd" {
+        return None;
+    }
+    let dir = program.parent()?;
+    // Un shim de npm ocupa unos cientos de bytes: uno grande no es suyo.
+    if std::fs::metadata(program).ok()?.len() > 64 * 1024 {
+        return None;
+    }
+    let text = std::fs::read_to_string(program).ok()?;
+    parse_npm_shim(&text, dir, &|p| p.is_file(), &|| which("node.exe").map(|n| n.to_string_lossy().into_owned()))
+}
+
+#[cfg(not(windows))]
+pub fn resolve_npm_shim(_program: &Path) -> Option<Vec<String>> {
+    None
+}
+
+/// Lee un shim de `cmd-shim` (el que genera npm): la línea que termina en `%*`
+/// lleva entre comillas el programa y sus argumentos previos, con rutas
+/// relativas a la carpeta del shim (`%dp0%` o `%~dp0`). `"%_prog%"` es
+/// `<carpeta>\node.exe` si existe y, si no, `node` del PATH (`which_node`).
+/// Todo lo que no encaje con esa forma da `None`. `exists` y `which_node` se
+/// reciben para poder probarlo en cualquier sistema.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn parse_npm_shim(text: &str, dir: &Path, exists: &dyn Fn(&Path) -> bool, which_node: &dyn Fn() -> Option<String>) -> Option<Vec<String>> {
+    let line = text.lines().rev().find(|l| l.trim_end().ends_with("%*"))?;
+    let line = &line[..line.rfind("%*")?];
+    let local = |raw: &str| -> Option<PathBuf> {
+        let rest = raw.strip_prefix("%dp0%").or_else(|| raw.strip_prefix("%~dp0"))?;
+        let parts: Vec<&str> = rest.split(['\\', '/']).filter(|s| !s.is_empty()).collect();
+        (!parts.is_empty() && !rest.contains('%') && !parts.contains(&"..")).then(|| parts.iter().fold(dir.to_path_buf(), |p, s| p.join(s)))
+    };
+    let node = || {
+        let local = dir.join("node.exe");
+        if exists(&local) { Some(local.to_string_lossy().into_owned()) } else { which_node() }
+    };
+    let mut out = Vec::new();
+    // Solo cuenta lo que va entre comillas (`title %COMSPEC%` no lo está),
+    // salvo el `node` suelto de los shims antiguos (`node  "%~dp0\…\cli.js" %*`).
+    for (i, part) in line.split('"').enumerate() {
+        if i % 2 == 0 {
+            if i == 0 && part.split_whitespace().last().is_some_and(|w| w.eq_ignore_ascii_case("node")) {
+                out.push(node()?);
+            }
+            continue;
+        }
+        let quoted = part;
+        if quoted == "%_prog%" {
+            out.push(node()?);
+        } else {
+            let p = local(quoted)?;
+            if !exists(&p) {
+                return None;
+            }
+            out.push(p.to_string_lossy().into_owned());
+        }
+    }
+    // Otro `.cmd` detrás no arregla nada: mejor lanzar el original.
+    let batch = |s: &String| Path::new(s).extension().is_some_and(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat"));
+    (!out.is_empty() && !batch(&out[0])).then_some(out)
+}
+
 /// Expande `~` y variables `%VAR%` simples.
 pub fn expand(raw: &str) -> PathBuf {
     let mut s = raw.trim().to_string();
@@ -285,6 +376,48 @@ mod tests {
         let inside = home().join("proyectos").join("app");
         assert_eq!(display(&inside), format!("~{SEP}proyectos{SEP}app"));
         assert_eq!(display(&home()), "~");
+    }
+
+    /// Shims inventados con la forma de los que genera npm (`cmd-shim`).
+    const SHIM_EXE: &str = "@ECHO off\r\nGOTO start\r\n:find_dp0\r\nSET dp0=%~dp0\r\nEXIT /b\r\n:start\r\nSETLOCAL\r\nCALL :find_dp0\r\n\"%dp0%\\node_modules\\@demo\\cli\\bin\\demo.exe\"   %*\r\n";
+    const SHIM_JS: &str = "@ECHO off\r\nGOTO start\r\n:find_dp0\r\nSET dp0=%~dp0\r\nEXIT /b\r\n:start\r\nSETLOCAL\r\nCALL :find_dp0\r\n\r\nIF EXIST \"%dp0%\\node.exe\" (\r\n  SET \"_prog=%dp0%\\node.exe\"\r\n) ELSE (\r\n  SET \"_prog=node\"\r\n  SET PATHEXT=%PATHEXT:;.JS;=;%\r\n)\r\n\r\nendLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & \"%_prog%\"  \"%dp0%\\node_modules\\@demo\\agente\\dist\\cli.js\" %*\r\n";
+    const SHIM_OLD: &str = "@IF EXIST \"%~dp0\\node.exe\" (\r\n  \"%~dp0\\node.exe\"  \"%~dp0\\node_modules\\demo\\cli.js\" %*\r\n) ELSE (\r\n  @SETLOCAL\r\n  node  \"%~dp0\\node_modules\\demo\\cli.js\" %*\r\n)\r\n";
+
+    #[test]
+    fn npm_shims_are_resolved_to_their_program() {
+        let tmp = std::env::temp_dir().join("claunch-tests").join(format!("shims-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let exe = tmp.join("node_modules").join("@demo").join("cli").join("bin").join("demo.exe");
+        let js = tmp.join("node_modules").join("@demo").join("agente").join("dist").join("cli.js");
+        let old = tmp.join("node_modules").join("demo").join("cli.js");
+        for f in [&exe, &js, &old] {
+            std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+            std::fs::write(f, "").unwrap();
+        }
+        let s = |p: &Path| p.to_string_lossy().into_owned();
+        let node = || Some("C:\\node\\node.exe".to_string());
+        let exists = |p: &Path| p.is_file();
+        assert_eq!(parse_npm_shim(SHIM_EXE, &tmp, &exists, &node), Some(vec![s(&exe)]));
+        // Sin node.exe junto al shim: el del PATH.
+        assert_eq!(parse_npm_shim(SHIM_JS, &tmp, &exists, &node), Some(vec!["C:\\node\\node.exe".to_string(), s(&js)]));
+        assert_eq!(parse_npm_shim(SHIM_OLD, &tmp, &exists, &node), Some(vec!["C:\\node\\node.exe".to_string(), s(&old)]));
+        // Con node.exe junto al shim, ese.
+        std::fs::write(tmp.join("node.exe"), "").unwrap();
+        assert_eq!(parse_npm_shim(SHIM_JS, &tmp, &exists, &node).unwrap()[0], s(&tmp.join("node.exe")));
+        // Sin node en ningún sitio, o con el programa borrado, o con otra forma: tal cual.
+        std::fs::remove_file(tmp.join("node.exe")).unwrap();
+        assert_eq!(parse_npm_shim(SHIM_JS, &tmp, &exists, &|| None), None);
+        std::fs::remove_file(&exe).unwrap();
+        assert_eq!(parse_npm_shim(SHIM_EXE, &tmp, &exists, &node), None);
+        assert_eq!(parse_npm_shim("@echo off\r\nnpx demo %*\r\n", &tmp, &exists, &node), None);
+        assert_eq!(parse_npm_shim("\"%dp0%\\otro.cmd\" %*", &tmp, &|_: &Path| true, &node), None);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn npm_shims_only_exist_on_windows() {
+        assert_eq!(resolve_npm_shim(Path::new("/usr/bin/opencode.cmd")), None);
     }
 
     #[cfg(not(windows))]

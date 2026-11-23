@@ -298,6 +298,7 @@ mod tests {
             tab_color: None,
             fixed_title: false,
             session_id: None,
+            first_prompt: false,
         }
     }
 

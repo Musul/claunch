@@ -1,7 +1,7 @@
 //! Modo demo: datos de ejemplo para capturas y presentaciones.
 //!
 //! `claunch demo` abre la interfaz con un equipo ficticio (repos, sesiones en
-//! vivo, uso del plan y mensajes entre sesiones) y `claunch snapshot … --demo`
+//! vivo, límites de los agentes y mensajes entre sesiones) y `claunch snapshot … --demo`
 //! la renderiza a HTML. No lee el historial real ni consulta la red, y no
 //! escribe nada: la configuración queda en solo lectura, los lanzamientos se
 //! descartan y el bypass global no se puede tocar.
@@ -14,8 +14,9 @@ use super::app::App;
 use crate::claude_settings::BypassStatus;
 use crate::config::{Config, LaunchOptions, SessionRef, SessionSet, SetEntry, SetLayout, SetWindow};
 use crate::data::sessions::PeerLink;
-use crate::data::usage::{Limit, Usage};
-use crate::data::{Aliases, Catalog, LiveSession, RootKind, Repo, Session, SessionMeta, UsageState};
+use crate::data::limits::{AgentState, AgentUsage, Source, Today, Tokens, Window};
+use crate::data::prompt_index::PromptIndex;
+use crate::data::{Aliases, Catalog, LiveSession, RootKind, Repo, Session, SessionMeta};
 use crate::harness::Harness;
 use crate::launch::{Env, Terminal};
 use crate::paths;
@@ -188,17 +189,28 @@ pub fn catalog(now: i64) -> Catalog {
             cwd_exists: true,
             subpath: None,
             worktree: None,
+            handoff: handoff_marks(i),
         });
     }
     repos.sort_by(|a, b| b.last_activity_ms.cmp(&a.last_activity_ms).then(a.name.cmp(&b.name)));
     let by_id = sessions.iter().enumerate().map(|(i, s)| (s.meta.id.clone(), i)).collect();
     let repo_by_key = repos.iter().enumerate().map(|(i, r)| (r.key.clone(), i)).collect();
-    let harnesses = Harness::ALL.into_iter().filter(|h| SESSIONS.iter().any(|d| d.harness == *h)).collect();
-    Catalog { sessions, by_id, repos, repo_by_key, harnesses }
+    Catalog { sessions, by_id, repos, repo_by_key }
+}
+
+/// Un traspaso de ejemplo: la migración de cobros (Claude) se continuó en
+/// Codex con los tests de integración.
+fn handoff_marks(i: usize) -> crate::handoff::Marks {
+    match i {
+        0 => crate::handoff::Marks { from: None, to: vec![Harness::Codex] },
+        14 => crate::handoff::Marks { from: Some(Harness::Claude), to: Vec::new() },
+        _ => Default::default(),
+    }
 }
 
 /// Sesiones vivas: (índice, estado, espera, subagentes). Las de Claude publican
-/// su estado y su canal de mensajes; las demás son las que abrió claunch.
+/// su estado y su canal de mensajes; de las demás, la de Codex la abrió claunch
+/// y la de opencode (15) se abrió fuera y se ve por su proceso (marca «ext»).
 fn live(now: i64) -> HashMap<String, LiveSession> {
     let rows: [(usize, &str, Option<&str>, usize); 7] = [
         (0, "busy", None, 2),
@@ -226,33 +238,91 @@ fn live(now: i64) -> HashMap<String, LiveSession> {
                 socket: claude.then(|| format!("demo-pipe-{i}")),
                 bridge_id: None,
                 subagents,
+                external: i == 15,
             };
             (d.id.to_string(), l)
         })
         .collect()
 }
 
+/// Prompts de ejemplo para el filtro `/`: el último de cada sesión y, en
+/// algunas, otros anteriores que no salen en la fila (con `/` + «idempotencia»
+/// aparece la de webhooks y enseña el trozo).
+fn prompts() -> PromptIndex {
+    let earlier = |i: usize| -> &'static [&'static str] {
+        match i {
+            0 => &["revisa la idempotencia de los cobros duplicados", "quita el endpoint v1 cuando migren todos"],
+            3 => &["usa una cola con idempotencia para los reintentos"],
+            5 => &["comprueba que no se registra el número de tarjeta"],
+            15 => &["calcula cuánto ocupa el almacén con los índices nuevos"],
+            _ => &[],
+        }
+    };
+    let rows: Vec<(Harness, &str, Vec<&str>)> = SESSIONS
+        .iter()
+        .enumerate()
+        .map(|(i, d)| (d.harness, d.id, earlier(i).iter().copied().chain([d.prompt]).collect()))
+        .collect();
+    let refs: Vec<(Harness, &str, &[&str])> = rows.iter().map(|(h, id, p)| (*h, *id, p.as_slice())).collect();
+    PromptIndex::with(&refs)
+}
+
 fn aliases() -> Aliases {
     SESSIONS.iter().enumerate().filter(|(_, d)| d.harness == Harness::Claude).map(|(i, d)| (pipe(i), d.id.to_string())).collect()
 }
 
-fn usage(now: i64) -> UsageState {
-    let limit = |label: &str, short: &str, pct: f64, resets: i64, rank: u8| Limit {
+/// Límites de ejemplo: un caso de cada tipo de la fila (porcentaje, consumo de
+/// hoy y «sin datos»), con los valores del ejemplo aprobado.
+fn usage(now: i64) -> std::collections::BTreeMap<Harness, AgentState> {
+    let window = |label: &str, short: &str, pct: f64, resets: i64, rank: u8| Window {
         label: label.into(),
         short: short.into(),
-        pct,
+        pct: Some(pct),
         resets_ms: Some(now + resets),
         active: true,
+        limited: false,
         rank,
     };
-    UsageState::Ready(Usage {
-        limits: vec![
-            limit("sesión (5 h)", "5 h", 38.0, 2 * HOUR + 10 * MIN, 0),
-            limit("semana", "semana", 61.0, 28 * HOUR, 1),
-        ],
-        plan: Some("max".into()),
-        fetched_ms: now,
-    })
+    let agent = |h: Harness, source: Source, age: i64| AgentUsage { observed_ms: now - age, ..AgentUsage::empty(h, source, now) };
+    let claude = AgentUsage {
+        plan: Some("Max".into()),
+        windows: vec![window("sesión (5 h)", "5 h", 38.0, 2 * HOUR + 10 * MIN, 0), window("semana", "semana", 61.0, 28 * HOUR, 1)],
+        ..agent(Harness::Claude, Source::Api, 0)
+    };
+    let codex = AgentUsage {
+        plan: Some("Plus".into()),
+        windows: vec![window("5 h", "5 h", 12.0, 3 * HOUR, 0), window("semana", "sem", 7.0, 5 * 24 * HOUR, 1)],
+        ..agent(Harness::Codex, Source::LocalLog, 25 * MIN)
+    };
+    let opencode = AgentUsage {
+        plan: Some("Go".into()),
+        windows: vec![window("5 h", "5 h", 22.0, 4 * HOUR, 0), window("semana", "semana", 76.0, 3 * 24 * HOUR, 1), window("mes", "mes", 41.0, 12 * 24 * HOUR, 3)],
+        today: Some(Today {
+            tokens: Tokens { fresh_in: 500_000, cache_read: 73_300_000, cache_write: 0, output: 250_000, reasoning: 190_000 },
+            cost_usd: Some(0.0),
+            cost_estimated: false,
+            since_ms: now - 10 * HOUR,
+        }),
+        ..agent(Harness::Opencode, Source::AgentCli, 3 * MIN)
+    };
+    let pi = AgentUsage {
+        today: Some(Today {
+            tokens: Tokens { fresh_in: 600_000, cache_read: 73_300_000, cache_write: 0, output: 100_000, reasoning: 30_000 },
+            cost_usd: Some(0.42),
+            cost_estimated: true,
+            since_ms: now - 10 * HOUR,
+        }),
+        ..agent(Harness::Pi, Source::LocalLog, 0)
+    };
+    let agy = AgentState::NoData { reason: "sin consultar todavía: pulsa r en este panel (unos 20 s)".into(), last: None };
+    [
+        (Harness::Claude, AgentState::Ready(claude)),
+        (Harness::Codex, AgentState::Ready(codex)),
+        (Harness::Opencode, AgentState::Ready(opencode)),
+        (Harness::Antigravity, agy),
+        (Harness::Pi, AgentState::Ready(pi)),
+    ]
+    .into()
 }
 
 fn sets() -> Vec<SessionSet> {
@@ -293,7 +363,7 @@ pub fn refresh(app: &mut App) {
     app.catalog = Arc::new(catalog(now));
     app.live = Arc::new(live(now));
     app.aliases = Arc::new(aliases());
-    app.usage = usage(now);
+    app.limits = usage(now);
 }
 
 pub fn app() -> App {
@@ -314,6 +384,7 @@ pub fn app() -> App {
     });
     app.bypass = Ok(BypassStatus { enabled: false, mode: None, blocked_by_policy: false });
     app.toasts.clear();
+    app.prompts = Arc::new(prompts());
     refresh(&mut app);
     app.loaded = true;
     app.sync_lists();
@@ -343,9 +414,40 @@ mod tests {
     }
 
     #[test]
+    fn the_demo_filter_finds_sessions_by_their_prompts() {
+        let app = app();
+        let ids: Vec<&str> = app.recent_rows("idempotencia").into_iter().map(|i| app.catalog.sessions[i].meta.id.as_str()).collect();
+        assert_eq!(ids, [SESSIONS[0].id, SESSIONS[3].id]);
+        let s = app.catalog.session(SESSIONS[3].id).unwrap();
+        assert_eq!(app.prompt_excerpt(s, "idempotencia", 80).as_deref(), Some("usa una cola con idempotencia para los reintentos"));
+    }
+
+    #[test]
+    fn rows_that_match_only_by_a_prompt_show_it_in_the_two_panel_layout() {
+        use crate::ui::testutil::{ch, render, row_text, typed};
+        // A 140×40 (el tamaño de las capturas), Recientes comparte la pantalla con
+        // Repositorios y las filas llevan marcas, repo y rama: el trozo del prompt
+        // tiene que caber igual, con la palabra entera.
+        for filter in ["idempotencia", "tarjeta"] {
+            let mut app = app();
+            app.on_key(ch('2'));
+            app.on_key(ch('/'));
+            typed(&mut app, filter);
+            let n = app.recent_rows(filter).iter().filter(|&&i| app.hidden_word(&app.catalog.sessions[i], filter).is_some()).count();
+            assert!(n > 0, "«{filter}» casa por algún prompt");
+            let buf = render(&mut app, 140, 40);
+            let rows: Vec<String> = (0..40).map(|y| row_text(&buf, y)).collect();
+            let shown = rows.iter().filter(|r| r.split('«').skip(1).any(|q| q.split('»').next().unwrap_or("").contains(filter))).count();
+            assert_eq!(shown, n, "«{filter}»:\n{}", rows.join("\n"));
+        }
+    }
+
+    #[test]
     fn demo_shows_every_harness() {
         let app = app();
-        assert_eq!(app.catalog.harnesses, Harness::ALL);
+        for h in Harness::ALL {
+            assert!(app.catalog.sessions.iter().any(|s| s.meta.harness == h), "{h:?}");
+        }
         assert_eq!(app.installed(), Harness::ALL);
         // Solo Claude habla entre sesiones: las demás no llevan mensajes.
         assert!(app.catalog.sessions.iter().all(|s| s.meta.harness == Harness::Claude || s.meta.links.is_empty()));

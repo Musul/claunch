@@ -13,7 +13,9 @@
 //! con un `procStart` propio (en Linux, arranque del sistema y ticks, que no
 //! dependen del reloj). claunch sabe así que la sesión está abierta; si
 //! trabaja o no lo dice lo último que guardó el harness, y si espera un
-//! permiso no se sabe. Las sesiones abiertas fuera de claunch no se ven.
+//! permiso no se sabe. Las abiertas fuera de claunch las añade `external`
+//! (marca «ext») solo cuando su proceso se une a la sesión sin duda: lo que
+//! no se puede unir así sigue sin verse (ver `docs/sesiones-externas.md`).
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -43,6 +45,9 @@ pub struct LiveSession {
     pub bridge_id: Option<String>,
     /// Subagentes con actividad reciente (lo rellena el worker).
     pub subagents: usize,
+    /// Abierta fuera de claunch y detectada por su proceso (marca «ext»; ver
+    /// `external`). Solo la pone `external::Tracker`.
+    pub external: bool,
 }
 
 impl LiveSession {
@@ -119,6 +124,7 @@ pub fn scan(claude_home: &Path) -> HashMap<String, LiveSession> {
                 socket: raw.socket.filter(|s| !s.is_empty()),
                 bridge_id: raw.bridge_id.filter(|s| !s.is_empty()),
                 subagents: 0,
+                external: false,
             },
         );
     }
@@ -289,7 +295,14 @@ pub fn process_started(pid: u32) -> Option<String> {
 pub fn process_started(pid: u32) -> Option<String> {
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     let (_, start_ticks) = parse_stat(&stat)?;
-    Some(format!("{TICKS}{}:{start_ticks}", boot_id().unwrap_or_default()))
+    Some(ticks_identity(start_ticks))
+}
+
+/// Identidad de [`process_started`] a partir de los ticks de arranque. La
+/// usa también `procs::list`, para que sus procesos se comparen con los avisos.
+#[cfg(target_os = "linux")]
+pub(super) fn ticks_identity(start_ticks: u64) -> String {
+    format!("{TICKS}{}:{start_ticks}", boot_id().unwrap_or_default())
 }
 
 /// Prefijo del `procStart` propio de claunch en Linux.
@@ -402,7 +415,7 @@ fn parse_lstart(s: &str) -> Option<i64> {
 }
 
 #[cfg(target_os = "linux")]
-fn boot_time_secs() -> Option<i64> {
+pub(super) fn boot_time_secs() -> Option<i64> {
     static BTIME: std::sync::OnceLock<Option<i64>> = std::sync::OnceLock::new();
     *BTIME.get_or_init(|| {
         let text = std::fs::read_to_string("/proc/stat").ok()?;
@@ -411,7 +424,7 @@ fn boot_time_secs() -> Option<i64> {
 }
 
 #[cfg(target_os = "linux")]
-fn clock_ticks() -> Option<u64> {
+pub(super) fn clock_ticks() -> Option<u64> {
     // SAFETY: sysconf solo consulta una constante del sistema.
     let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
     u64::try_from(hz).ok().filter(|h| *h > 0)

@@ -11,8 +11,7 @@ use super::theme::{self, *};
 use super::widgets::{self, ListState, clip, split_line};
 use crate::config::{SessionRef, SetLayout};
 use crate::data::graph::{Graph, Status};
-use crate::data::usage::{Limit, Usage};
-use crate::data::{RootKind, Session, UsageState};
+use crate::data::{RootKind, Session};
 use crate::harness::Harness;
 use crate::{launch, paths, util};
 
@@ -24,7 +23,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     app.flash_rect = None;
     if area.width < 64 || area.height < 18 {
         let p = Paragraph::new(vec![
-            Line::from(Span::styled("✳ claunch", bold(ACCENT))),
+            Line::from(Span::styled("❯ claunch", bold(ACCENT))),
             Line::from(Span::styled(format!("Agranda la terminal (mín. 64×18, ahora {}×{})", area.width, area.height), dim())),
         ]);
         f.render_widget(p, widgets::centered(area, 50, 3));
@@ -97,7 +96,7 @@ fn draw_header(f: &mut Frame, app: &mut App, area: Rect) {
         _ => match (&app.env, &app.cfg_error) {
             (Err(_), _) => vec![Span::styled("  ⚠ entorno de arranque inválido", bold(RED))],
             (_, Some(_)) => vec![Span::styled("  ⚠ config.toml inválido", bold(AMBER))],
-            _ => agent_spans(&app.installed(), w.saturating_sub(used(&l0))),
+            _ => super::limits_view::status_tail(app, w.saturating_sub(used(&l0))),
         },
     };
     if !app.loaded || matches!(app.progress, Some((d, t)) if d < t) {
@@ -107,8 +106,8 @@ fn draw_header(f: &mut Frame, app: &mut App, area: Rect) {
         l0.extend(status);
     }
 
-    // Línea 1: uso del plan. Línea 2: conteos y sesiones en vivo.
-    let usage = usage_spans(app, w, ms);
+    // Línea 1: límites de uso (`limits_view`). Línea 2: conteos y sesiones en vivo.
+    let usage = super::limits_view::row(app, w, ms);
     let counts = count_spans(app, w, ms);
     let lines = match usage {
         Some(u) => vec![right(l0), right(u), right(counts)],
@@ -117,7 +116,7 @@ fn draw_header(f: &mut Frame, app: &mut App, area: Rect) {
     if w > 10 {
         f.render_widget(Paragraph::new(lines), Rect::new(x, area.y, w as u16, 3));
     }
-    // Filete con degradado coral → borde.
+    // Filete con degradado marfil → borde.
     let y = area.y + 3;
     for i in 0..area.width {
         let t = i as f32 / area.width.max(1) as f32;
@@ -126,33 +125,6 @@ fn draw_header(f: &mut Frame, app: &mut App, area: Rect) {
             cell.set_symbol("─").set_fg(color);
         }
     }
-}
-
-/// Rótulo de la cabecera: los agentes que se pueden lanzar, cada uno con su
-/// color, y la versión. Se acorta si no cabe en `room` columnas.
-fn agent_spans(installed: &[Harness], room: usize) -> Vec<Span<'static>> {
-    let version = concat!("v", env!("CARGO_PKG_VERSION"));
-    if installed.is_empty() {
-        // El aviso no puede perderse por falta de sitio: se acorta hasta caber.
-        let texts = ["  ⚠ no encuentro ningún agente (claude, codex, opencode, agy, pi)", "  ⚠ no encuentro ningún agente", "  ⚠ sin agentes"];
-        let text = texts.into_iter().find(|t| util::width(t) <= room).unwrap_or(texts[2]);
-        return vec![Span::styled(text, bold(RED))];
-    }
-    let mut full = vec![Span::raw("  ")];
-    for (i, h) in installed.iter().enumerate() {
-        if i > 0 {
-            full.push(Span::styled(" · ", Style::new().fg(BORDER)));
-        }
-        full.push(Span::styled(h.tag(), Style::new().fg(theme::harness_color(*h))));
-    }
-    full.push(Span::styled(format!("   {version}"), faint()));
-    let width = |v: &[Span<'static>]| v.iter().map(|s| s.width()).sum::<usize>();
-    if width(&full) <= room {
-        return full;
-    }
-    let n = installed.len();
-    let short = format!("  {n} {} · {version}", if n == 1 { "agente" } else { "agentes" });
-    vec![Span::styled(if util::width(&short) <= room { short } else { format!("  {version}") }, faint())]
 }
 
 /// Conteos de la cabecera: repos, sesiones, activas, trabajando y en espera.
@@ -175,7 +147,7 @@ fn count_spans(app: &mut App, w: usize, ms: u128) -> Vec<Span<'static>> {
         live_part.push(Span::styled(busy.to_string(), bold(AMBER)));
         live_part.push(Span::styled(" trabajando", Style::new().fg(AMBER)));
     } else {
-        live_part.push(Span::styled("✳ 0 trabajando", faint()));
+        live_part.push(Span::styled(format!("{} 0 trabajando", widgets::spinner_icon()), faint()));
     }
     if waiting > 0 {
         live_part.push(sep());
@@ -194,102 +166,6 @@ fn count_spans(app: &mut App, w: usize, ms: u128) -> Vec<Span<'static>> {
     full.extend(live_part.iter().cloned());
     let width = |v: &[Span<'static>]| v.iter().map(|s| s.width()).sum::<usize>();
     if width(&full) <= w { full } else { live_part }
-}
-
-/// Barra de uso: verde < 60 %, ámbar < 85 %, rojo desde 85 %.
-fn usage_bar(pct: f64, width: usize, stale: bool) -> Vec<Span<'static>> {
-    let filled = ((pct / 100.0) * width as f64).round().clamp(0.0, width as f64) as usize;
-    let filled = if pct > 0.0 { filled.max(1) } else { 0 };
-    let color = if pct >= 85.0 { RED } else if pct >= 60.0 { AMBER } else { GREEN };
-    let color = if stale { theme::lerp(color, BG, 0.45) } else { color };
-    vec![Span::styled("▰".repeat(filled), Style::new().fg(color)), Span::styled("▱".repeat(width - filled), Style::new().fg(BORDER))]
-}
-
-/// «2 h 10 min», «45 min», «3 d 4 h» hasta `ms`.
-fn until(ms: i64, now: i64) -> String {
-    let mins = ((ms - now).max(0) + 59_999) / 60_000;
-    match mins {
-        0..=59 => format!("{mins} min"),
-        60..=1439 => {
-            let (h, m) = (mins / 60, mins % 60);
-            if m == 0 { format!("{h} h") } else { format!("{h} h {m} min") }
-        }
-        _ => {
-            let (d, h) = (mins / 1440, (mins % 1440) / 60);
-            if h == 0 { format!("{d} d") } else { format!("{d} d {h} h") }
-        }
-    }
-}
-
-fn window_spans(label: &str, win: &Limit, bar: usize, resets: bool, now: i64, stale: bool) -> Vec<Span<'static>> {
-    let mut v = vec![Span::styled(format!("{label} "), dim())];
-    v.extend(usage_bar(win.pct, bar, stale));
-    let pct_style = if stale { faint() } else { bold(TEXT) };
-    v.push(Span::styled(format!(" {:.0}%", win.pct), pct_style));
-    if resets && let Some(r) = win.resets_ms {
-        v.push(Span::styled(format!(" ↻ {}", until(r, now)), faint()));
-    }
-    v
-}
-
-/// Línea de uso del plan, de la versión más completa a la más corta que quepa.
-/// `None` si está desactivado.
-fn usage_spans(app: &mut App, w: usize, ms: u128) -> Option<Vec<Span<'static>>> {
-    let now = app.now_ms();
-    let (u, warn): (&Usage, Option<String>) = match &app.usage {
-        UsageState::Disabled => return None,
-        UsageState::Loading => {
-            app.needs_tick = true;
-            return Some(vec![Span::styled(format!("{} consultando el uso del plan…", widgets::spinner(ms)), faint())]);
-        }
-        UsageState::Ready(u) => (u, None),
-        UsageState::Failed { reason, last: Some(u) } => (u, Some(reason.clone())),
-        UsageState::Failed { reason, last: None } => {
-            // «⚠» se dibuja ancho en muchas fuentes: una columna de margen.
-            let text = util::truncate(&format!("uso del plan: {reason}"), w.saturating_sub(3));
-            return Some(vec![Span::styled("⚠ ", bold(AMBER)), Span::styled(text, faint())]);
-        }
-    };
-    let stale = warn.is_some() || now - u.fetched_ms > 3 * 60_000;
-    // Con más agentes a la vista, se dice de quién es el plan.
-    let whose = if app.installed().len() > 1 || app.catalog.mixed() { "Claude" } else { "Plan" };
-    let plan = u.plan_label().map(|p| Span::styled(format!("{whose} {p}   "), bold(ACCENT_SOFT)));
-    let tail = |v: &mut Vec<Span<'static>>, room: usize| {
-        if let Some(r) = &warn {
-            let used: usize = v.iter().map(|s| s.width()).sum();
-            let text = util::truncate(&format!("  ⚠ {r}"), room.saturating_sub(used));
-            if util::width(&text) > 4 {
-                v.push(Span::styled(text, Style::new().fg(AMBER)));
-            }
-        }
-    };
-    let head = u.headline();
-    // (barra, reinicios, cuántos límites, plan)
-    for (bar, resets, count, with_plan) in [
-        (10, true, 2, true),
-        (10, true, 2, false),
-        (8, false, 2, false),
-        (10, true, 1, true),
-        (8, true, 1, false),
-        (6, false, 1, false),
-    ] {
-        let mut v = Vec::new();
-        if with_plan && let Some(p) = &plan {
-            v.push(p.clone());
-        }
-        for (i, l) in head.iter().take(count).enumerate() {
-            if i > 0 {
-                v.push(Span::styled("   ", faint()));
-            }
-            v.extend(window_spans(&l.short, l, bar, resets, now, stale));
-        }
-        let width: usize = v.iter().map(|s| s.width()).sum();
-        if width <= w {
-            tail(&mut v, w);
-            return Some(v);
-        }
-    }
-    Some(vec![])
 }
 
 fn draw_crumb(f: &mut Frame, app: &App, area: Rect) {
@@ -318,10 +194,26 @@ fn draw_crumb(f: &mut Frame, app: &App, area: Rect) {
 }
 
 fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
-    let hints: Vec<(&str, &str)> = match (&app.modal, app.stack.last()) {
-        (Some(Modal::Options(_)), _) => vec![("↑↓", "campo"), ("←→", "cambiar"), ("⏎", "confirmar"), ("esc", "cancelar")],
-        (Some(Modal::Guard(g)), _) if g.can_fork => vec![("f", "fork"), ("a", "abrir igual"), ("esc", "cancelar")],
-        (Some(Modal::Guard(_)), _) => vec![("a", "abrir igual"), ("esc", "cancelar")],
+    let mut hints: Vec<(&str, &str)> = match (&app.modal, app.stack.last()) {
+        (Some(Modal::Usage(m)), _) => super::limits_view::panel_hints(app, m),
+        (Some(Modal::Handoff(m)), _) => super::handoff_view::modal_hints(app, m),
+        (Some(Modal::Options(m)), _) => {
+            let mut v = vec![("↑↓", "campo"), ("←→", "cambiar"), ("⏎", "confirmar")];
+            // Solo donde se aplican los predeterminados: una sesión nueva.
+            if m.defaults.is_some() {
+                v.push(("ctrl+s", "predeterminado"));
+            }
+            v.push(("esc", "cancelar"));
+            v
+        }
+        (Some(Modal::Guard(g)), _) => {
+            let mut v = if g.can_fork { vec![("f", "fork"), ("a", "abrir igual")] } else { vec![("a", "abrir igual")] };
+            if g.choices().contains(&GuardChoice::Continue) {
+                v.push(("c", "continuar en…"));
+            }
+            v.push(("esc", "cancelar"));
+            v
+        }
         (Some(Modal::Confirm(_)), _) => vec![("s", "sí"), ("n", "no"), ("←→", "elegir"), ("⏎", "confirmar")],
         (Some(Modal::Help), _) => vec![("cualquier tecla", "cerrar")],
         (None, None) => match app.home.focus {
@@ -329,10 +221,18 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
                 ("↑↓", "mover"), ("⏎", "abrir set"), ("e", "editar"), ("n", "nuevo"), ("d", "borrar"), ("⇥", "panel"),
                 ("/", "filtrar"), ("?", "ayuda"), ("q", "salir"),
             ],
-            _ => vec![
-                ("↑↓", "mover"), ("⏎", "abrir"), ("o", "opciones"), ("⇥", "panel"), ("/", "filtrar"), ("m", "mapa"),
-                ("n", "nuevo set"), ("B", "bypass"), ("?", "ayuda"), ("q", "salir"),
-            ],
+            _ => {
+                let mut v = vec![
+                    ("↑↓", "mover"), ("⏎", "abrir"), ("o", "opciones"), ("⇥", "panel"), ("/", "filtrar"), ("m", "mapa"),
+                    ("n", "nuevo set"),
+                ];
+                // El bypass global es de Claude Code: sin él solo se ofrece para apagarlo.
+                if app.installed().contains(&Harness::Claude) || app.bypass.as_ref().is_ok_and(|b| b.enabled) {
+                    v.push(("B", "bypass"));
+                }
+                v.extend([("?", "ayuda"), ("q", "salir")]);
+                v
+            }
         },
         (None, Some(Screen::Repo { pick, .. })) => {
             let mut v = if pick.is_some() {
@@ -356,6 +256,18 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
             ("esc", "volver"),
         ],
     };
+    // Atajos de la v0.5 (límites, traspaso): delante de «?» o, si no hay, de
+    // «esc». En Inicio, delante del mapa o de «n»: el pie se corta por la
+    // derecha y ahí no se verían a 100 columnas.
+    if app.modal.is_none() {
+        let home = app.stack.is_empty();
+        for extra in [super::limits_view::footer_hint(app), super::handoff_view::footer_hint(app)].into_iter().flatten() {
+            let before = |key: &str| hints.iter().position(|(k, _)| *k == key);
+            let first = if home { before("m").or_else(|| before("n")) } else { None };
+            let at = first.or_else(|| before("?")).or_else(|| before("esc")).unwrap_or(hints.len());
+            hints.insert(at, extra);
+        }
+    }
     f.render_widget(Paragraph::new(widgets::key_hints(&hints, area.width)), area);
 }
 
@@ -384,23 +296,29 @@ fn live_icon(app: &mut App, id: &str) -> Option<Span<'static>> {
     }
 }
 
-fn session_lines(app: &mut App, s: &Session, selected: bool, width: u16, show_repo: bool) -> Vec<Line<'static>> {
+/// Columnas que se guardan, como mínimo, para el trozo del prompt por el que
+/// casa una fila (sin las comillas).
+const HIT_MIN: usize = 24;
+
+/// Las dos líneas de una fila de sesión. `filter` es el de la lista (para
+/// enseñar el prompt por el que casó).
+fn session_lines(app: &mut App, s: &Session, selected: bool, width: u16, show_repo: bool, filter: &str) -> Vec<Line<'static>> {
     let w = width as usize;
     let now = app.now_ms();
     let mut left = Vec::new();
     if let Some(icon) = live_icon(app, &s.meta.id) {
         left.push(icon);
     }
+    left.extend(external_badge(app, &s.meta.id));
     let title_style = if selected { bold(TEXT) } else { text() };
     left.push(Span::styled(s.meta.title().to_string(), title_style));
     let time = Span::styled(util::relative_time(s.meta.mtime_ms, now), if selected { dim() } else { faint() });
-    // Con sesiones de varios agentes, cada fila dice de cuál es.
-    let mut right = Vec::new();
-    if app.catalog.mixed() {
-        right.push(Span::styled(s.meta.harness.tag(), Style::new().fg(theme::harness_color(s.meta.harness))));
-        right.push(Span::raw("  "));
-    }
-    right.push(time);
+    // Cada fila dice de qué agente es, aunque todas sean del mismo.
+    let right = vec![
+        Span::styled(s.meta.harness.tag(), Style::new().fg(theme::harness_color(s.meta.harness))),
+        Span::raw("  "),
+        time,
+    ];
     let tw = right.iter().map(|s| s.width()).sum::<usize>() + 2;
     let l1 = split_line(clip(left, w.saturating_sub(tw)), right, w);
 
@@ -412,6 +330,13 @@ fn session_lines(app: &mut App, s: &Session, selected: bool, width: u16, show_re
         }
         meta.push(s);
     };
+    // Una marca de traspaso puede tener varios tramos (un color por agente).
+    for group in super::handoff_view::badges(app, s) {
+        if !meta.is_empty() {
+            meta.push(sep());
+        }
+        meta.extend(group);
+    }
     if show_repo
         && let Some(r) = app.catalog.repo(&s.repo_key) {
             push(&mut meta, Span::styled(r.name.clone(), Style::new().fg(ACCENT_SOFT)));
@@ -419,44 +344,68 @@ fn session_lines(app: &mut App, s: &Session, selected: bool, width: u16, show_re
     if !s.cwd_exists {
         push(&mut meta, Span::styled("⚠ carpeta no existe", bold(RED)));
     }
+    // Lo demás, de más a menos importante.
+    let mut extra = Vec::new();
     if let Some(b) = &s.meta.git_branch {
-        push(&mut meta, Span::styled(format!("⎇ {b}"), dim()));
+        extra.push(Span::styled(format!("⎇ {b}"), dim()));
     }
     if let Some(wt) = &s.worktree {
-        push(&mut meta, Span::styled(format!("worktree {wt}"), Style::new().fg(VIOLET)));
+        extra.push(Span::styled(format!("worktree {wt}"), Style::new().fg(ACCENT_SOFT)));
     }
     if let Some(sub) = &s.subpath {
-        push(&mut meta, Span::styled(format!("▸ {sub}"), dim()));
+        extra.push(Span::styled(format!("▸ {sub}"), dim()));
     }
     let (surface, color) = theme::entrypoint(s.meta.entrypoint.as_deref().unwrap_or(""));
     if !surface.is_empty() && !show_repo {
-        push(&mut meta, Span::styled(surface, Style::new().fg(color)));
+        extra.push(Span::styled(surface, Style::new().fg(color)));
     }
     if !show_repo {
         if let Some(m) = &s.meta.model {
-            push(&mut meta, Span::styled(m.clone(), dim()));
+            extra.push(Span::styled(m.clone(), dim()));
         }
-        push(&mut meta, Span::styled(format!("{} prompts", s.meta.prompts), faint()));
+        extra.push(Span::styled(format!("{} prompts", s.meta.prompts), faint()));
         // Sin archivo propio (sesiones guardadas en una base de datos) no hay tamaño.
         if s.meta.size > 0 {
-            push(&mut meta, Span::styled(util::human_size(s.meta.size), faint()));
+            extra.push(Span::styled(util::human_size(s.meta.size), faint()));
         }
     }
+    // El verde queda para estados: un PR abierto no es una sesión activa.
     if let Some(pr) = s.meta.pr_number {
-        push(&mut meta, Span::styled(format!("PR #{pr}"), Style::new().fg(GREEN)));
+        extra.push(Span::styled(format!("PR #{pr}"), dim()));
+    }
+    // Una fila que casa con el filtro solo por un prompt tiene que enseñar ese
+    // trozo, que dice por qué está en la lista: se le guarda sitio y los
+    // metadatos que no quepan con él se quedan fuera.
+    let reserve = if app.hidden_word(s, filter).is_some() { HIT_MIN + 2 + 5 } else { 0 };
+    for span in extra {
+        let used: usize = meta.iter().map(|s| s.width()).sum();
+        if reserve > 0 && used + 5 + span.width() + reserve > w {
+            continue;
+        }
+        push(&mut meta, span);
     }
     let used: usize = meta.iter().map(|s| s.width()).sum();
-    if let Some(p) = s.meta.last_prompt.as_deref().filter(|p| Some(*p) != s.meta.first_prompt.as_deref() || show_repo) {
-        let room = w.saturating_sub(used + 5);
-        if room > 12 && !show_repo {
+    let room = w.saturating_sub(used + 5);
+    if room > 12 {
+        // Si la fila casa con el filtro solo por un prompt, ese prompt (algo más
+        // visible: dice por qué está ahí); si no, el último, solo en la lista de un repo.
+        let hit = app.prompt_excerpt(s, filter, room - 2);
+        let last = || {
+            s.meta.last_prompt.as_deref().filter(|p| !show_repo && Some(*p) != s.meta.first_prompt.as_deref()).map(|p| util::truncate(p, room - 2))
+        };
+        let color = if hit.is_some() { TEXT_DIM } else { TEXT_FAINT };
+        if let Some(p) = hit.or_else(last) {
             meta.push(sep());
-            meta.push(Span::styled(
-                format!("«{}»", util::truncate(p, room - 2)),
-                Style::new().fg(TEXT_FAINT).add_modifier(Modifier::ITALIC),
-            ));
+            meta.push(Span::styled(format!("«{p}»"), Style::new().fg(color).add_modifier(Modifier::ITALIC)));
         }
     }
     vec![l1, Line::from(clip(meta, w))]
+}
+
+/// Marca «ext» de una sesión abierta fuera de claunch, junto al icono de
+/// sesión viva (ver docs/sesiones-externas.md).
+fn external_badge(app: &App, id: &str) -> Option<Span<'static>> {
+    app.live.get(id).filter(|l| l.external).map(|_| Span::styled("ext ", faint()))
 }
 
 fn repo_lines(app: &App, i: usize, selected: bool, width: u16) -> Vec<Line<'static>> {
@@ -588,7 +537,7 @@ fn draw_panel(f: &mut Frame, app: &mut App, p: Panel, area: Rect) {
             let mut st = std::mem::take(&mut app.home.recents);
             let sessions = app.catalog.clone();
             let (inner, off) =
-                widgets::draw_list(f, area, &mut st, rows.len(), 2, |i, sel, w| session_lines(app, &sessions.sessions[rows[i]], sel, w, true));
+                widgets::draw_list(f, area, &mut st, rows.len(), 2, |i, sel, w| session_lines(app, &sessions.sessions[rows[i]], sel, w, true, &ft));
             if focused {
                 app.flash_rect = selected_rect(inner, &st, 2);
             }
@@ -642,15 +591,13 @@ fn draw_repo(f: &mut Frame, app: &mut App, area: Rect, key: &str, list: &mut Lis
     f.render_widget(filter_title(title, n, filter, app.modal.is_none()), rest);
     let catalog = app.catalog.clone();
     let root = paths::display(&repo.root);
-    // Agente de «Nueva sesión»: se nombra (y ⇥ lo cambia) si hay más de uno.
+    // Agente de «Nueva sesión»: se nombra siempre; ⇥ lo cambia si hay más de uno.
     let installed = app.installed();
     let agent = app.new_session_harness();
     let choose = installed.len() > 1;
     let agent_spans = |spans: &mut Vec<Span<'static>>| {
-        if choose || agent != Harness::Claude {
-            spans.push(Span::styled("  ·  ", Style::new().fg(BORDER)));
-            spans.push(Span::styled(agent.label(), bold(theme::harness_color(agent))));
-        }
+        spans.push(Span::styled("  ·  ", Style::new().fg(BORDER)));
+        spans.push(Span::styled(agent.label(), bold(theme::harness_color(agent))));
         if !installed.contains(&agent) {
             spans.push(Span::styled("  sin instalar", bold(RED)));
         }
@@ -669,14 +616,10 @@ fn draw_repo(f: &mut Frame, app: &mut App, area: Rect, key: &str, list: &mut Lis
                 Span::styled("Última sesión de este repo", bold(if sel { ACCENT_SOFT } else { ACCENT })),
             ];
             agent_spans(&mut l1);
-            let sub = if choose {
-                format!("Se elige al abrir el set: siempre la más reciente de {}", agent.label())
-            } else {
-                "Se elige al abrir el set: siempre la más reciente".to_string()
-            };
+            let sub = format!("Se elige al abrir el set: siempre la más reciente de {}", agent.label());
             vec![Line::from(clip(l1, w as usize)), Line::from(clip(vec![Span::styled(sub, faint())], w as usize))]
         }
-        SessRow::Session(s) => session_lines(app, &catalog.sessions[s], sel, w, false),
+        SessRow::Session(s) => session_lines(app, &catalog.sessions[s], sel, w, false, filter.text()),
     });
     if app.modal.is_none() {
         app.flash_rect = selected_rect(inner, list, 2);
@@ -784,12 +727,8 @@ fn draw_editor(f: &mut Frame, app: &mut App, area: Rect, set: usize, row: usize,
                         format!("{}{}", &id[..id.len().min(8)], if ok { "" } else { " ⚠ no encontrada" })
                     }
                 };
-                let mut meta = vec![what];
-                // El agente, si no es Claude o hay varios donde elegir (el de una sesión concreta es el suyo).
-                let harness = app.entry_harness(e);
-                if harness != Harness::Claude || app.installed().len() > 1 {
-                    meta.insert(0, harness.label().to_string());
-                }
+                // El agente siempre, también Claude (el de una sesión concreta es el suyo).
+                let mut meta = vec![app.entry_harness(e).label().to_string(), what];
                 // La shell solo se elige en Windows.
                 if cfg!(windows) {
                     meta.push(e.options.shell.unwrap_or(app.cfg.general.default_shell).label().to_string());
@@ -934,13 +873,21 @@ fn draw_layout_preview(f: &mut Frame, app: &App, area: Rect, s: &crate::config::
 /// Arista «caliente»: hubo un mensaje hace menos de esto (se anima).
 const HOT_MS: i64 = 120_000;
 
+/// Colores de los mensajes del mapa: (reciente, de hace un rato, resaltado).
+/// Van en el color de Claude porque solo sus sesiones se escriben entre sí: es
+/// un dato de ese agente, no la marca de claunch.
+fn map_colors() -> (ratatui::style::Color, ratatui::style::Color, ratatui::style::Color) {
+    let claude = theme::harness_color(Harness::Claude);
+    (claude, theme::lerp(claude, BG, 0.2), theme::lerp(claude, HIGHLIGHT, 0.55))
+}
+
 fn status_icon(st: Status, ms: u128) -> (String, Style) {
     match st {
         Status::Busy => (widgets::spinner(ms).to_string(), bold(AMBER)),
         Status::Waiting => ("◐".into(), bold(AMBER)),
         Status::Idle => ("●".into(), Style::new().fg(GREEN)),
         Status::Closed => ("○".into(), faint()),
-        Status::Remote => ("◇".into(), Style::new().fg(BLUE)),
+        Status::Remote => ("◇".into(), dim()),
         Status::Unknown => ("·".into(), faint()),
     }
 }
@@ -1078,19 +1025,20 @@ fn draw_map(f: &mut Frame, app: &mut App, area: Rect, sel: &mut Option<String>, 
 
     // Aristas (braille) debajo de las fichas.
     let (cw, ch) = (inner.width as f64, inner.height as f64);
+    let (hot, deep, light) = map_colors();
     let edge_color = |e: &crate::data::graph::Edge| {
         let age = now - e.last_ms;
         let touches = si.is_some_and(|s| e.from == s || e.to == s);
         let base = if age < HOT_MS {
-            ACCENT
+            hot
         } else if age < 15 * 60_000 {
-            ACCENT_DEEP
+            deep
         } else if age < 3_600_000 {
-            theme::lerp(ACCENT_DEEP, TEXT_FAINT, 0.5)
+            theme::lerp(deep, TEXT_FAINT, 0.5)
         } else {
             TEXT_FAINT
         };
-        if touches { if age < HOT_MS { HIGHLIGHT } else { theme::lerp(base, ACCENT_SOFT, 0.6) } } else { base }
+        if touches { if age < HOT_MS { light } else { theme::lerp(base, light, 0.6) } } else { base }
     };
     let lines: Vec<CLine> = g
         .edges
@@ -1120,7 +1068,7 @@ fn draw_map(f: &mut Frame, app: &mut App, area: Rect, sel: &mut Option<String>, 
             let (cx, cy) = (inner.x + x.floor() as u16, inner.y + y.floor() as u16);
             if cx < inner.right() && cy < inner.bottom()
                 && let Some(cell) = f.buffer_mut().cell_mut((cx, cy)) {
-                    cell.set_symbol("●").set_fg(HIGHLIGHT);
+                    cell.set_symbol("●").set_fg(light);
                 }
         }
     }
@@ -1208,23 +1156,20 @@ fn draw_map_detail(f: &mut Frame, app: &App, area: Rect, g: &Graph, si: Option<u
                 if let Some(wf) = l.waiting_for.as_deref().filter(|_| l.is_waiting()) {
                     st = format!("{st} ({wf})");
                 }
-                if l.harness != Harness::Claude {
-                    st = format!("{st} · {}", l.harness.label());
-                }
+                // El agente se nombra siempre, también Claude: ya no es el implícito.
+                st = format!("{st} · {}", l.harness.label());
                 let (surface, _) = theme::entrypoint(&l.entrypoint);
                 if !surface.is_empty() {
                     st = format!("{st} · {surface}");
                 }
                 st = format!("{st} · pid {}", l.pid);
-            } else if let Some(s) = node.session_id.as_deref().and_then(|id| app.catalog.session(id))
-                && s.meta.harness != Harness::Claude
-            {
+            } else if let Some(s) = node.session_id.as_deref().and_then(|id| app.catalog.session(id)) {
                 st = format!("{st} · {}", s.meta.harness.label());
             }
             lines.push(Line::from(Span::styled(util::truncate(&st, w), dim())));
             if node.subagents > 0 {
                 let s = if node.subagents == 1 { "subagente trabajando" } else { "subagentes trabajando" };
-                lines.push(Line::from(Span::styled(format!("↳ {} {s}", node.subagents), Style::new().fg(VIOLET))));
+                lines.push(Line::from(Span::styled(format!("↳ {} {s}", node.subagents), dim())));
             }
             if node.last_ms > 0 {
                 lines.push(Line::from(Span::styled(format!("última actividad {}", util::relative_time(node.last_ms, now)), faint())));
@@ -1241,6 +1186,7 @@ fn draw_map_detail(f: &mut Frame, app: &App, area: Rect, g: &Graph, si: Option<u
                 lines.push(Line::from(Span::styled("sin mensajes con otras sesiones", faint())));
             }
             let room = (inner.height as usize).saturating_sub(lines.len() + 5);
+            let (claude, _, _) = map_colors();
             for e in mine.iter().take(room.max(1)) {
                 let out = e.from == i;
                 let other = &g.nodes[if out { e.to } else { e.from }];
@@ -1250,10 +1196,10 @@ fn draw_map_detail(f: &mut Frame, app: &App, area: Rect, g: &Graph, si: Option<u
                 let name_w = w.saturating_sub(util::width(&right) + 3);
                 lines.push(split_line(
                     vec![
-                        Span::styled(arrow, if hot { bold(ACCENT) } else { accent() }),
+                        Span::styled(arrow, if hot { bold(claude) } else { Style::new().fg(claude) }),
                         Span::styled(util::truncate(&other.label, name_w), if hot { bold(TEXT) } else { text() }),
                     ],
-                    vec![Span::styled(right, if hot { Style::new().fg(ACCENT) } else { faint() })],
+                    vec![Span::styled(right, if hot { Style::new().fg(claude) } else { faint() })],
                     w,
                 ));
             }
@@ -1265,7 +1211,7 @@ fn draw_map_detail(f: &mut Frame, app: &App, area: Rect, g: &Graph, si: Option<u
     if inner.height >= 6 {
         let legend = vec![
             Line::from(vec![
-                Span::styled("✳", bold(AMBER)),
+                Span::styled(widgets::spinner_icon(), bold(AMBER)),
                 Span::styled(" trabajando  ", faint()),
                 Span::styled("◐", bold(AMBER)),
                 Span::styled(" espera  ", faint()),
@@ -1275,13 +1221,13 @@ fn draw_map_detail(f: &mut Frame, app: &App, area: Rect, g: &Graph, si: Option<u
             Line::from(vec![
                 Span::styled("○", faint()),
                 Span::styled(" cerrada  ", faint()),
-                Span::styled("◇", Style::new().fg(BLUE)),
+                Span::styled("◇", dim()),
                 Span::styled(" otra máquina  ", faint()),
-                Span::styled("↳", Style::new().fg(VIOLET)),
+                Span::styled("↳", dim()),
                 Span::styled(" subagentes", faint()),
             ]),
             Line::from(vec![
-                Span::styled("●⠒⠒", bold(ACCENT)),
+                Span::styled("●⠒⠒", bold(map_colors().0)),
                 Span::styled(" mensaje hace < 2 min, va del emisor al receptor", faint()),
             ]),
         ];
@@ -1298,6 +1244,8 @@ fn draw_modal(f: &mut Frame, app: &mut App, area: Rect) {
         Modal::Guard(m) => draw_guard(f, area, m),
         Modal::Confirm(m) => draw_confirm(f, area, m),
         Modal::Help => draw_help(f, area),
+        Modal::Usage(m) => super::limits_view::draw_panel(f, area, app, m),
+        Modal::Handoff(m) => super::handoff_view::draw_modal(f, area, app, m),
     };
     app.fx.modal(rect);
     app.modal = Some(modal);
@@ -1347,7 +1295,7 @@ fn draw_options(f: &mut Frame, area: Rect, m: &OptionsModal) -> Rect {
     }
     lines.push(Line::raw(""));
     lines.push(Line::from(vec![
-        Span::styled("$ ", Style::new().fg(GREEN)),
+        Span::styled("$ ", faint()),
         Span::styled(util::truncate(&m.preview(), w.saturating_sub(2)), Style::new().fg(TEXT_DIM)),
     ]));
     lines.push(Line::raw(""));
@@ -1363,8 +1311,9 @@ fn draw_options(f: &mut Frame, area: Rect, m: &OptionsModal) -> Rect {
 
 fn draw_guard(f: &mut Frame, area: Rect, m: &GuardModal) -> Rect {
     let n = m.conflicts.len().min(4) as u16;
-    let rect = widgets::centered(area, 72, 11 + n * 2 + u16::from(m.conflicts.len() > 4));
     let choices = m.choices();
+    // Una fila por opción (con «Continuar en…» pueden ser cuatro).
+    let rect = widgets::centered(area, 72, 8 + choices.len() as u16 + n * 2 + u16::from(m.conflicts.len() > 4));
     let title = Line::from(vec![
         Span::styled(" ⚠ ", bold(AMBER)),
         Span::styled(if n > 1 { "Sesiones ya abiertas " } else { "Sesión ya abierta " }, bold(TEXT)),
@@ -1390,15 +1339,21 @@ fn draw_guard(f: &mut Frame, area: Rect, m: &GuardModal) -> Rect {
     let opts = choices.iter().map(|c| match c {
         GuardChoice::Fork => ("f", "Abrir como fork", "copia nueva y segura"),
         GuardChoice::OpenAnyway => ("a", "Abrir igual", "bajo tu riesgo"),
+        GuardChoice::Continue => ("c", "Continuar en…", "sesión nueva con otro agente (o el mismo)"),
         GuardChoice::Cancel => ("esc", "Cancelar", ""),
     });
     for (i, (k, label, hint)) in opts.enumerate() {
         let on = i == m.choice;
+        let (k, label) = (format!(" {k} "), format!("  {label}"));
+        // La ayuda se recorta al sitio que quede (o se quita si no da para
+        // leerla): en terminales estrechas no se corta a mitad de palabra.
+        let room = w.saturating_sub(2 + util::width(&k) + util::width(&label) + 5);
+        let hint = if hint.is_empty() || room < 8 { String::new() } else { format!("  ·  {}", util::truncate(hint, room)) };
         lines.push(Line::from(vec![
             Span::styled(if on { "▌ " } else { "  " }, Style::new().fg(AMBER)),
-            Span::styled(format!(" {k} "), Style::new().fg(TEXT).bg(SURFACE_HI)),
-            Span::styled(format!("  {label}"), if on { bold(TEXT) } else { dim() }),
-            Span::styled(if hint.is_empty() { String::new() } else { format!("  ·  {hint}") }, faint()),
+            Span::styled(k, Style::new().fg(TEXT).bg(SURFACE_HI)),
+            Span::styled(label, if on { bold(TEXT) } else { dim() }),
+            Span::styled(hint, faint()),
         ]));
     }
     f.render_widget(Paragraph::new(lines), inner);
@@ -1436,20 +1391,23 @@ fn draw_confirm(f: &mut Frame, area: Rect, m: &ConfirmModal) -> Rect {
 }
 
 fn draw_help(f: &mut Frame, area: Rect) -> Rect {
-    let rect = widgets::centered(area, 74, 31);
+    // Alto: las 29 líneas de abajo más marco y margen. En terminales bajas se
+    // recorta por abajo, como siempre.
+    let rect = widgets::centered(area, 74, 33);
     let title = Line::from(vec![Span::styled(" ? ", bold(ACCENT)), Span::styled("Atajos ", bold(TEXT))]);
     let inner = widgets::modal_frame(f, rect, title, ACCENT);
+    let mut sessions: Vec<(&str, &str)> = vec![
+        // Como mucho 52 columnas: es lo que cabe junto a la tecla.
+        ("o", if cfg!(windows) { "opciones: destino, shell, agente, modelo, permisos" } else { "opciones: destino, agente, fork, modelo, permisos" }),
+        ("ctrl+s", "en opciones: guardar como predeterminado del agente"),
+        ("⇥", "en un repo: agente de «Nueva sesión»"),
+        ("r  F5", "reescanear repos y sesiones"),
+    ];
+    sessions.extend_from_slice(super::limits_view::help_keys());
+    sessions.extend_from_slice(super::handoff_view::help_keys());
     let groups: [(&str, &[(&str, &str)]); 4] = [
-        ("Navegar", &[("↑↓ j k", "mover"), ("⇥ ←→ 1 2 3", "cambiar de panel"), ("⏎", "abrir / entrar"), ("esc", "volver"), ("/", "filtrar (⏎ abre)"), ("ratón", "click, doble click, rueda")]),
-        (
-            "Sesiones",
-            &[
-                // Como mucho 52 columnas: es lo que cabe junto a la tecla.
-                ("o", if cfg!(windows) { "opciones: destino, shell, agente, modelo, permisos" } else { "opciones: destino, agente, fork, modelo, permisos" }),
-                ("⇥", "en un repo: agente de «Nueva sesión»"),
-                ("r  F5", "reescanear repos y sesiones"),
-            ],
-        ),
+        ("Navegar", &[("↑↓ j k", "mover"), ("⇥ ←→ 1 2 3", "cambiar de panel"), ("⏎", "abrir / entrar"), ("esc", "volver"), ("/", "filtrar, también en los prompts (⏎ abre)"), ("ratón", "click, doble click, rueda")]),
+        ("Sesiones", sessions.as_slice()),
         ("Sets", &[("n", "nuevo set"), ("e", "editar"), ("d", "borrar / quitar entrada"), ("a", "añadir sesión"), ("⇧↑↓", "reordenar")]),
         ("Global", &[("m", "mapa: cómo se comunican las sesiones"), ("B", "bypass global de permisos de Claude (settings.json)"), ("q  ctrl+c", "salir")]),
     ];

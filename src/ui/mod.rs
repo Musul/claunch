@@ -4,6 +4,10 @@ pub mod app;
 pub mod demo;
 mod draw;
 mod fx;
+mod handoff_view;
+mod limits_view;
+#[cfg(test)]
+pub(crate) mod testutil;
 pub mod theme;
 pub mod widgets;
 
@@ -27,7 +31,7 @@ fn enter() -> anyhow::Result<()> {
     enable_raw_mode()?;
     execute!(stdout(), EnterAlternateScreen, EnableMouseCapture, cursor::Hide)?;
     // Título de la pestaña.
-    print!("\x1b]0;✳ claunch\x07");
+    print!("\x1b]0;❯ claunch\x07");
     stdout().flush()?;
     Ok(())
 }
@@ -44,13 +48,16 @@ pub fn scan_config(cfg: &Config) -> ScanConfig {
         depth: cfg.general.scan_depth,
         exclude: cfg.general.scan_exclude.clone(),
         usage: cfg.general.show_usage,
+        commands: crate::launch::Env::resolve(cfg).map(|e| e.commands).unwrap_or_default(),
         markers: data::live::markers_dir(),
+        prompts: Some(crate::paths::prompt_index_path()),
     }
 }
 
 pub fn run() -> anyhow::Result<()> {
     let (cfg, cfg_error) = Config::load();
     crate::launch::cleanup_launch_dir();
+    crate::handoff::cleanup();
     let (rx, cmd_tx) = data::spawn_worker(scan_config(&cfg));
     let app = App::new(cfg, cfg_error, Some(cmd_tx));
     run_app(app, &rx)
@@ -65,16 +72,36 @@ pub fn run_demo() -> anyhow::Result<()> {
 }
 
 fn run_app(mut app: App, rx: &std::sync::mpsc::Receiver<WorkerMsg>) -> anyhow::Result<()> {
+    // Solo un pánico del hilo de la interfaz la termina: ese sí restaura la
+    // terminal antes de imprimir. El de otro hilo (índice, límites, prompts,
+    // una exportación) no para la interfaz, que seguiría dibujando sobre la
+    // pantalla normal; tampoco se imprime, porque ensuciaría la pantalla
+    // alternativa: va a claunch.log, solo con el sitio (el mensaje de un
+    // pánico puede citar texto de una conversación).
+    let ui_thread = std::thread::current().id();
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        leave();
-        default_hook(info);
+        if std::thread::current().id() == ui_thread {
+            leave();
+            data::limits::stop_queries();
+            default_hook(info);
+        } else {
+            let thread = std::thread::current();
+            let at = info.location().map(|l| format!("{}:{}", l.file(), l.line())).unwrap_or_default();
+            crate::warn_log!("pánico en el hilo {} ({at})", thread.name().unwrap_or("sin nombre"));
+        }
     }));
+    // Por fuera del anterior: dentro de `handoff::isolated` el pánico ya se
+    // convierte en un error que trata quien lo llamó, sin ensuciar el log.
+    crate::handoff::quiet_isolated_panics();
     enter()?;
     let mut terminal: Term = Terminal::new(CrosstermBackend::new(stdout())).context("no se pudo iniciar la terminal")?;
     terminal.clear()?;
     let result = event_loop(&mut terminal, &mut app, rx);
     leave();
+    // Una consulta de límites (agy tarda unos 18 s) no sobrevive a claunch:
+    // su plazo lo vigila un hilo que muere con el proceso.
+    data::limits::stop_queries();
     result
 }
 
@@ -93,7 +120,14 @@ fn event_loop(terminal: &mut Term, app: &mut App, rx: &std::sync::mpsc::Receiver
                 }
                 WorkerMsg::Live(l) => app.live = l,
                 WorkerMsg::Aliases(a) => app.aliases = a,
-                WorkerMsg::Usage(u) => app.usage = u,
+                WorkerMsg::Limits(h, st) => {
+                    app.limits.insert(h, st);
+                }
+                // Con un filtro escrito, las filas que coinciden pueden cambiar.
+                WorkerMsg::Prompts(p) => {
+                    app.prompts = p;
+                    app.sync_lists();
+                }
             }
             dirty = true;
         }
@@ -178,7 +212,8 @@ pub fn snapshot(args: &[String]) -> anyhow::Result<()> {
         load_blocking(cfg, cfg_error, true)?
     };
     app.fx.enabled = false;
-    // Fotograma «✳» del spinner (con 0 ms sería «·», que no se lee como actividad).
+    // Tercer fotograma del spinner, el mismo de `widgets::spinner_icon` (con 0 ms
+    // el clásico y el pulso darían «·», que no se lee como actividad).
     app.started = Instant::now().checked_sub(Duration::from_millis(250)).unwrap_or(app.started);
     app.toasts.clear();
     app.apply_snapshot_script(screen);
@@ -191,10 +226,15 @@ pub fn snapshot(args: &[String]) -> anyhow::Result<()> {
 }
 
 /// App con el catálogo completo ya indexado (sin TUI ni animaciones).
-/// Con `usage`, espera también la primera lectura del uso del plan (máx. 20 s).
+/// Con `usage`, espera también la primera lectura de los límites de los
+/// agentes que se consultan solos (máx. 20 s en total; agy no, que solo se
+/// consulta a petición).
 fn load_blocking(cfg: Config, cfg_error: Option<String>, usage: bool) -> anyhow::Result<App> {
     let mut sc = scan_config(&cfg);
     sc.usage &= usage;
+    // Estas órdenes no filtran: leer todos los historiales sería trabajo perdido.
+    sc.prompts = None;
+    let wait_limits = sc.usage;
     let (rx, _tx) = data::spawn_worker(sc);
     let mut app = App::new(cfg, cfg_error, None);
     app.fx.enabled = false;
@@ -214,16 +254,29 @@ fn load_blocking(cfg: Config, cfg_error: Option<String>, usage: bool) -> anyhow:
             }
             Ok(WorkerMsg::Live(l)) => app.live = l,
             Ok(WorkerMsg::Aliases(a)) => app.aliases = a,
-            Ok(WorkerMsg::Usage(u)) => app.usage = u,
+            Ok(WorkerMsg::Limits(h, st)) => {
+                app.limits.insert(h, st);
+            }
+            Ok(WorkerMsg::Prompts(p)) => app.prompts = p,
             Ok(WorkerMsg::Progress { .. }) => saw_progress = true,
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => anyhow::bail!("el indexador terminó sin catálogo"),
             Err(_) => {}
         }
     }
     let usage_deadline = Instant::now() + Duration::from_secs(20);
-    while matches!(app.usage, data::UsageState::Loading) && Instant::now() < usage_deadline {
+    let pending = |app: &App| {
+        wait_limits
+            && app
+                .installed()
+                .into_iter()
+                .filter(|h| *h != crate::harness::Harness::Antigravity)
+                .any(|h| app.limits.get(&h).is_none_or(data::limits::AgentState::is_loading))
+    };
+    while pending(&app) && Instant::now() < usage_deadline {
         match rx.recv_timeout(Duration::from_millis(500)) {
-            Ok(WorkerMsg::Usage(u)) => app.usage = u,
+            Ok(WorkerMsg::Limits(h, st)) => {
+                app.limits.insert(h, st);
+            }
             Ok(WorkerMsg::Live(l)) => app.live = l,
             Ok(WorkerMsg::Aliases(a)) => app.aliases = a,
             Ok(_) | Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
@@ -348,16 +401,19 @@ fn css(c: ratatui::style::Color, fallback: &str) -> String {
 
 fn buffer_to_html(buf: &ratatui::buffer::Buffer) -> String {
     use ratatui::style::Modifier;
+    // Fondo y texto salen de la paleta: así las capturas no se quedan con los
+    // colores de otra versión.
     let bg = css(theme::BG, "#000");
+    let fg = css(theme::TEXT, "#eee");
     let mut s = format!(
-        "<!doctype html><meta charset=utf-8><style>body{{margin:0;background:{bg}}}pre{{margin:0;padding:12px;font:15px/19px 'Cascadia Mono','Cascadia Code',Consolas,monospace;color:#eee}}span{{white-space:pre;display:inline-block;width:1ch;height:19px;overflow:visible;vertical-align:top}}span.w{{width:2ch}}</style><pre>"
+        "<!doctype html><meta charset=utf-8><style>body{{margin:0;background:{bg}}}pre{{margin:0;padding:12px;font:15px/19px 'Cascadia Mono','Cascadia Code',Consolas,monospace;color:{fg}}}span{{white-space:pre;display:inline-block;width:1ch;height:19px;overflow:visible;vertical-align:top}}span.w{{width:2ch}}</style><pre>"
     );
     let area = buf.area;
     for y in 0..area.height {
         let mut x = 0;
         while x < area.width {
             let cell = &buf[(x, y)];
-            let mut style = format!("color:{};background:{}", css(cell.fg, "#eeeae0"), css(cell.bg, &bg));
+            let mut style = format!("color:{};background:{}", css(cell.fg, &fg), css(cell.bg, &bg));
             if cell.modifier.contains(Modifier::BOLD) {
                 style.push_str(";font-weight:bold");
             }

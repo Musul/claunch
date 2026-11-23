@@ -15,14 +15,14 @@
 //! - El endpoint no está documentado: si cambia, la barra muestra «sin datos»
 //!   y el motivo queda en el log.
 //! - Se apaga con `general.show_usage = false`.
+//!
+//! El hilo y `claunch usage` están en `data::limits`, que lo adapta al modelo
+//! común de todos los agentes.
 
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::Sender;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-
-use super::WorkerMsg;
 
 const URL: &str = "https://api.anthropic.com/api/oauth/usage";
 const BETA: &str = "oauth-2025-04-20";
@@ -62,15 +62,6 @@ impl Usage {
         let first = c.next()?;
         Some(first.to_uppercase().chain(c).collect())
     }
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub enum UsageState {
-    Disabled,
-    Loading,
-    Ready(Usage),
-    /// `last`: último dato bueno, si lo hubo (se sigue mostrando atenuado).
-    Failed { reason: String, last: Option<Usage> },
 }
 
 // ---------------------------------------------------------------- credenciales
@@ -209,14 +200,6 @@ pub fn parse_usage(body: &str, plan: Option<String>, now_ms: i64) -> Result<Usag
     Ok(Usage { limits, plan, fetched_ms: now_ms })
 }
 
-impl Usage {
-    /// Límites para la cabecera: los activos (o todos si ninguno lo está).
-    pub fn headline(&self) -> Vec<&Limit> {
-        let active: Vec<&Limit> = self.limits.iter().filter(|l| l.active).collect();
-        if active.is_empty() { self.limits.iter().collect() } else { active }
-    }
-}
-
 // ---------------------------------------------------------------- consulta
 
 enum Fail {
@@ -257,14 +240,15 @@ fn save_cache(c: &Cache) {
     }
 }
 
-enum Outcome {
+pub(super) enum Outcome {
     Fresh(Usage),
+    /// `last`: último dato bueno, si lo hubo (se sigue mostrando atenuado).
     Failed { reason: String, last: Option<Usage> },
 }
 
 /// Una lectura: de la caché si tiene menos de un minuto o hay una espera
 /// vigente por 429; si no, de la API. Devuelve también cuánto esperar.
-fn poll(agent: &ureq::Agent, claude_home: &Path) -> (Outcome, Duration) {
+pub(super) fn poll(agent: &ureq::Agent, claude_home: &Path) -> (Outcome, Duration) {
     let now = crate::util::now_ms();
     let mut cache = load_cache();
     let cached = (!cache.body.is_empty()).then(|| parse_usage(&cache.body, cache.plan.clone(), cache.fetched_ms).ok()).flatten();
@@ -297,7 +281,7 @@ fn poll(agent: &ureq::Agent, claude_home: &Path) -> (Outcome, Duration) {
     }
 }
 
-fn agent() -> ureq::Agent {
+pub(super) fn agent() -> ureq::Agent {
     use ureq::tls::{RootCerts, TlsConfig};
     ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(15)))
@@ -351,90 +335,8 @@ fn fetch_body(agent: &ureq::Agent, claude_home: &Path) -> Result<(String, Option
     Ok((body, creds.plan, now))
 }
 
-/// `claunch usage [--json]`: muestra el uso del plan en la terminal (usa la
-/// lectura compartida si tiene menos de un minuto).
-pub fn cli(args: &[String]) -> std::process::ExitCode {
-    let home = crate::paths::claude_home();
-    let u = match poll(&agent(), &home) {
-        (Outcome::Fresh(u), _) => u,
-        (Outcome::Failed { reason, last }, _) => {
-            eprintln!("claunch usage: {reason}");
-            match last {
-                Some(u) => {
-                    eprintln!("(último dato: {})", crate::util::relative_time(u.fetched_ms, crate::util::now_ms()));
-                    u
-                }
-                None => return std::process::ExitCode::from(1),
-            }
-        }
-    };
-    if args.iter().any(|a| a == "--json") {
-        println!("{}", load_cache().body);
-        return std::process::ExitCode::SUCCESS;
-    }
-    let line = |w: &Limit| {
-        let filled = ((w.pct / 5.0).round() as usize).min(20);
-        let reset = w
-            .resets_ms
-            .and_then(|r| jiff::Timestamp::from_millisecond(r).ok())
-            .map(|t| {
-                const DAYS: [&str; 7] = ["lun", "mar", "mié", "jue", "vie", "sáb", "dom"];
-                let z = t.to_zoned(jiff::tz::TimeZone::system());
-                format!("  reinicia {} {} {:02}:{:02}", DAYS[z.weekday().to_monday_zero_offset() as usize], z.day(), z.hour(), z.minute())
-            })
-            .unwrap_or_default();
-        let off = if w.active { "" } else { "  (no aplica ahora)" };
-        println!("{:<18} {}{} {:>3.0}%{reset}{off}", w.label, "█".repeat(filled), "░".repeat(20 - filled), w.pct);
-    };
-    if let Some(p) = u.plan_label() {
-        println!("Plan {p}");
-    }
-    for l in &u.limits {
-        line(l);
-    }
-    std::process::ExitCode::SUCCESS
-}
-
 fn short_err(e: &ureq::Error) -> String {
     crate::util::truncate(&e.to_string(), 60)
-}
-
-/// Hilo que publica el uso al arrancar y luego cada minuto.
-pub fn spawn(claude_home: PathBuf, tx: Sender<WorkerMsg>) {
-    let spawned = std::thread::Builder::new().name("claunch-usage".into()).spawn(move || {
-        let agent = agent();
-        let mut last: Option<Usage> = None;
-        let mut last_reason = String::new();
-        loop {
-            let (outcome, wait) = poll(&agent, &claude_home);
-            let state = match outcome {
-                Outcome::Fresh(u) => {
-                    last = Some(u.clone());
-                    last_reason.clear();
-                    UsageState::Ready(u)
-                }
-                Outcome::Failed { reason, last: cached } => {
-                    if reason != last_reason {
-                        crate::warn_log!("uso del plan: {reason}");
-                        last_reason = reason.clone();
-                    }
-                    // El dato más nuevo entre el propio y el de la caché.
-                    let best = match (cached, last.clone()) {
-                        (Some(a), Some(b)) => Some(if a.fetched_ms >= b.fetched_ms { a } else { b }),
-                        (a, b) => a.or(b),
-                    };
-                    UsageState::Failed { reason, last: best }
-                }
-            };
-            if tx.send(WorkerMsg::Usage(state)).is_err() {
-                return;
-            }
-            std::thread::sleep(wait);
-        }
-    });
-    if let Err(e) = spawned {
-        crate::warn_log!("no se pudo crear el hilo de uso del plan: {e}");
-    }
 }
 
 #[cfg(test)]
@@ -477,7 +379,8 @@ mod tests {
         assert_eq!(u.limits[0].pct, 60.0);
         assert_eq!(u.limits[1].label, "semana · Fable");
         assert!(!u.limits[1].active);
-        let head: Vec<&str> = u.headline().iter().map(|l| l.short.as_str()).collect();
+        // En la cabecera cuentan las activas (`limits::headline`).
+        let head: Vec<&str> = u.limits.iter().filter(|l| l.active).map(|l| l.short.as_str()).collect();
         assert_eq!(head, ["semana"]);
     }
 
