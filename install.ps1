@@ -1,13 +1,13 @@
 # claunch - instalador para Windows
 #
-#   irm https://raw.githubusercontent.com/Musul/Claunch-ClaudeCLI-Launcher/main/install.ps1 | iex
+#   irm https://raw.githubusercontent.com/Musul/claunch/main/install.ps1 | iex
 #
 # Que hace:
 #   1. Revisa Git for Windows y Windows Terminal (ofrece instalar lo que falte).
 #   2. Descarga claunch.exe de la ultima version publicada y verifica su SHA-256.
 #      Si no hay version publicada (o el repo es privado), usa `gh` o compila con cargo.
 #   3. Revisa que agentes hay (Claude Code, Codex, opencode, Antigravity, Pi); si no
-#      hay ninguno, ofrece el instalador oficial de Claude Code.
+#      hay ninguno, ofrece instalar el que elijas con su instalador oficial.
 #   4. Lo instala en %USERPROFILE%\.local\bin, crea los perfiles de Windows Terminal
 #      y anade esa carpeta al PATH del usuario.
 # Volver a ejecutarlo actualiza a la ultima version.
@@ -15,7 +15,8 @@
 # Opciones (variables de entorno; `irm | iex` no admite parametros):
 #   $env:CLAUNCH_VERSION = 'v0.2.0'   version concreta (por defecto, la ultima)
 #   $env:CLAUNCH_FROM_SOURCE = '1'    compilar con cargo en vez de descargar
-#   $env:CLAUNCH_YES = '1'            aceptar todo sin preguntar (instalaciones desatendidas)
+#   $env:CLAUNCH_YES = '1'            aceptar todo sin preguntar (instalaciones desatendidas;
+#                                     no elige agente: si no hay ninguno, solo los lista)
 #   $env:CLAUNCH_REPO = 'owner/repo'  instalar desde un fork
 #   $env:CLAUNCH_DRY_RUN = '1'        probar sin instalar nada (ni PATH ni perfiles)
 #   $env:CLAUNCH_DOWNLOAD_URL = 'https://...'  carpeta con el zip y su .sha256 (espejo o pruebas)
@@ -27,7 +28,7 @@
     $ProgressPreference = 'SilentlyContinue'
     [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 
-    $Repo = if ($env:CLAUNCH_REPO) { $env:CLAUNCH_REPO } else { 'Musul/Claunch-ClaudeCLI-Launcher' }
+    $Repo = if ($env:CLAUNCH_REPO) { $env:CLAUNCH_REPO } else { 'Musul/claunch' }
     $Version = $env:CLAUNCH_VERSION
     $Asset = 'claunch-windows-x64.zip'
     $Bin = Join-Path $HOME '.local\bin'
@@ -48,6 +49,55 @@
     }
 
     function Has-Command($name) { return [bool](Get-Command $name -ErrorAction SilentlyContinue) }
+
+    # Los cinco agentes, en el orden de claunch, con su instalador oficial (el mismo
+    # que muestra claunch: `Info::install` en src/harness/). Antigravity no tiene
+    # comando de instalacion: solo su web.
+    $AgentList = @(
+        @{ Label = 'Claude Code'; Program = 'claude'; Npm = ''; How = 'irm https://claude.ai/install.ps1 | iex' },
+        @{ Label = 'Codex'; Program = 'codex'; Npm = '@openai/codex'; How = 'npm install -g @openai/codex' },
+        @{ Label = 'opencode'; Program = 'opencode'; Npm = '@opencode/cli'; How = 'npm install -g @opencode/cli' },
+        @{ Label = 'Antigravity'; Program = 'agy'; Npm = ''; How = 'https://antigravity.google' },
+        @{ Label = 'Pi'; Program = 'pi'; Npm = '@earendil-works/pi-coding-agent'; How = 'npm install -g @earendil-works/pi-coding-agent' }
+    )
+
+    # Sin ningun agente: los cinco, para elegir uno por su numero.
+    function Offer-Agents {
+        Warn 'No encuentro ningun agente. Puedo instalar uno de estos:'
+        for ($i = 0; $i -lt $AgentList.Count; $i++) {
+            Info ('{0}. {1,-12} {2}' -f ($i + 1), $AgentList[$i].Label, $AgentList[$i].How)
+        }
+        if ($DryRun) { Info '(prueba) no instalo ninguno'; return }
+        # Una instalacion desatendida no elige agente por el usuario.
+        if ($env:CLAUNCH_YES -eq '1') { Info 'Con CLAUNCH_YES=1 no instalo ninguno: instala el que quieras con su comando.'; return }
+        try { $answer = Read-Host '       Cual instalo? (1-5, Intro para ninguno)' } catch { $answer = '' }
+        $n = 0
+        if (-not [int]::TryParse("$answer".Trim(), [ref]$n) -or $n -lt 1 -or $n -gt $AgentList.Count) {
+            Info 'No instalo ninguno. claunch necesita al menos uno: instalalo con su comando de la lista.'
+            return
+        }
+        $a = $AgentList[$n - 1]
+        if ($a.Program -eq 'claude') {
+            # Con ErrorActionPreference=Stop un fallo de red o del instalador de Claude
+            # cortaria tambien la instalacion de claunch: se avisa y se sigue.
+            try {
+                Invoke-RestMethod https://claude.ai/install.ps1 | Invoke-Expression
+            } catch {
+                Warn "No se pudo instalar Claude Code ($($_.Exception.Message)). Prueba a mano: $($a.How)"
+                return
+            }
+        } elseif ($a.Npm) {
+            # npm.cmd y no npm: el npm.ps1 que trae Node no corre con la politica de ejecucion por defecto.
+            if (-not (Has-Command npm.cmd)) { Warn "Falta npm (Node.js: https://nodejs.org). Despues: $($a.How)"; return }
+            $code = Run 'npm.cmd' @('install', '-g', $a.Npm)
+            if ($code -ne 0) { Warn "npm fallo. Prueba a mano: $($a.How)"; return }
+        } else {
+            Info "$($a.Label) se instala desde $($a.How) (no hay comando). Despues abre claunch: lo detecta solo."
+            return
+        }
+        Refresh-Path
+        Ok "$($a.Label) instalado"
+    }
 
     # Ejecuta un programa externo, muestra su salida (decodificada como UTF-8) y
     # devuelve su codigo de salida. En PowerShell 5.1, con ErrorActionPreference=Stop,
@@ -99,7 +149,7 @@
     }
 
     Write-Host ''
-    Write-Host '  claunch - launcher de sesiones de agentes de codigo' -ForegroundColor DarkYellow
+    Write-Host '  claunch - launcher de sesiones de agentes de codigo' -ForegroundColor White
     Write-Host '  Claude Code, Codex, opencode, Antigravity y Pi' -ForegroundColor DarkGray
     Write-Host "  https://github.com/$Repo" -ForegroundColor DarkGray
 
@@ -201,20 +251,16 @@
             $ErrorActionPreference = $prevPref
         }
         if ($code -ne 0) {
-            # Una version anterior de claunch, sin ese subcomando: solo conoce Claude Code.
+            # Una version anterior de claunch, sin ese subcomando: se buscan los cinco por nombre.
             $agents = @()
-            if ((Has-Command claude) -or (Test-Path (Join-Path $Bin 'claude.exe'))) { $agents = @('Claude Code') }
+            foreach ($a in $AgentList) {
+                if ((Has-Command $a.Program) -or (Test-Path (Join-Path $Bin "$($a.Program).exe"))) { $agents += $a.Label }
+            }
         }
         if ($agents.Count -gt 0) {
             Ok "Agentes: $($agents -join ', ')"
         } else {
-            Warn 'No encuentro ningun agente (Claude Code, Codex, opencode, Antigravity ni Pi).'
-            if (Ask 'Instalo Claude Code con el instalador oficial (https://claude.ai/install.ps1)?') {
-                Invoke-RestMethod https://claude.ai/install.ps1 | Invoke-Expression
-                Refresh-Path
-            } else {
-                Info 'Instala al menos uno; por ejemplo:  irm https://claude.ai/install.ps1 | iex'
-            }
+            Offer-Agents
         }
 
         # -------------------------------------------------------- instalar

@@ -1,7 +1,7 @@
 #!/bin/sh
 # claunch - instalador para Linux
 #
-#   curl -fsSL https://raw.githubusercontent.com/Musul/Claunch-ClaudeCLI-Launcher/main/install.sh | sh
+#   curl -fsSL https://raw.githubusercontent.com/Musul/claunch/main/install.sh | sh
 #
 # Qué hace:
 #   1. Revisa dónde podrá abrir sesiones: tmux o un escritorio gráfico.
@@ -9,8 +9,8 @@
 #      Si no hay binario para tu arquitectura o no se puede descargar, usa `gh`
 #      o compila con cargo.
 #   3. Revisa qué agentes hay instalados (Claude Code, Codex, opencode,
-#      Antigravity, Pi); si no hay ninguno, ofrece el instalador oficial de
-#      Claude Code.
+#      Antigravity, Pi); si no hay ninguno, ofrece instalar el que elijas con su
+#      instalador oficial.
 #   4. Lo instala en ~/.local/bin (claunch setup) y, si esa carpeta no está en
 #      el PATH, ofrece añadirla a ~/.bashrc o ~/.zshrc.
 # Volver a ejecutarlo actualiza a la última versión.
@@ -18,7 +18,8 @@
 # Opciones (variables de entorno, p. ej. `curl ... | CLAUNCH_YES=1 sh`):
 #   CLAUNCH_VERSION=v0.3.0     versión concreta (por defecto, la última)
 #   CLAUNCH_FROM_SOURCE=1      compilar con cargo en vez de descargar
-#   CLAUNCH_YES=1              aceptar todo sin preguntar (instalaciones desatendidas)
+#   CLAUNCH_YES=1              aceptar todo sin preguntar (instalaciones desatendidas;
+#                              no elige agente: si no hay ninguno, solo los lista)
 #   CLAUNCH_REPO=owner/repo    instalar desde un fork
 #   CLAUNCH_DRY_RUN=1          probar sin instalar nada
 #   CLAUNCH_DOWNLOAD_URL=...   carpeta con el .tar.gz y su .sha256 (espejo o pruebas)
@@ -27,13 +28,13 @@ set -eu
 
 # Todo va dentro de main: si la descarga del script se corta, no se ejecuta a medias.
 main() {
-    REPO=${CLAUNCH_REPO:-Musul/Claunch-ClaudeCLI-Launcher}
+    REPO=${CLAUNCH_REPO:-Musul/claunch}
     VERSION=${CLAUNCH_VERSION:-}
     DRY_RUN=${CLAUNCH_DRY_RUN:-0}
     BIN="$HOME/.local/bin"
 
     if [ -t 1 ]; then
-        C_STEP='\033[36m' C_OK='\033[32m' C_DIM='\033[2m' C_WARN='\033[33m' C_ERR='\033[31m' C_ACC='\033[38;2;217;119;87m' C_END='\033[0m'
+        C_STEP='\033[36m' C_OK='\033[32m' C_DIM='\033[2m' C_WARN='\033[33m' C_ERR='\033[31m' C_ACC='\033[38;2;242;238;228m' C_END='\033[0m'
     else
         C_STEP='' C_OK='' C_DIM='' C_WARN='' C_ERR='' C_ACC='' C_END=''
     fi
@@ -148,19 +149,17 @@ main() {
     if agents=$("$exe" agents --installed 2>/dev/null); then
         agents=$(printf '%s' "$agents" | tr '\n' ',' | sed 's/,$//; s/,/, /g')
     else
-        # Una versión anterior de claunch, sin ese subcomando: solo conoce Claude Code.
+        # Una versión anterior de claunch, sin ese subcomando: se buscan los cinco por nombre.
         agents=''
-        if has claude || [ -x "$BIN/claude" ]; then agents='Claude Code'; fi
+        for i in 1 2 3 4 5; do
+            p=$(agent_program "$i")
+            if has "$p" || [ -x "$BIN/$p" ]; then agents="${agents:+$agents, }$(agent_label "$i")"; fi
+        done
     fi
     if [ -n "$agents" ]; then
         ok "Agentes: $agents"
     else
-        warn 'No encuentro ningún agente (Claude Code, Codex, opencode, Antigravity ni Pi).'
-        if ask '¿Instalo Claude Code con el instalador oficial (https://claude.ai/install.sh)?'; then
-            fetch https://claude.ai/install.sh - | bash
-        else
-            info 'Instala al menos uno; por ejemplo:  curl -fsSL https://claude.ai/install.sh | bash'
-        fi
+        offer_agents
     fi
 
     # -------------------------------------------------------------- instalar
@@ -190,7 +189,83 @@ fail() {
 
 has() { command -v "$1" >/dev/null 2>&1; }
 
-# fetch URL DESTINO ("-" = salida estándar)
+# Los cinco agentes, en el orden de claunch, con su instalador oficial (el mismo
+# que muestra claunch: `Info::install` en src/harness/). Antigravity no tiene
+# comando de instalación: solo su web.
+agent_label() {
+    case $1 in 1) echo 'Claude Code' ;; 2) echo Codex ;; 3) echo opencode ;; 4) echo Antigravity ;; 5) echo Pi ;; esac
+}
+agent_program() {
+    case $1 in 1) echo claude ;; 2) echo codex ;; 3) echo opencode ;; 4) echo agy ;; 5) echo pi ;; esac
+}
+agent_npm() {
+    case $1 in 2) echo @openai/codex ;; 3) echo @opencode/cli ;; 5) echo @earendil-works/pi-coding-agent ;; esac
+}
+agent_how() {
+    case $1 in
+        1) echo 'curl -fsSL https://claude.ai/install.sh | bash' ;;
+        4) echo 'https://antigravity.google' ;;
+        *) echo "npm install -g $(agent_npm "$1")" ;;
+    esac
+}
+
+# Sin ningún agente: los cinco, para elegir uno por su número.
+offer_agents() {
+    warn 'No encuentro ningún agente. Puedo instalar uno de estos:'
+    for i in 1 2 3 4 5; do
+        info "$(printf '%s. %-12s %s' "$i" "$(agent_label "$i")" "$(agent_how "$i")")"
+    done
+    if [ "$DRY_RUN" = 1 ]; then
+        info '(prueba) no instalo ninguno'
+        return 0
+    fi
+    # Una instalación desatendida no elige agente por el usuario.
+    if [ "${CLAUNCH_YES:-0}" = 1 ]; then
+        info 'Con CLAUNCH_YES=1 no instalo ninguno: instala el que quieras con su comando.'
+        return 0
+    fi
+    if ! (: </dev/tty) 2>/dev/null; then
+        info 'Sin terminal para preguntar: instala el que quieras con su comando.'
+        return 0
+    fi
+    printf '       ¿Cuál instalo? (1-5, Intro para ninguno) ' >/dev/tty
+    read -r n </dev/tty || n=''
+    case $n in
+        1 | 2 | 3 | 4 | 5) ;;
+        *)
+            info 'No instalo ninguno. claunch necesita al menos uno: instálalo con su comando de la lista.'
+            return 0
+            ;;
+    esac
+    label=$(agent_label "$n")
+    case $n in
+        1)
+            # Primero a un archivo: en `fetch … | bash` el estado es el de bash, que con
+            # una descarga fallida recibe una entrada vacía y sale con 0.
+            if ! fetch https://claude.ai/install.sh "$tmp/claude-install.sh" || ! bash "$tmp/claude-install.sh"; then
+                warn "No se pudo instalar $label. Prueba a mano: $(agent_how 1)"
+                return 0
+            fi
+            ;;
+        4)
+            info "$label se instala desde $(agent_how 4) (no hay comando). Después abre claunch: lo detecta solo."
+            return 0
+            ;;
+        *)
+            if ! has npm; then
+                warn "Falta npm (Node.js: https://nodejs.org). Después: $(agent_how "$n")"
+                return 0
+            fi
+            if ! npm install -g "$(agent_npm "$n")"; then
+                warn "npm falló. Prueba a mano: $(agent_how "$n")"
+                return 0
+            fi
+            ;;
+    esac
+    ok "$label instalado"
+}
+
+# fetch URL DESTINO
 fetch() {
     if [ "$DL" = curl ]; then
         curl -fsSL --retry 2 -o "$2" "$1"
