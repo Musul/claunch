@@ -547,6 +547,7 @@ pub fn sessions(args: &[String]) -> anyhow::Result<()> {
                     "ended_ms": p.ended_ms,
                     "exit_code": p.exit_code,
                 })).collect::<Vec<_>>(),
+                "events": s.process_events.iter().rev().take(100).collect::<Vec<_>>(),
             },
             "live": live.map(|l| serde_json::json!({
                 "open": true,

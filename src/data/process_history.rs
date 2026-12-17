@@ -22,6 +22,26 @@ struct History {
     coordination_member_id: Option<String>,
     #[serde(default)]
     processes: Vec<TrackedProcess>,
+    #[serde(default)]
+    events: Vec<ProcessEvent>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProcessEvent {
+    pub event_id: String,
+    pub sequence: u64,
+    pub kind: String,
+    pub session_id: String,
+    pub harness: String,
+    pub pid: u32,
+    pub process_start: String,
+    pub process_name: String,
+    pub set_name: Option<String>,
+    pub coordination_run_id: Option<String>,
+    pub coordination_member_id: Option<String>,
+    pub occurred_ms: i64,
+    pub observed_ms: i64,
+    pub exit_code: Option<i32>,
 }
 
 fn path(harness: Harness, session_id: &str) -> PathBuf {
@@ -55,24 +75,79 @@ pub fn archive(marker: &Marker) -> anyhow::Result<()> {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => History::default(),
         Err(err) => return Err(err).with_context(|| format!("no se pudo leer {}", path.display())),
     };
-    if marker.set_name.is_some() {
-        history.set_name.clone_from(&marker.set_name);
-    }
-    if marker.coordination_run_id.is_some() {
-        history
-            .coordination_run_id
-            .clone_from(&marker.coordination_run_id);
-    }
-    if marker.coordination_member_id.is_some() {
-        history
-            .coordination_member_id
-            .clone_from(&marker.coordination_member_id);
-    }
-    let mut processes: HashMap<(u32, String), TrackedProcess> = history
+    let metadata_changed = marker.set_name != history.set_name
+        || marker.coordination_run_id != history.coordination_run_id
+        || marker.coordination_member_id != history.coordination_member_id;
+    history.set_name.clone_from(&marker.set_name);
+    history
+        .coordination_run_id
+        .clone_from(&marker.coordination_run_id);
+    history
+        .coordination_member_id
+        .clone_from(&marker.coordination_member_id);
+    let prior: HashMap<(u32, String), TrackedProcess> = history
         .processes
-        .drain(..)
+        .iter()
+        .cloned()
         .map(|p| ((p.pid, p.proc_start.clone()), p))
         .collect();
+    let mut new_events = Vec::new();
+    for process in &marker.processes {
+        let previous = prior.get(&(process.pid, process.proc_start.clone()));
+        match previous {
+            None => {
+                new_events.push(event(
+                    marker,
+                    session_id,
+                    process,
+                    "process_started",
+                    process.first_seen_ms,
+                ));
+                match process.state.as_str() {
+                    "ended" => new_events.push(event(
+                        marker,
+                        session_id,
+                        process,
+                        "process_ended",
+                        process.ended_ms.unwrap_or(process.last_seen_ms),
+                    )),
+                    "detached" => new_events.push(event(
+                        marker,
+                        session_id,
+                        process,
+                        "process_detached",
+                        process.last_seen_ms,
+                    )),
+                    _ => {}
+                }
+            }
+            Some(previous) if previous.state != process.state => {
+                let (kind, occurred_ms) = match process.state.as_str() {
+                    "ended" => (
+                        "process_ended",
+                        process.ended_ms.unwrap_or(process.last_seen_ms),
+                    ),
+                    "detached" => ("process_detached", process.last_seen_ms),
+                    "running" => ("process_recovered", process.last_seen_ms),
+                    _ => continue,
+                };
+                new_events.push(event(marker, session_id, process, kind, occurred_ms));
+            }
+            Some(_) => {}
+        }
+    }
+    if new_events.is_empty() && !metadata_changed {
+        return Ok(());
+    }
+    let next = history
+        .events
+        .last()
+        .map_or(1, |e| e.sequence.saturating_add(1));
+    for (offset, e) in new_events.iter_mut().enumerate() {
+        e.sequence = next.saturating_add(offset as u64);
+    }
+    history.events.extend(new_events);
+    let mut processes: HashMap<(u32, String), TrackedProcess> = prior;
     for process in &marker.processes {
         processes.insert((process.pid, process.proc_start.clone()), process.clone());
     }
@@ -81,6 +156,10 @@ pub fn archive(marker: &Marker) -> anyhow::Result<()> {
     if history.processes.len() > 500 {
         let drop = history.processes.len() - 500;
         history.processes.drain(..drop);
+    }
+    if history.events.len() > 2_000 {
+        let drop = history.events.len() - 2_000;
+        history.events.drain(..drop);
     }
     crate::util::write_atomic(&path, &serde_json::to_vec(&history)?)?;
     #[cfg(unix)]
@@ -92,16 +171,51 @@ pub fn archive(marker: &Marker) -> anyhow::Result<()> {
 }
 
 /// Historial acotado a una conversación indexada.
-pub fn load(harness: Harness, session_id: &str) -> (Vec<TrackedProcess>, Option<String>) {
+fn event(
+    marker: &Marker,
+    session_id: &str,
+    process: &TrackedProcess,
+    kind: &str,
+    occurred_ms: i64,
+) -> ProcessEvent {
+    ProcessEvent {
+        event_id: uuid::Uuid::new_v4().to_string(),
+        sequence: 0,
+        kind: kind.to_string(),
+        session_id: session_id.to_string(),
+        harness: marker.harness.id().to_string(),
+        pid: process.pid,
+        process_start: process.proc_start.clone(),
+        process_name: process.name.clone(),
+        set_name: process.set_name.clone().or_else(|| marker.set_name.clone()),
+        coordination_run_id: process
+            .coordination_run_id
+            .clone()
+            .or_else(|| marker.coordination_run_id.clone()),
+        coordination_member_id: process
+            .coordination_member_id
+            .clone()
+            .or_else(|| marker.coordination_member_id.clone()),
+        occurred_ms,
+        observed_ms: crate::util::now_ms(),
+        exit_code: process.exit_code,
+    }
+}
+
+/// Historial acotado a una conversación indexada.
+pub fn load(
+    harness: Harness,
+    session_id: &str,
+) -> (Vec<TrackedProcess>, Option<String>, Vec<ProcessEvent>) {
     let path = path(harness, session_id);
     let Ok(bytes) = std::fs::read(path) else {
-        return (Vec::new(), None);
+        return (Vec::new(), None, Vec::new());
     };
     match serde_json::from_slice::<History>(&bytes) {
-        Ok(history) => (history.processes, history.set_name),
+        Ok(history) => (history.processes, history.set_name, history.events),
         Err(err) => {
             crate::warn_log!("process-history: historial ilegible: {err}");
-            (Vec::new(), None)
+            (Vec::new(), None, Vec::new())
         }
     }
 }

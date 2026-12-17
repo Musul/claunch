@@ -18,7 +18,7 @@ Pi no está habilitado para coordinación automática.
 | Herramienta | Argumentos | Resultado |
 |---|---|---|
 | `agents_list` | Ninguno | Arneses, configuración, sesiones contadas y disponibilidad (`agents --json`). |
-| `sessions_list` | `harness`, `repo`, `limit` opcionales | Sesiones indexadas, repo, rama y estado; incluye inventario durable de procesos observados por sesión/set; omite prompts, argumentos y salida de procesos (`sessions --json`). |
+| `sessions_list` | `harness`, `repo`, `limit` opcionales | Sesiones indexadas, repo, rama y estado; incluye inventario y últimas 100 transiciones durables de procesos por sesión/set; omite prompts, argumentos y salida de procesos (`sessions --json`). |
 | `sets_list` | Ninguno | Sets configurados y entradas sin abrirlos (`sets --json`). |
 | `usage_get` | `refresh_antigravity` opcional | Límites y consumo (`usage --json`). Si se activa, pregunta explícitamente a Antigravity y puede tardar. |
 | `coordination_context` | Ninguno | Identidad acotada, miembro y sesión vinculada (si se conoce), rol, repo, tareas e instrucciones del set actual. |
@@ -43,6 +43,11 @@ Las respuestas contienen un bloque de texto con el JSON versionado del CLI. Las
 sesiones se limitan a 500 resultados por llamada. Para una búsqueda más acotada,
 indicar arnés, nombre/ruta de repo y límite. No se exponen argumentos de proceso,
 prompts ni salidas de herramientas.
+
+`process_history.events` asigna un `event_id` y secuencia por sesión; incluye
+inicio, finalización, separación del árbol del arnés y reingreso, con hora,
+identidad PID/arranque, resultado disponible y set/miembro de origen. Son eventos
+que el agente consulta al listar sesiones; todavía no hay suscripción push.
 
 El catálogo de skills solo recorre las carpetas estándar del usuario y del repo,
 no sigue enlaces simbólicos y expone ids opacos, no rutas para lectura arbitraria.

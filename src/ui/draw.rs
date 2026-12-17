@@ -1899,8 +1899,15 @@ fn draw_map_detail(
                             .as_deref()
                             .or_else(|| live.and_then(|l| l.set_name.as_deref()));
                         let set = set.map(|name| format!(" · set {name}")).unwrap_or_default();
+                        let exit = proc
+                            .exit_code
+                            .map(|code| format!(" · exit {code}"))
+                            .unwrap_or_default();
                         lines.push(Line::from(Span::styled(
-                            format!("↳ {} · pid {} · {}{}", proc.name, proc.pid, proc.state, set),
+                            format!(
+                                "↳ {} · pid {} · {}{}{}",
+                                proc.name, proc.pid, proc.state, exit, set
+                            ),
                             dim(),
                         )));
                     }

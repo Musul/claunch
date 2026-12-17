@@ -48,6 +48,8 @@ pub struct Session {
     /// Último inventario durable de procesos observados bajo esta sesión.
     pub processes: Vec<live::TrackedProcess>,
     pub process_set_name: Option<String>,
+    /// Transiciones durables consultables por los agentes vía CLI/MCP.
+    pub process_events: Vec<process_history::ProcessEvent>,
 }
 
 #[derive(Debug, Clone)]
@@ -121,7 +123,8 @@ impl Catalog {
             repo.sessions.push(sessions.len());
             repo.last_activity_ms = repo.last_activity_ms.max(m.mtime_ms);
             let launch_cwd = m.harness.launch_cwd(Path::new(cwd));
-            let (processes, process_set_name) = process_history::load(m.harness, &m.id);
+            let (processes, process_set_name, process_events) =
+                process_history::load(m.harness, &m.id);
             sessions.push(Session {
                 cwd_exists: launch_cwd.is_dir(),
                 launch_cwd,
@@ -132,6 +135,7 @@ impl Catalog {
                 handoff: Default::default(),
                 processes,
                 process_set_name,
+                process_events,
             });
         }
 
@@ -497,6 +501,9 @@ impl State {
                 m.session_id = guess.session;
                 m.not_mine.extend(guess.not_mine);
                 live::save(&self.cfg.markers, &m);
+                if let Err(err) = process_history::archive(&m) {
+                    crate::warn_log!("process-history: no se pudo vincular el marcador: {err:#}");
+                }
             }
             let id = m.session_id.clone();
             self.add_marker(live, m, id);
@@ -697,7 +704,7 @@ fn refresh_process_inventory(
             marker.processes.push(item);
             continue;
         }
-        let still_alive = by_pid.get(&pid).is_some_and(|p| p.proc_start == proc_start);
+        let still_alive = live::process_alive(pid, Some(&proc_start));
         item.state = if still_alive { "detached" } else { "ended" }.into();
         item.ended_ms = (!still_alive).then_some(now);
         marker.processes.push(item);
@@ -707,7 +714,11 @@ fn refresh_process_inventory(
         let drop = marker.processes.len() - 500;
         marker.processes.drain(..drop);
     }
-    marker.processes != before
+    let changed = marker.processes != before;
+    if changed && let Err(err) = crate::data::process_history::archive(marker) {
+        crate::warn_log!("process-history: no se pudo guardar el inventario: {err:#}");
+    }
+    changed
 }
 
 /// Subagente activo: su `.jsonl` cambió hace menos de esto.
