@@ -21,7 +21,7 @@ proceso).
 
 | Agente | Se une si… | Windows | Linux |
 |---|---|---|---|
-| Codex | el proceso `codex` es el **único titular** de `thread-writer-locks/<id>.lock` (en `CODEX_HOME`) y no lo es de ninguna otra sesión visible | sí | sí |
+| Codex | un CLI interactivo tiene el lock del hilo, o el proceso `codex app-server` conserva ese lock para un hilo cargado | sí | sí |
 | Antigravity | el proceso `agy` es el único titular de `presence/<id>.lock` (en `~/.gemini/antigravity-cli` o `~/.gemini/antigravity`); si no hay lock que diga otra cosa, también `agy --conversation <id>` | sí | sí |
 | opencode | la TUI o `opencode mini` se lanzó con `-s/--session <id>` (sin `--fork`) y ese id está en el índice local | sí | sí |
 | Pi | `pi --session-id <id>` en la carpeta de esa sesión; `pi --session <ruta>`; `pi --session <id o prefijo>` si en la carpeta del proceso hay **una** sesión que casa; `pi --fork … --session-id <id>` | sí | **no** |
@@ -33,8 +33,8 @@ según `/proc/locks`.
 Lo que no se une nunca:
 
 - **Procesos sin sesión interactiva**: `codex exec`/`review`, `app-server`
-  (VS Code, la aplicación de escritorio y el servidor compartido de Codex),
-  `opencode run`/`serve` y su servicio (`opencode-cli`, `opencode-pty`), la
+  sin locks de hilos visibles, `opencode run`/`serve` y su servicio
+  (`opencode-cli`, `opencode-pty`), la
   aplicación de escritorio de opencode, `agy -p` y sus subcomandos, su
   actualizador (un `agy` hijo de otro), `pi -p`, `pi --mode rpc|json`,
   `--no-session`, `--export` y los subcomandos de cada uno.
@@ -54,13 +54,12 @@ Lo que no se une nunca:
 
 ## Por qué hay huecos
 
-- **Codex con su servidor compartido (daemon)**: si la TUI se conecta al
-  daemon, el lock del hilo lo tiene el daemon, no la terminal, y el daemon
-  sirve también a VS Code, a la aplicación y a otras terminales. No hay forma
-  segura de saber qué terminal usa qué hilo: esas sesiones no se marcan. Hoy,
-  sin el paquete del daemon instalado, Codex trabaja en modo embebido y el lock
-  es de la propia terminal. El id de `codex resume <id>` tampoco basta: dice con
-  qué hilo arrancó, no con cuál trabaja ahora.
+- **Codex con servidor compartido (daemon)**: claunch puede atribuirle los
+  hilos cuyo lock conserva y listarlos como abiertos/en reposo. El daemon puede
+  mantener cargados varios hilos incluso al cambiar la conversación mostrada;
+  por eso claunch no afirma cuál está seleccionado. Tampoco puede asegurar que
+  cada hilo cargado siga visible en una terminal. El id de `codex resume <id>`
+  por sí solo no basta: dice con qué hilo arrancó, no cuál está seleccionado.
 - **Pi en Linux**: Pi cambia el título de su proceso a `pi` y con eso el kernel
   pierde su argv (`/proc/<pid>/cmdline` queda en `pi`). No queda nada que una el
   proceso a su sesión.
@@ -106,7 +105,8 @@ agentes en el índice (con Claude solo no se mira nada).
   se invocó, y un enlace `oc -> opencode` se llama `oc`. De los candidatos se
   leen `cmdline`, `cwd` y `fd`, con las mismas relecturas que en Windows.
   `/proc/locks` dice qué locks están bloqueados y por quién; se lee en cada
-  pasada, sin guardar los titulares.
+  pasada, sin guardar los titulares. En Codex, los locks del app-server se
+  asocian a cada hilo visible y se presentan como abiertos/en reposo.
 - **Procesos de claunch** (`claunch.exe`, `claunch`): se lee su línea de
   comandos una vez, solo para saber si son un `claunch run` (se guarda eso y
   nada más).

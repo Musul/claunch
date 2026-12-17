@@ -29,7 +29,14 @@ const SYSTEM_TAGS: [&str; 7] = [
     "<skill>",
 ];
 /// Herramientas de subagentes: su argumento es la tarea o el destino.
-const AGENT_TOOLS: [&str; 6] = ["spawn_agent", "send_message", "followup_task", "wait_agent", "list_agents", "interrupt_agent"];
+const AGENT_TOOLS: [&str; 6] = [
+    "spawn_agent",
+    "send_message",
+    "followup_task",
+    "wait_agent",
+    "list_agents",
+    "interrupt_agent",
+];
 
 pub fn read(path: &Path) -> anyhow::Result<Transcript> {
     let mut t = Transcript::default();
@@ -38,10 +45,14 @@ pub fn read(path: &Path) -> anyhow::Result<Transcript> {
         // Lo más pesado (razonamiento, salidas) se descarta sin parsear.
         let head = &raw[..raw.len().min(400)];
         let has = |needle: &[u8]| memchr::memmem::find(head, needle).is_some();
-        if has(b"\"type\":\"reasoning\"") || (has(b"\"type\":\"function_call_output\"") && questions.is_empty()) {
+        if has(b"\"type\":\"reasoning\"")
+            || (has(b"\"type\":\"function_call_output\"") && questions.is_empty())
+        {
             return;
         }
-        let Ok(v) = serde_json::from_slice::<Value>(raw) else { return };
+        let Ok(v) = serde_json::from_slice::<Value>(raw) else {
+            return;
+        };
         let ts = export::str_of(&v, "timestamp").and_then(export::iso_ms);
         let p = v.get("payload").unwrap_or(&Value::Null);
         let ptype = export::str_of(p, "type").unwrap_or("");
@@ -56,9 +67,16 @@ pub fn read(path: &Path) -> anyhow::Result<Transcript> {
                             }
                         }
                         "AgentMessage" => {
-                            for part in item.get("content").and_then(Value::as_array).into_iter().flatten() {
-                                if matches!(export::str_of(part, "type"), Some("Text" | "text" | "output_text"))
-                                    && let Some(text) = export::str_of(part, "text")
+                            for part in item
+                                .get("content")
+                                .and_then(Value::as_array)
+                                .into_iter()
+                                .flatten()
+                            {
+                                if matches!(
+                                    export::str_of(part, "type"),
+                                    Some("Text" | "text" | "output_text")
+                                ) && let Some(text) = export::str_of(part, "text")
                                 {
                                     t.text(text);
                                 }
@@ -80,7 +98,10 @@ pub fn read(path: &Path) -> anyhow::Result<Transcript> {
                 "function_call" => {
                     let name = export::str_of(p, "name").unwrap_or("herramienta");
                     let call = export::str_of(p, "call_id");
-                    let args = p.get("arguments").map(export::json_or_value).unwrap_or(Value::Null);
+                    let args = p
+                        .get("arguments")
+                        .map(export::json_or_value)
+                        .unwrap_or(Value::Null);
                     if name == "request_user_input"
                         && let Some(c) = call
                     {
@@ -89,9 +110,17 @@ pub fn read(path: &Path) -> anyhow::Result<Transcript> {
                     t.tool(name, &function_arg(name, &args), call);
                 }
                 "function_call_output" => {
-                    if let Some(call) = export::str_of(p, "call_id").filter(|c| questions.contains(*c)) {
-                        let out = p.get("output").map(export::json_or_value).unwrap_or(Value::Null);
-                        let answers = out.get("answers").map(export::strings).unwrap_or_else(|| export::strings(&out));
+                    if let Some(call) =
+                        export::str_of(p, "call_id").filter(|c| questions.contains(*c))
+                    {
+                        let out = p
+                            .get("output")
+                            .map(export::json_or_value)
+                            .unwrap_or(Value::Null);
+                        let answers = out
+                            .get("answers")
+                            .map(export::strings)
+                            .unwrap_or_else(|| export::strings(&out));
                         t.answer(Some(call), answers);
                     }
                 }
@@ -101,11 +130,16 @@ pub fn read(path: &Path) -> anyhow::Result<Transcript> {
                     t.tool(name, &custom_arg(name, input), export::str_of(p, "call_id"));
                 }
                 "web_search_call" => {
-                    let query = p.get("action").and_then(|a| export::str_of(a, "query")).unwrap_or("");
+                    let query = p
+                        .get("action")
+                        .and_then(|a| export::str_of(a, "query"))
+                        .unwrap_or("");
                     t.tool("web_search", query, None);
                 }
                 // Otras llamadas (`tool_search_call`, `image_generation_call`…): una línea.
-                other if other.ends_with("_call") => t.tool(other.trim_end_matches("_call"), "", None),
+                other if other.ends_with("_call") => {
+                    t.tool(other.trim_end_matches("_call"), "", None)
+                }
                 _ => {}
             },
             "compacted" => t.mark(COMPACTED),
@@ -125,7 +159,10 @@ fn human_text(content: &Value) -> Option<String> {
         _ => return None,
     };
     for part in &parts {
-        match (export::str_of(part, "type"), part.get("text").and_then(Value::as_str)) {
+        match (
+            export::str_of(part, "type"),
+            part.get("text").and_then(Value::as_str),
+        ) {
             (Some("text" | "input_text"), Some(t)) => {
                 if !text.is_empty() {
                     text.push('\n');
@@ -148,7 +185,11 @@ fn human_text(content: &Value) -> Option<String> {
     if SYSTEM_TAGS.iter().any(|t| body.starts_with(t)) {
         return None;
     }
-    Some(if image { format!("{body} [imagen]") } else { body.to_string() })
+    Some(if image {
+        format!("{body} [imagen]")
+    } else {
+        body.to_string()
+    })
 }
 
 /// Argumento principal de una `function_call` (TRA B.2).
@@ -156,7 +197,12 @@ fn function_arg(name: &str, args: &Value) -> String {
     let command = |key: &str| match args.get(key) {
         Some(Value::String(s)) => Some(s.clone()),
         // Variantes antiguas: lista de argumentos (`["bash", "-lc", "…"]`).
-        Some(Value::Array(a)) => Some(a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(" ")),
+        Some(Value::Array(a)) => Some(
+            a.iter()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join(" "),
+        ),
         _ => None,
     };
     let found = match name {
@@ -164,14 +210,20 @@ fn function_arg(name: &str, args: &Value) -> String {
         "exec_command" => command("cmd").or_else(|| command("command")),
         "view_image" => export::str_of(args, "path").map(str::to_string),
         "update_plan" => Some(String::new()),
-        "request_user_input" => args
-            .get("questions")
-            .and_then(Value::as_array)
-            .map(|qs| qs.iter().filter_map(|q| export::str_of(q, "question")).collect::<Vec<_>>().join(" · ")),
-        n if AGENT_TOOLS.contains(&n) => export::str_of(args, "task_name").or_else(|| export::str_of(args, "target")).map(str::to_string),
+        "request_user_input" => args.get("questions").and_then(Value::as_array).map(|qs| {
+            qs.iter()
+                .filter_map(|q| export::str_of(q, "question"))
+                .collect::<Vec<_>>()
+                .join(" · ")
+        }),
+        n if AGENT_TOOLS.contains(&n) => export::str_of(args, "task_name")
+            .or_else(|| export::str_of(args, "target"))
+            .map(str::to_string),
         _ => None,
     };
-    found.or_else(|| export::first_string(args)).unwrap_or_default()
+    found
+        .or_else(|| export::first_string(args))
+        .unwrap_or_default()
 }
 
 /// Argumento de una `custom_tool_call`: rutas del parche, o un resumen del código.
@@ -179,7 +231,11 @@ fn custom_arg(name: &str, input: &str) -> String {
     match name {
         "apply_patch" => export::patch_paths(input),
         "exec" => format!("código, {} líneas", input.lines().count()),
-        _ => input.lines().find(|l| !l.trim().is_empty()).unwrap_or("").to_string(),
+        _ => input
+            .lines()
+            .find(|l| !l.trim().is_empty())
+            .unwrap_or("")
+            .to_string(),
     }
 }
 
@@ -194,11 +250,19 @@ mod tests {
     }
 
     fn user(text: &str) -> String {
-        line("2026-07-16T13:17:50.000Z", "event_msg", json!({"type": "item_completed", "item": {"type": "UserMessage", "content": [{"type": "text", "text": text}]}}))
+        line(
+            "2026-07-16T13:17:50.000Z",
+            "event_msg",
+            json!({"type": "item_completed", "item": {"type": "UserMessage", "content": [{"type": "text", "text": text}]}}),
+        )
     }
 
     fn agent(text: &str) -> String {
-        line("2026-07-16T13:18:10.000Z", "event_msg", json!({"type": "item_completed", "item": {"type": "AgentMessage", "content": [{"type": "Text", "text": text}]}}))
+        line(
+            "2026-07-16T13:18:10.000Z",
+            "event_msg",
+            json!({"type": "item_completed", "item": {"type": "AgentMessage", "content": [{"type": "Text", "text": text}]}}),
+        )
     }
 
     fn item(p: Value) -> String {
@@ -207,7 +271,9 @@ mod tests {
 
     #[test]
     fn reads_prompts_answers_tools_and_marks() {
-        let dir = std::env::temp_dir().join("claunch-tests").join(format!("traspaso-codex-{}", std::process::id()));
+        let dir = std::env::temp_dir()
+            .join("claunch-tests")
+            .join(format!("traspaso-codex-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let p = dir.join("rollout.jsonl");
         let lines = [
@@ -231,10 +297,33 @@ mod tests {
         let t = read(&p).unwrap();
         assert_eq!(t.user_prompts(), ["haz el resumen inventado", "segundo"]);
         let items = &t.turns[0].items;
-        let tools: Vec<(&str, &str)> = items.iter().filter_map(|i| match i { Item::Tool(x) => Some((x.name.as_str(), x.arg.as_str())), _ => None }).collect();
-        assert_eq!(tools, [("shell_command", "cargo test"), ("request_user_input", "¿Cuál?"), ("apply_patch", "src/a.rs"), ("exec", "código, 2 líneas"), ("web_search", "clap -- separador")]);
-        assert!(items.iter().any(|i| matches!(i, Item::Tool(x) if x.answers == ["la segunda"])));
-        assert_eq!(items.iter().filter(|i| matches!(i, Item::Text(_))).count(), 1, "una sola fuente de texto");
+        let tools: Vec<(&str, &str)> = items
+            .iter()
+            .filter_map(|i| match i {
+                Item::Tool(x) => Some((x.name.as_str(), x.arg.as_str())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            tools,
+            [
+                ("shell_command", "cargo test"),
+                ("request_user_input", "¿Cuál?"),
+                ("apply_patch", "src/a.rs"),
+                ("exec", "código, 2 líneas"),
+                ("web_search", "clap -- separador")
+            ]
+        );
+        assert!(
+            items
+                .iter()
+                .any(|i| matches!(i, Item::Tool(x) if x.answers == ["la segunda"]))
+        );
+        assert_eq!(
+            items.iter().filter(|i| matches!(i, Item::Text(_))).count(),
+            1,
+            "una sola fuente de texto"
+        );
         assert!(items.contains(&Item::Mark(COMPACTED.into())));
         let _ = std::fs::remove_dir_all(&dir);
     }

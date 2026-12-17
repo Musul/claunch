@@ -31,7 +31,10 @@ pub fn typed(app: &mut App, s: &str) {
 /// Entorno de pruebas con estos agentes «instalados», sin mirar el equipo.
 pub fn test_env(installed: &[Harness]) -> Env {
     Env {
-        commands: installed.iter().map(|h| (*h, vec![h.info().program.to_string()])).collect(),
+        commands: installed
+            .iter()
+            .map(|h| (*h, vec![h.info().program.to_string()]))
+            .collect(),
         problems: Default::default(),
         git_bash: None,
         terminal: crate::launch::Terminal::Unavailable,
@@ -48,7 +51,11 @@ pub fn fixture(name: &str) -> (App, PathBuf, PathBuf) {
 
 /// Como `fixture`, con estos agentes instalados y sesiones extra:
 /// (id, harness, en beta, antigüedad en ms, título).
-pub fn fixture_with(name: &str, installed: &[Harness], extra: &[(&str, Harness, bool, i64, &str)]) -> (App, PathBuf, PathBuf) {
+pub fn fixture_with(
+    name: &str,
+    installed: &[Harness],
+    extra: &[(&str, Harness, bool, i64, &str)],
+) -> (App, PathBuf, PathBuf) {
     let base = std::env::temp_dir().join("claunch-tests").join(name);
     let alpha = base.join("alpha");
     let beta = base.join("beta");
@@ -73,7 +80,13 @@ pub fn fixture_with(name: &str, installed: &[Harness], extra: &[(&str, Harness, 
         meta("s3", Harness::Claude, &beta, 600_000, "Beta reciente"),
     ];
     for (id, harness, in_beta, age, title) in extra {
-        metas.push(meta(id, *harness, if *in_beta { &beta } else { &alpha }, *age, title));
+        metas.push(meta(
+            id,
+            *harness,
+            if *in_beta { &beta } else { &alpha },
+            *age,
+            title,
+        ));
     }
     let mut cfg = Config::default();
     cfg.general.animations = false;
@@ -94,7 +107,10 @@ pub fn mixed(name: &str) -> (App, PathBuf, PathBuf) {
     fixture_with(
         name,
         &Harness::ALL,
-        &[("x1", Harness::Codex, true, 300_000, "Codex en beta"), ("p1", Harness::Pi, false, 900_000, "Pi en alfa")],
+        &[
+            ("x1", Harness::Codex, true, 300_000, "Codex en beta"),
+            ("p1", Harness::Pi, false, 900_000, "Pi en alfa"),
+        ],
     )
 }
 

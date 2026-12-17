@@ -7,7 +7,9 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::{Margin, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Clear, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState};
+use ratatui::widgets::{
+    Block, BorderType, Clear, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState,
+};
 
 use super::theme::{self, *};
 use crate::config::SpinnerStyle;
@@ -35,7 +37,9 @@ pub fn logo(buf: &mut Buffer, area: Rect, shimmer: Option<f32>) {
     let word = ">claunch";
     let mut columns: Vec<(bool, [bool; 6])> = Vec::new();
     for (i, ch) in word.chars().enumerate() {
-        let Some((_, g)) = GLYPHS.iter().find(|(c, _)| *c == ch) else { continue };
+        let Some((_, g)) = GLYPHS.iter().find(|(c, _)| *c == ch) else {
+            continue;
+        };
         let w = g[0].len();
         for x in 0..w {
             let mut col = [false; 6];
@@ -56,7 +60,11 @@ pub fn logo(buf: &mut Buffer, area: Rect, shimmer: Option<f32>) {
             break;
         }
         let t = x as f32 / total;
-        let mut color = if *is_mark { ACCENT } else { theme::lerp(ACCENT_SOFT, ACCENT_DEEP, t) };
+        let mut color = if *is_mark {
+            ACCENT
+        } else {
+            theme::lerp(ACCENT_SOFT, ACCENT_DEEP, t)
+        };
         if let Some(s) = shimmer {
             // Banda brillante que avanza de izquierda a derecha.
             let pos = -0.2 + s * 1.4;
@@ -103,7 +111,12 @@ fn spinner_frames(style: SpinnerStyle) -> &'static [&'static str] {
 /// muchos sitios que no tienen la config a mano; lo fija `App::new`.
 static SPINNER_STYLE: AtomicU8 = AtomicU8::new(0);
 
-const SPINNER_STYLES: [SpinnerStyle; 4] = [SpinnerStyle::Cuadrante, SpinnerStyle::Braille, SpinnerStyle::Pulso, SpinnerStyle::Clasico];
+const SPINNER_STYLES: [SpinnerStyle; 4] = [
+    SpinnerStyle::Cuadrante,
+    SpinnerStyle::Braille,
+    SpinnerStyle::Pulso,
+    SpinnerStyle::Clasico,
+];
 
 pub fn set_spinner(style: SpinnerStyle) {
     let i = SPINNER_STYLES.iter().position(|s| *s == style).unwrap_or(0);
@@ -111,7 +124,10 @@ pub fn set_spinner(style: SpinnerStyle) {
 }
 
 fn spinner_style() -> SpinnerStyle {
-    SPINNER_STYLES.get(SPINNER_STYLE.load(Ordering::Relaxed) as usize).copied().unwrap_or_default()
+    SPINNER_STYLES
+        .get(SPINNER_STYLE.load(Ordering::Relaxed) as usize)
+        .copied()
+        .unwrap_or_default()
 }
 
 /// Fotograma del estilo `style` a los `ms` milisegundos. Función pura: las
@@ -148,7 +164,11 @@ fn spinner_icon_at(style: SpinnerStyle) -> &'static str {
 
 /// Barra de progreso fina: `▰▰▰▱▱`.
 pub fn progress(done: usize, total: usize, width: usize) -> Vec<Span<'static>> {
-    let filled = if total == 0 { 0 } else { (done * width).div_ceil(total).min(width) };
+    let filled = if total == 0 {
+        0
+    } else {
+        (done * width).div_ceil(total).min(width)
+    };
     vec![
         Span::styled("▰".repeat(filled), accent()),
         Span::styled("▱".repeat(width - filled), Style::new().fg(BORDER)),
@@ -166,7 +186,10 @@ pub fn key_hints(hints: &[(&str, &str)], width: u16) -> Line<'static> {
         if used + w - 2 > width as usize {
             break;
         }
-        spans.push(Span::styled(format!(" {k} "), Style::new().fg(TEXT).bg(SURFACE_HI)));
+        spans.push(Span::styled(
+            format!(" {k} "),
+            Style::new().fg(TEXT).bg(SURFACE_HI),
+        ));
         spans.push(Span::styled(format!(" {label}  "), faint()));
         used += w;
     }
@@ -174,7 +197,11 @@ pub fn key_hints(hints: &[(&str, &str)], width: u16) -> Line<'static> {
 }
 
 /// Línea con texto a la izquierda y a la derecha, rellenando entre medias.
-pub fn split_line(left: Vec<Span<'static>>, right: Vec<Span<'static>>, width: usize) -> Line<'static> {
+pub fn split_line(
+    left: Vec<Span<'static>>,
+    right: Vec<Span<'static>>,
+    width: usize,
+) -> Line<'static> {
     let lw: usize = left.iter().map(|s| s.width()).sum();
     let rw: usize = right.iter().map(|s| s.width()).sum();
     let mut spans = left;
@@ -209,7 +236,14 @@ pub fn clip(spans: Vec<Span<'static>>, max: usize) -> Vec<Span<'static>> {
 
 pub fn panel(title: &str, count: Option<usize>, focused: bool) -> Block<'static> {
     let border = if focused { ACCENT } else { BORDER };
-    let mut t = vec![Span::styled(format!(" {title} "), if focused { bold(ACCENT) } else { bold(TEXT_DIM) })];
+    let mut t = vec![Span::styled(
+        format!(" {title} "),
+        if focused {
+            bold(ACCENT)
+        } else {
+            bold(TEXT_DIM)
+        },
+    )];
     if let Some(n) = count {
         t.push(Span::styled(format!("{n} "), faint()));
     }
@@ -237,9 +271,10 @@ impl ListState {
             return;
         }
         if let Some(k) = &self.key
-            && let Some(i) = keys.iter().position(|x| x == k) {
-                self.idx = i;
-            }
+            && let Some(i) = keys.iter().position(|x| x == k)
+        {
+            self.idx = i;
+        }
         self.idx = self.idx.min(keys.len() - 1);
         self.key = Some(keys[self.idx].clone());
     }
@@ -290,12 +325,26 @@ pub fn draw_list(
         let rect = Rect::new(inner.x, y, row_w, item_h.min(inner.bottom() - y));
         let bg = if selected { SURFACE_HI } else { SURFACE };
         f.buffer_mut().set_style(rect, Style::new().bg(bg));
-        let gutter = if selected { Span::styled("▌", accent()) } else { Span::raw(" ") };
+        let gutter = if selected {
+            Span::styled("▌", accent())
+        } else {
+            Span::raw(" ")
+        };
         let lines = render(i, selected, row_w.saturating_sub(3));
         for (r, line) in lines.into_iter().take(item_h as usize).enumerate() {
-            let mut spans = vec![if r == 0 || selected { gutter.clone() } else { Span::raw(" ") }, Span::raw(" ")];
+            let mut spans = vec![
+                if r == 0 || selected {
+                    gutter.clone()
+                } else {
+                    Span::raw(" ")
+                },
+                Span::raw(" "),
+            ];
             spans.extend(line.spans);
-            f.render_widget(Paragraph::new(Line::from(spans)), Rect::new(rect.x, rect.y + r as u16, rect.width, 1));
+            f.render_widget(
+                Paragraph::new(Line::from(spans)),
+                Rect::new(rect.x, rect.y + r as u16, rect.width, 1),
+            );
         }
     }
     if count > visible {
@@ -326,11 +375,18 @@ pub struct TextInput {
 
 impl TextInput {
     pub fn new(value: &str) -> Self {
-        TextInput { value: value.to_string(), cursor: value.chars().count() }
+        TextInput {
+            value: value.to_string(),
+            cursor: value.chars().count(),
+        }
     }
 
     fn byte(&self, ch: usize) -> usize {
-        self.value.char_indices().nth(ch).map(|(b, _)| b).unwrap_or(self.value.len())
+        self.value
+            .char_indices()
+            .nth(ch)
+            .map(|(b, _)| b)
+            .unwrap_or(self.value.len())
     }
 
     /// Procesa una tecla; `true` si la consumió.
@@ -383,15 +439,24 @@ impl TextInput {
             if focused {
                 v.push(Span::styled(" ", Style::new().bg(ACCENT)));
             }
-            v.push(Span::styled(util::truncate(placeholder, width.saturating_sub(1)), faint()));
+            v.push(Span::styled(
+                util::truncate(placeholder, width.saturating_sub(1)),
+                faint(),
+            ));
             return v;
         }
         let chars: Vec<char> = self.value.chars().collect();
         // Desplaza la ventana para que el cursor quede visible.
         let start = self.cursor.saturating_sub(width.saturating_sub(2));
         let before: String = chars[start..self.cursor].iter().collect();
-        let at: String = chars.get(self.cursor).map(|c| c.to_string()).unwrap_or_else(|| " ".into());
-        let after: String = chars.get(self.cursor + 1..).map(|s| s.iter().collect()).unwrap_or_default();
+        let at: String = chars
+            .get(self.cursor)
+            .map(|c| c.to_string())
+            .unwrap_or_else(|| " ".into());
+        let after: String = chars
+            .get(self.cursor + 1..)
+            .map(|s| s.iter().collect())
+            .unwrap_or_default();
         if !focused {
             return vec![Span::styled(util::truncate(&self.value, width), text())];
         }
@@ -424,7 +489,12 @@ pub fn scrim(buf: &mut Buffer, area: Rect) {
 pub fn centered(area: Rect, w: u16, h: u16) -> Rect {
     let w = w.min(area.width.saturating_sub(2));
     let h = h.min(area.height.saturating_sub(2));
-    Rect::new(area.x + (area.width - w) / 2, area.y + (area.height - h) / 2, w, h)
+    Rect::new(
+        area.x + (area.width - w) / 2,
+        area.y + (area.height - h) / 2,
+        w,
+        h,
+    )
 }
 
 pub fn modal_frame(f: &mut Frame, rect: Rect, title: Line<'static>, color: Color) -> Rect {
@@ -446,16 +516,30 @@ mod tests {
 
     /// Fotogramas a 0, 110, 220… ms.
     fn frames(style: SpinnerStyle, n: u128) -> Vec<&'static str> {
-        (0..n).map(|k| spinner_at(style, k * SPINNER_FRAME_MS)).collect()
+        (0..n)
+            .map(|k| spinner_at(style, k * SPINNER_FRAME_MS))
+            .collect()
     }
 
     #[test]
     fn spinners_follow_their_sequence() {
-        assert_eq!(frames(SpinnerStyle::Cuadrante, 6), ["▖", "▘", "▝", "▗", "▖", "▘"]);
-        assert_eq!(frames(SpinnerStyle::Braille, 12), ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏", "⠋", "⠙"]);
-        assert_eq!(frames(SpinnerStyle::Pulso, 8), ["·", "∙", "•", "●", "•", "∙", "·", "∙"]);
+        assert_eq!(
+            frames(SpinnerStyle::Cuadrante, 6),
+            ["▖", "▘", "▝", "▗", "▖", "▘"]
+        );
+        assert_eq!(
+            frames(SpinnerStyle::Braille, 12),
+            ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏", "⠋", "⠙"]
+        );
+        assert_eq!(
+            frames(SpinnerStyle::Pulso, 8),
+            ["·", "∙", "•", "●", "•", "∙", "·", "∙"]
+        );
         // El clásico va y vuelve sin repetir los extremos.
-        assert_eq!(frames(SpinnerStyle::Clasico, 12), ["·", "✢", "✳", "✶", "✻", "✽", "✻", "✶", "✳", "✢", "·", "✢"]);
+        assert_eq!(
+            frames(SpinnerStyle::Clasico, 12),
+            ["·", "✢", "✳", "✶", "✻", "✽", "✻", "✶", "✳", "✢", "·", "✢"]
+        );
         // Dentro de un fotograma no cambia.
         assert_eq!(spinner_at(SpinnerStyle::Cuadrante, 109), "▖");
         assert_eq!(SpinnerStyle::default(), SpinnerStyle::Cuadrante);
@@ -465,7 +549,11 @@ mod tests {
     fn spinner_frames_are_one_column_and_the_static_icon_is_the_snapshot_frame() {
         for style in SPINNER_STYLES {
             for f in spinner_frames(style) {
-                assert_eq!(unicode_width::UnicodeWidthStr::width(*f), 1, "{style:?} {f}");
+                assert_eq!(
+                    unicode_width::UnicodeWidthStr::width(*f),
+                    1,
+                    "{style:?} {f}"
+                );
             }
             // `snapshot` fija 250 ms: el icono estático es ese mismo fotograma.
             assert_eq!(spinner_icon_at(style), spinner_at(style, 250), "{style:?}");

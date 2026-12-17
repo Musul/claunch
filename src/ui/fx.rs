@@ -69,7 +69,13 @@ impl Fx {
         if std::mem::take(&mut self.intro) && self.enabled {
             let e = fx::parallel(&[
                 fx::fade_from(BG, BG, (650, Interpolation::QuadOut)),
-                fx::sweep_in(Motion::LeftToRight, 36, 18, BG, (750, Interpolation::QuadOut)),
+                fx::sweep_in(
+                    Motion::LeftToRight,
+                    36,
+                    18,
+                    BG,
+                    (750, Interpolation::QuadOut),
+                ),
             ]);
             self.mgr.add_unique_effect(FxKey::Intro, e.with_area(area));
         }
@@ -77,10 +83,11 @@ impl Fx {
 
     pub fn screen(&mut self, area: Rect) {
         if let Some(m) = self.screen.take()
-            && self.enabled {
-                let e = fx::sweep_in(m, 28, 0, BG, (320, Interpolation::CubicOut));
-                self.mgr.add_unique_effect(FxKey::Screen, e.with_area(area));
-            }
+            && self.enabled
+        {
+            let e = fx::sweep_in(m, 28, 0, BG, (320, Interpolation::CubicOut));
+            self.mgr.add_unique_effect(FxKey::Screen, e.with_area(area));
+        }
     }
 
     pub fn modal(&mut self, area: Rect) {
@@ -94,11 +101,13 @@ impl Fx {
     }
 
     pub fn flash(&mut self, area: Option<Rect>) {
-        if std::mem::take(&mut self.flash) && self.enabled
-            && let Some(a) = area {
-                let e = fx::fade_from(ACCENT_SOFT, ACCENT_BG, (700, Interpolation::QuadOut));
-                self.mgr.add_unique_effect(FxKey::Flash, e.with_area(a));
-            }
+        if std::mem::take(&mut self.flash)
+            && self.enabled
+            && let Some(a) = area
+        {
+            let e = fx::fade_from(ACCENT_SOFT, ACCENT_BG, (700, Interpolation::QuadOut));
+            self.mgr.add_unique_effect(FxKey::Flash, e.with_area(a));
+        }
     }
 
     pub fn toast(&mut self, area: Rect) {

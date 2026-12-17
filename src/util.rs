@@ -29,7 +29,10 @@ pub fn write_private(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
     if let Some(dir) = path.parent()
         && !dir.as_os_str().is_empty()
     {
-        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)?;
     }
     let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
     // Un temporal que sobrevivió a un fallo puede tener otros permisos: `mode`
@@ -91,7 +94,10 @@ pub fn matches_folded(words: &[String], haystack: &str) -> bool {
 /// corta: deja ver qué la rodea.
 pub fn excerpt(line: &str, at: usize, len: usize, max: usize) -> String {
     // Tabuladores y saltos no tienen ancho fijo en una celda.
-    let chars: Vec<char> = line.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+    let chars: Vec<char> = line
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
     let all: String = chars.iter().collect();
     if width(&all) <= max {
         return all;
@@ -101,7 +107,14 @@ pub fn excerpt(line: &str, at: usize, len: usize, max: usize) -> String {
     let before = (max / 3).min(max.saturating_sub(len + 2));
     let start = at.saturating_sub(before).min(chars.len());
     let rest: String = chars[start..].iter().collect();
-    truncate(&if start > 0 { format!("…{rest}") } else { rest }, max)
+    truncate(
+        &if start > 0 {
+            format!("…{rest}")
+        } else {
+            rest
+        },
+        max,
+    )
 }
 
 pub fn width(s: &str) -> usize {
@@ -153,7 +166,9 @@ pub fn truncate_left(s: &str, max: usize) -> String {
 }
 
 const WEEKDAYS: [&str; 7] = ["lun", "mar", "mié", "jue", "vie", "sáb", "dom"];
-const MONTHS: [&str; 12] = ["ene", "feb", "mar", "abr", "may", "jun", "jul", "ago", "sep", "oct", "nov", "dic"];
+const MONTHS: [&str; 12] = [
+    "ene", "feb", "mar", "abr", "may", "jun", "jul", "ago", "sep", "oct", "nov", "dic",
+];
 
 /// "ahora", "hace 5 min", "hace 3 h", "ayer 17:02", "lun 09:15", "28 oct", "3 mar 2025".
 pub fn relative_time(ms: i64, now_ms: i64) -> String {
@@ -171,7 +186,10 @@ pub fn relative_time(ms: i64, now_ms: i64) -> String {
         return format!("hace {} h", diff / 3600);
     }
     let tz = jiff::tz::TimeZone::system();
-    let (Ok(t), Ok(n)) = (jiff::Timestamp::from_millisecond(ms), jiff::Timestamp::from_millisecond(now_ms)) else {
+    let (Ok(t), Ok(n)) = (
+        jiff::Timestamp::from_millisecond(ms),
+        jiff::Timestamp::from_millisecond(now_ms),
+    ) else {
         return "—".into();
     };
     let t = t.to_zoned(tz.clone());
@@ -181,9 +199,17 @@ pub fn relative_time(ms: i64, now_ms: i64) -> String {
     match days {
         0 => format!("hoy {hm}"),
         1 => format!("ayer {hm}"),
-        2..=6 => format!("{} {hm}", WEEKDAYS[t.weekday().to_monday_zero_offset() as usize]),
+        2..=6 => format!(
+            "{} {hm}",
+            WEEKDAYS[t.weekday().to_monday_zero_offset() as usize]
+        ),
         _ if t.year() == n.year() => format!("{} {}", t.day(), MONTHS[(t.month() - 1) as usize]),
-        _ => format!("{} {} {}", t.day(), MONTHS[(t.month() - 1) as usize], t.year()),
+        _ => format!(
+            "{} {} {}",
+            t.day(),
+            MONTHS[(t.month() - 1) as usize],
+            t.year()
+        ),
     }
 }
 
@@ -225,7 +251,10 @@ mod tests {
         let line = "uno dos tres cuatro cinco seis siete ocho nueve diez";
         let at = line.find("siete").unwrap();
         let e = excerpt(line, at, 5, 20);
-        assert!(e.starts_with('…') && e.contains("siete") && width(&e) <= 20, "{e}");
+        assert!(
+            e.starts_with('…') && e.contains("siete") && width(&e) <= 20,
+            "{e}"
+        );
         // Al principio no hace falta el «…» de delante.
         assert!(excerpt(line, 0, 3, 12).starts_with("uno dos"));
         assert_eq!(excerpt("a\tb", 0, 1, 10), "a b");
@@ -260,14 +289,19 @@ mod tests {
 
     #[test]
     fn private_files_are_written_atomically() {
-        let dir = std::env::temp_dir().join("claunch-tests").join(format!("privado-{}", std::process::id()));
+        let dir = std::env::temp_dir()
+            .join("claunch-tests")
+            .join(format!("privado-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let file = dir.join("sub").join("conversacion.md");
         write_private(&file, b"uno").unwrap();
         write_private(&file, b"dos").unwrap();
         assert_eq!(std::fs::read(&file).unwrap(), b"dos");
         // No quedan temporales.
-        assert_eq!(std::fs::read_dir(file.parent().unwrap()).unwrap().count(), 1);
+        assert_eq!(
+            std::fs::read_dir(file.parent().unwrap()).unwrap().count(),
+            1
+        );
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;

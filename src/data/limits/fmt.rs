@@ -3,7 +3,9 @@
 
 const MIN: i64 = 60_000;
 const DAYS: [&str; 7] = ["lun", "mar", "mié", "jue", "vie", "sáb", "dom"];
-const MONTHS: [&str; 12] = ["ene", "feb", "mar", "abr", "may", "jun", "jul", "ago", "sep", "oct", "nov", "dic"];
+const MONTHS: [&str; 12] = [
+    "ene", "feb", "mar", "abr", "may", "jun", "jul", "ago", "sep", "oct", "nov", "dic",
+];
 
 /// Tokens compactos para la fila: `950`, `48k`, `0,7M`, `7,3M`, `74M`. Los miles
 /// sin decimales solo hasta 100k: a partir de ahí se pasa a millones con un
@@ -19,38 +21,68 @@ pub fn tokens(n: u64) -> String {
         return format!("{k:.0}k");
     }
     let m = n as f64 / 1_000_000.0;
-    if (m * 10.0).round() < 100.0 { format!("{m:.1}M").replace('.', ",") } else { format!("{m:.0}M") }
+    if (m * 10.0).round() < 100.0 {
+        format!("{m:.1}M").replace('.', ",")
+    } else {
+        format!("{m:.0}M")
+    }
 }
 
 /// Coste: `$0,42`; desde 10 $, sin decimales (`$12`).
 pub fn cost(usd: f64) -> String {
     let cents = (usd * 100.0).round() / 100.0;
-    if cents >= 10.0 { format!("${usd:.0}") } else { format!("${cents:.2}").replace('.', ",") }
+    if cents >= 10.0 {
+        format!("${usd:.0}")
+    } else {
+        format!("${cents:.2}").replace('.', ",")
+    }
 }
 
 fn local(ms: i64) -> Option<jiff::Zoned> {
-    jiff::Timestamp::from_millisecond(ms).ok().map(|t| t.to_zoned(jiff::tz::TimeZone::system()))
+    jiff::Timestamp::from_millisecond(ms)
+        .ok()
+        .map(|t| t.to_zoned(jiff::tz::TimeZone::system()))
 }
 
 /// Inicio del día local de `now_ms` («hoy» empieza a las 00:00 locales).
 pub fn local_midnight(now_ms: i64) -> i64 {
-    local(now_ms).and_then(|z| z.start_of_day().ok()).map(|z| z.timestamp().as_millisecond()).unwrap_or(now_ms - now_ms.rem_euclid(86_400_000))
+    local(now_ms)
+        .and_then(|z| z.start_of_day().ok())
+        .map(|z| z.timestamp().as_millisecond())
+        .unwrap_or(now_ms - now_ms.rem_euclid(86_400_000))
 }
 
 /// «03:44» en hora local.
 pub fn clock(ms: i64) -> String {
-    local(ms).map(|z| format!("{:02}:{:02}", z.hour(), z.minute())).unwrap_or_else(|| "--:--".into())
+    local(ms)
+        .map(|z| format!("{:02}:{:02}", z.hour(), z.minute()))
+        .unwrap_or_else(|| "--:--".into())
 }
 
 /// «16 jul 21:00» en hora local.
 pub fn day_clock(ms: i64) -> String {
-    local(ms).map(|z| format!("{} {} {:02}:{:02}", z.day(), MONTHS[(z.month() - 1) as usize], z.hour(), z.minute())).unwrap_or_else(|| "—".into())
+    local(ms)
+        .map(|z| {
+            format!(
+                "{} {} {:02}:{:02}",
+                z.day(),
+                MONTHS[(z.month() - 1) as usize],
+                z.hour(),
+                z.minute()
+            )
+        })
+        .unwrap_or_else(|| "—".into())
 }
 
 /// Hora de un reinicio: «jue 17:10» si es dentro de una semana; si no, «26 nov 18:53».
 pub fn reset(ms: i64, now: i64) -> String {
     match local(ms) {
-        Some(z) if ms - now < 6 * 24 * 60 * MIN => format!("{} {:02}:{:02}", DAYS[z.weekday().to_monday_zero_offset() as usize], z.hour(), z.minute()),
+        Some(z) if ms - now < 6 * 24 * 60 * MIN => format!(
+            "{} {:02}:{:02}",
+            DAYS[z.weekday().to_monday_zero_offset() as usize],
+            z.hour(),
+            z.minute()
+        ),
         Some(_) => day_clock(ms),
         None => "—".into(),
     }
@@ -60,7 +92,13 @@ pub fn reset(ms: i64, now: i64) -> String {
 pub fn back_at(ms: i64, now: i64) -> String {
     match local(ms) {
         Some(z) if ms - now >= 24 * 60 * MIN => {
-            format!("vuelve el {} {} a las {:02}:{:02}", DAYS[z.weekday().to_monday_zero_offset() as usize], z.day(), z.hour(), z.minute())
+            format!(
+                "vuelve el {} {} a las {:02}:{:02}",
+                DAYS[z.weekday().to_monday_zero_offset() as usize],
+                z.day(),
+                z.hour(),
+                z.minute()
+            )
         }
         _ => format!("vuelve a las {}", clock(ms)),
     }
@@ -73,11 +111,19 @@ pub fn until(ms: i64, now: i64) -> String {
         0..=59 => format!("{mins} min"),
         60..=1439 => {
             let (h, m) = (mins / 60, mins % 60);
-            if m == 0 { format!("{h} h") } else { format!("{h} h {m} min") }
+            if m == 0 {
+                format!("{h} h")
+            } else {
+                format!("{h} h {m} min")
+            }
         }
         _ => {
             let (d, h) = (mins / 1440, (mins % 1440) / 60);
-            if h == 0 { format!("{d} d") } else { format!("{d} d {h} h") }
+            if h == 0 {
+                format!("{d} d")
+            } else {
+                format!("{d} d {h} h")
+            }
         }
     }
 }
@@ -92,7 +138,11 @@ pub fn ago(ms: i64, now: i64) -> String {
         2880..=86_399 => format!("hace {} d", mins / 1440),
         _ => {
             let months = mins / (30 * 1440);
-            if months == 1 { "hace 1 mes".into() } else { format!("hace {months} meses") }
+            if months == 1 {
+                "hace 1 mes".into()
+            } else {
+                format!("hace {months} meses")
+            }
         }
     }
 }
@@ -103,7 +153,17 @@ mod tests {
 
     #[test]
     fn token_and_cost_figures() {
-        for (n, s) in [(0, "0"), (950, "950"), (48_000, "48k"), (99_400, "99k"), (99_600, "0,1M"), (700_000, "0,7M"), (7_300_000, "7,3M"), (9_960_000, "10M"), (74_000_000, "74M")] {
+        for (n, s) in [
+            (0, "0"),
+            (950, "950"),
+            (48_000, "48k"),
+            (99_400, "99k"),
+            (99_600, "0,1M"),
+            (700_000, "0,7M"),
+            (7_300_000, "7,3M"),
+            (9_960_000, "10M"),
+            (74_000_000, "74M"),
+        ] {
             assert_eq!(tokens(n), s, "{n}");
         }
         assert_eq!(cost(0.42), "$0,42");

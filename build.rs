@@ -15,10 +15,18 @@ fn main() {
     if target("CARGO_CFG_TARGET_OS") != "windows" || target("CARGO_CFG_TARGET_ENV") != "msvc" {
         return;
     }
-    let (Some(dir), Some(out)) = (std::env::var_os("CARGO_MANIFEST_DIR"), std::env::var_os("OUT_DIR")) else { return };
+    let (Some(dir), Some(out)) = (
+        std::env::var_os("CARGO_MANIFEST_DIR"),
+        std::env::var_os("OUT_DIR"),
+    ) else {
+        return;
+    };
     let res = Path::new(&dir).join("assets").join("claunch.res");
     if !res.is_file() {
-        println!("cargo:warning=no encuentro {}: el ejecutable saldrá sin icono", res.display());
+        println!(
+            "cargo:warning=no encuentro {}: el ejecutable saldrá sin icono",
+            res.display()
+        );
         return;
     }
     // Se enlaza una copia dentro de OUT_DIR y no el archivo del checkout: Cargo reutiliza
@@ -30,6 +38,9 @@ fn main() {
     match std::fs::copy(&res, &copy) {
         // `-bins`: solo al enlazar ejecutables (también el de las pruebas, donde no estorba).
         Ok(_) => println!("cargo:rustc-link-arg-bins={}", copy.display()),
-        Err(e) => println!("cargo:warning=no pude copiar {} a OUT_DIR ({e}): el ejecutable saldrá sin icono", res.display()),
+        Err(e) => println!(
+            "cargo:warning=no pude copiar {} a OUT_DIR ({e}): el ejecutable saldrá sin icono",
+            res.display()
+        ),
     }
 }

@@ -17,8 +17,12 @@ use std::time::{Duration, Instant};
 use anyhow::Context;
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
-use ratatui::crossterm::event::{self, DisableMouseCapture, EnableMouseCapture, Event, KeyEventKind};
-use ratatui::crossterm::terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode};
+use ratatui::crossterm::event::{
+    self, DisableMouseCapture, EnableMouseCapture, Event, KeyEventKind,
+};
+use ratatui::crossterm::terminal::{
+    EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
+};
 use ratatui::crossterm::{cursor, execute};
 
 use crate::config::Config;
@@ -29,7 +33,12 @@ type Term = Terminal<CrosstermBackend<std::io::Stdout>>;
 
 fn enter() -> anyhow::Result<()> {
     enable_raw_mode()?;
-    execute!(stdout(), EnterAlternateScreen, EnableMouseCapture, cursor::Hide)?;
+    execute!(
+        stdout(),
+        EnterAlternateScreen,
+        EnableMouseCapture,
+        cursor::Hide
+    )?;
     // Título de la pestaña.
     print!("\x1b]0;❯ claunch\x07");
     stdout().flush()?;
@@ -37,7 +46,12 @@ fn enter() -> anyhow::Result<()> {
 }
 
 fn leave() {
-    let _ = execute!(stdout(), DisableMouseCapture, LeaveAlternateScreen, cursor::Show);
+    let _ = execute!(
+        stdout(),
+        DisableMouseCapture,
+        LeaveAlternateScreen,
+        cursor::Show
+    );
     let _ = disable_raw_mode();
 }
 
@@ -48,7 +62,9 @@ pub fn scan_config(cfg: &Config) -> ScanConfig {
         depth: cfg.general.scan_depth,
         exclude: cfg.general.scan_exclude.clone(),
         usage: cfg.general.show_usage,
-        commands: crate::launch::Env::resolve(cfg).map(|e| e.commands).unwrap_or_default(),
+        commands: crate::launch::Env::resolve(cfg)
+            .map(|e| e.commands)
+            .unwrap_or_default(),
         markers: data::live::markers_dir(),
         prompts: Some(crate::paths::prompt_index_path()),
     }
@@ -67,7 +83,10 @@ pub fn run() -> anyhow::Result<()> {
 pub fn run_demo() -> anyhow::Result<()> {
     let (_tx, rx) = std::sync::mpsc::channel::<WorkerMsg>();
     let mut app = demo::app();
-    app.toast(app::ToastKind::Info, "Modo demo: datos de ejemplo, no se abre ni se guarda nada");
+    app.toast(
+        app::ToastKind::Info,
+        "Modo demo: datos de ejemplo, no se abre ni se guarda nada",
+    );
     run_app(app, &rx)
 }
 
@@ -87,15 +106,22 @@ fn run_app(mut app: App, rx: &std::sync::mpsc::Receiver<WorkerMsg>) -> anyhow::R
             default_hook(info);
         } else {
             let thread = std::thread::current();
-            let at = info.location().map(|l| format!("{}:{}", l.file(), l.line())).unwrap_or_default();
-            crate::warn_log!("pánico en el hilo {} ({at})", thread.name().unwrap_or("sin nombre"));
+            let at = info
+                .location()
+                .map(|l| format!("{}:{}", l.file(), l.line()))
+                .unwrap_or_default();
+            crate::warn_log!(
+                "pánico en el hilo {} ({at})",
+                thread.name().unwrap_or("sin nombre")
+            );
         }
     }));
     // Por fuera del anterior: dentro de `handoff::isolated` el pánico ya se
     // convierte en un error que trata quien lo llamó, sin ensuciar el log.
     crate::handoff::quiet_isolated_panics();
     enter()?;
-    let mut terminal: Term = Terminal::new(CrosstermBackend::new(stdout())).context("no se pudo iniciar la terminal")?;
+    let mut terminal: Term =
+        Terminal::new(CrosstermBackend::new(stdout())).context("no se pudo iniciar la terminal")?;
     terminal.clear()?;
     let result = event_loop(&mut terminal, &mut app, rx);
     leave();
@@ -105,7 +131,11 @@ fn run_app(mut app: App, rx: &std::sync::mpsc::Receiver<WorkerMsg>) -> anyhow::R
     result
 }
 
-fn event_loop(terminal: &mut Term, app: &mut App, rx: &std::sync::mpsc::Receiver<WorkerMsg>) -> anyhow::Result<()> {
+fn event_loop(
+    terminal: &mut Term,
+    app: &mut App,
+    rx: &std::sync::mpsc::Receiver<WorkerMsg>,
+) -> anyhow::Result<()> {
     let mut dirty = true;
     let mut last_draw = Instant::now();
     loop {
@@ -168,7 +198,11 @@ fn event_loop(terminal: &mut Term, app: &mut App, rx: &std::sync::mpsc::Receiver
 }
 
 /// Suspende la TUI, corre el harness en esta terminal y vuelve.
-fn run_here(terminal: &mut Term, app: &mut App, item: crate::launch::LaunchItem) -> anyhow::Result<()> {
+fn run_here(
+    terminal: &mut Term,
+    app: &mut App,
+    item: crate::launch::LaunchItem,
+) -> anyhow::Result<()> {
     let env = match &app.env {
         Ok(e) => e.clone(),
         Err(e) => {
@@ -182,8 +216,14 @@ fn run_here(terminal: &mut Term, app: &mut App, item: crate::launch::LaunchItem)
     enter()?;
     terminal.clear()?;
     match result {
-        Ok(code) => app.toast(app::ToastKind::Info, format!("Volviste de {title} (salida {code})")),
-        Err(e) => app.toast(app::ToastKind::Error, format!("No se pudo abrir aquí: {e:#}")),
+        Ok(code) => app.toast(
+            app::ToastKind::Info,
+            format!("Volviste de {title} (salida {code})"),
+        ),
+        Err(e) => app.toast(
+            app::ToastKind::Error,
+            format!("No se pudo abrir aquí: {e:#}"),
+        ),
     }
     Ok(())
 }
@@ -203,7 +243,10 @@ pub fn snapshot(args: &[String]) -> anyhow::Result<()> {
         .and_then(|s| s.split_once('x'))
         .and_then(|(a, b)| Some((a.parse().ok()?, b.parse().ok()?)))
         .unwrap_or((140u16, 40u16));
-    let out = args.get(2).cloned().unwrap_or_else(|| "snapshot.html".into());
+    let out = args
+        .get(2)
+        .cloned()
+        .unwrap_or_else(|| "snapshot.html".into());
 
     let mut app = if demo {
         demo::app()
@@ -214,7 +257,9 @@ pub fn snapshot(args: &[String]) -> anyhow::Result<()> {
     app.fx.enabled = false;
     // Tercer fotograma del spinner, el mismo de `widgets::spinner_icon` (con 0 ms
     // el clásico y el pulso darían «·», que no se lee como actividad).
-    app.started = Instant::now().checked_sub(Duration::from_millis(250)).unwrap_or(app.started);
+    app.started = Instant::now()
+        .checked_sub(Duration::from_millis(250))
+        .unwrap_or(app.started);
     app.toasts.clear();
     app.apply_snapshot_script(screen);
     let mut terminal = Terminal::new(TestBackend::new(w, h))?;
@@ -259,7 +304,9 @@ fn load_blocking(cfg: Config, cfg_error: Option<String>, usage: bool) -> anyhow:
             }
             Ok(WorkerMsg::Prompts(p)) => app.prompts = p,
             Ok(WorkerMsg::Progress { .. }) => saw_progress = true,
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => anyhow::bail!("el indexador terminó sin catálogo"),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                anyhow::bail!("el indexador terminó sin catálogo")
+            }
             Err(_) => {}
         }
     }
@@ -270,7 +317,11 @@ fn load_blocking(cfg: Config, cfg_error: Option<String>, usage: bool) -> anyhow:
                 .installed()
                 .into_iter()
                 .filter(|h| *h != crate::harness::Harness::Antigravity)
-                .any(|h| app.limits.get(&h).is_none_or(data::limits::AgentState::is_loading))
+                .any(|h| {
+                    app.limits
+                        .get(&h)
+                        .is_none_or(data::limits::AgentState::is_loading)
+                })
     };
     while pending(&app) && Instant::now() < usage_deadline {
         match rx.recv_timeout(Duration::from_millis(500)) {
@@ -297,22 +348,42 @@ pub fn open_set_headless(cfg: Config, idx: usize) -> anyhow::Result<()> {
         for c in &g.conflicts {
             eprintln!("⚠ «{}»: {}", c.title, c.detail);
         }
-        anyhow::bail!("hay sesiones del set ya abiertas; ábrelo desde la TUI para elegir fork o abrir igual");
+        anyhow::bail!(
+            "hay sesiones del set ya abiertas; ábrelo desde la TUI para elegir fork o abrir igual"
+        );
     }
     let deadline = Instant::now() + Duration::from_secs(20);
     let mut shown = 0;
     loop {
         app.tick();
         for t in app.toasts.iter().skip(shown) {
-            println!("{} {}", match t.kind { app::ToastKind::Success => "✓", app::ToastKind::Error => "✕", app::ToastKind::Warn => "⚠", _ => "·" }, t.text);
+            println!(
+                "{} {}",
+                match t.kind {
+                    app::ToastKind::Success => "✓",
+                    app::ToastKind::Error => "✕",
+                    app::ToastKind::Warn => "⚠",
+                    _ => "·",
+                },
+                t.text
+            );
         }
         shown = app.toasts.len();
-        if app.toasts.iter().any(|t| matches!(t.kind, app::ToastKind::Success | app::ToastKind::Error))
-            || app.toasts.iter().any(|t| t.kind == app::ToastKind::Warn && t.text.contains("sin confirmar"))
+        if app
+            .toasts
+            .iter()
+            .any(|t| matches!(t.kind, app::ToastKind::Success | app::ToastKind::Error))
+            || app
+                .toasts
+                .iter()
+                .any(|t| t.kind == app::ToastKind::Warn && t.text.contains("sin confirmar"))
         {
             break;
         }
-        anyhow::ensure!(Instant::now() < deadline, "sin confirmación de arranque para «{name}»");
+        anyhow::ensure!(
+            Instant::now() < deadline,
+            "sin confirmación de arranque para «{name}»"
+        );
         std::thread::sleep(Duration::from_millis(200));
     }
     if app.toasts.iter().any(|t| t.kind == app::ToastKind::Error) {
@@ -366,7 +437,11 @@ pub fn agents(args: &[String]) -> anyhow::Result<()> {
         let _ = writeln!(out, "{}", serde_json::to_string_pretty(&rows)?);
         return Ok(());
     }
-    let _ = writeln!(out, "{:<13} {:<13} {:>8}  ejecutable y datos", "agente", "estado", "sesiones");
+    let _ = writeln!(
+        out,
+        "{:<13} {:<13} {:>8}  ejecutable y datos",
+        "agente", "estado", "sesiones"
+    );
     for (h, r) in Harness::ALL.into_iter().zip(&rows) {
         let enabled = r["enabled"].as_bool().unwrap_or(false);
         let command = env.commands.get(&h).map(|c| c.join(" "));
@@ -377,17 +452,190 @@ pub fn agents(args: &[String]) -> anyhow::Result<()> {
             (true, None, Some(_)) => "listo",
             (true, None, None) => "sin instalar",
         };
-        let sessions = if enabled { r["sessions"].to_string() } else { "-".into() };
+        let sessions = if enabled {
+            r["sessions"].to_string()
+        } else {
+            "-".into()
+        };
         let how = match (enabled, problem, command) {
             (false, ..) => format!("[harness.{}] enabled = false", h.id()),
             (true, Some(p), _) => p.clone(),
             (true, None, Some(c)) => c,
             (true, None, None) => format!("falta `{}`: {}", h.info().program, h.info().install),
         };
-        let _ = writeln!(out, "{:<13} {:<13} {:>8}  {}", h.label(), state, sessions, how);
+        let _ = writeln!(
+            out,
+            "{:<13} {:<13} {:>8}  {}",
+            h.label(),
+            state,
+            sessions,
+            how
+        );
         let home = cfg.harness_home(h);
         let missing = if home.is_dir() { "" } else { " (no existe)" };
-        let _ = writeln!(out, "{:<13} {:<13} {:>8}  datos: {}{missing}", "", "", "", crate::paths::display(&home));
+        let _ = writeln!(
+            out,
+            "{:<13} {:<13} {:>8}  datos: {}{missing}",
+            "",
+            "",
+            "",
+            crate::paths::display(&home)
+        );
+    }
+    Ok(())
+}
+
+/// Lista sesiones indexadas con identificadores estables para scripts y agentes.
+/// No incluye prompts ni argumentos de proceso; `--json` mantiene stdout como un
+/// único documento JSON para poder usar el comando como interfaz de máquina.
+pub fn sessions(args: &[String]) -> anyhow::Result<()> {
+    let json = args.iter().any(|a| a == "--json");
+    let option = |name: &str| {
+        args.windows(2)
+            .find(|p| p[0] == name)
+            .map(|p| p[1].as_str())
+    };
+    let harness_filter = option("--harness")
+        .map(|v| {
+            crate::harness::Harness::parse(v)
+                .ok_or_else(|| anyhow::anyhow!("arnés desconocido: {v}"))
+        })
+        .transpose()?;
+    let repo_filter = option("--repo").map(crate::util::fold);
+    let limit = option("--limit")
+        .map(|v| {
+            v.parse::<usize>()
+                .map_err(|_| anyhow::anyhow!("--limit debe ser un entero positivo"))
+        })
+        .transpose()?
+        .unwrap_or(usize::MAX);
+    anyhow::ensure!(limit > 0, "--limit debe ser mayor que cero");
+
+    let (cfg, cfg_error) = Config::load();
+    if let Some(e) = &cfg_error {
+        eprintln!("claunch: {e}");
+    }
+    let app = load_blocking(cfg, cfg_error, false)?;
+    let rows: Vec<serde_json::Value> = app.catalog.sessions.iter().filter_map(|s| {
+        if harness_filter.is_some_and(|h| s.meta.harness != h) { return None; }
+        let repo = app.catalog.repo(&s.repo_key)?;
+        if repo_filter.as_ref().is_some_and(|f| !crate::util::matches(f, &format!("{} {}", repo.name, repo.root.display()))) { return None; }
+        let live = app.live.get(&s.meta.id);
+        Some(serde_json::json!({
+            "id": s.meta.id,
+            "harness": s.meta.harness.id(),
+            "title": s.meta.title(),
+            "repo": {"name": repo.name, "root": repo.root, "kind": format!("{:?}", repo.kind).to_lowercase()},
+            "cwd": s.launch_cwd,
+            "cwd_exists": s.cwd_exists,
+            "branch": s.meta.git_branch,
+            "model": s.meta.model,
+            "entrypoint": s.meta.entrypoint,
+            "started_ms": s.meta.started_ms,
+            "last_activity_ms": s.meta.mtime_ms,
+            "process_history": {
+                "set": s.process_set_name,
+                "processes": s.processes.iter().map(|p| serde_json::json!({
+                    "pid": p.pid,
+                    "parent_pid": p.parent_pid,
+                    "name": p.name,
+                    "set": p.set_name,
+                    "started_ms": p.started_ms,
+                    "first_seen_ms": p.first_seen_ms,
+                    "last_seen_ms": p.last_seen_ms,
+                    "state": p.state,
+                    "ended_ms": p.ended_ms,
+                    "exit_code": p.exit_code,
+                })).collect::<Vec<_>>(),
+                "events": s.process_events.iter().rev().take(100).collect::<Vec<_>>(),
+            },
+            "live": live.map(|l| serde_json::json!({
+                "open": true,
+                "state": if l.is_busy() { "working" } else if l.is_waiting() { "waiting" } else { "idle" },
+                "external": l.external,
+                "pid": l.pid,
+                "started_ms": l.started_ms,
+                "set": l.set_name,
+                "processes": l.processes.iter().map(|p| serde_json::json!({
+                    "pid": p.pid,
+                    "parent_pid": p.parent_pid,
+                    "name": p.name,
+                    "set": p.set_name,
+                    "started_ms": p.started_ms,
+                    "first_seen_ms": p.first_seen_ms,
+                    "last_seen_ms": p.last_seen_ms,
+                    "state": p.state,
+                    "ended_ms": p.ended_ms,
+                    "exit_code": p.exit_code,
+                })).collect::<Vec<_>>(),
+            })).unwrap_or_else(|| serde_json::json!({"open": false, "state": "closed"})),
+            "continued_to": s.handoff.to.iter().map(|h| h.id()).collect::<Vec<_>>(),
+            "continued_from": s.handoff.from.map(|h| h.id()),
+        }))
+    }).take(limit).collect();
+
+    if json {
+        println!("{}", serde_json::json!({"version": 1, "sessions": rows}));
+    } else {
+        println!(
+            "{:<12} {:<13} {:<28} {:<20} {:<12} estado",
+            "arnés", "id", "título", "repo", "rama"
+        );
+        for r in &rows {
+            let live = if r["live"]["open"] == true {
+                r["live"]["state"].as_str().unwrap_or("open")
+            } else {
+                "cerrada"
+            };
+            println!(
+                "{:<12} {:<13} {:<28} {:<20} {:<12} {}",
+                r["harness"].as_str().unwrap_or(""),
+                crate::util::truncate(r["id"].as_str().unwrap_or(""), 12),
+                crate::util::truncate(r["title"].as_str().unwrap_or(""), 27),
+                crate::util::truncate(r["repo"]["name"].as_str().unwrap_or(""), 19),
+                crate::util::truncate(r["branch"].as_str().unwrap_or(""), 11),
+                live
+            );
+        }
+        println!("{} sesiones", rows.len());
+    }
+    Ok(())
+}
+
+/// Lista la configuración de sets sin abrir sus sesiones.
+pub fn sets(args: &[String]) -> anyhow::Result<()> {
+    let (cfg, error) = Config::load();
+    if let Some(e) = error {
+        anyhow::bail!("{e}");
+    }
+    let rows: Vec<serde_json::Value> = cfg.sets.iter().enumerate().map(|(i, set)| {
+        let entries: Vec<serde_json::Value> = set.entries.iter().map(|entry| serde_json::json!({
+            "repo": entry.repo,
+            "cwd": entry.cwd,
+            "branch": entry.branch,
+            "session": String::from(entry.session.clone()),
+            "harness": entry.harness.id(),
+            "title": entry.title,
+            "model": entry.options.model,
+            "permission_mode": entry.options.permission_mode,
+            "fork": entry.options.fork,
+            "worktree": entry.options.worktree,
+        })).collect();
+        serde_json::json!({"index": i, "name": set.name, "layout": set.layout, "window": set.window, "entries": entries})
+    }).collect();
+    if args.iter().any(|a| a == "--json") {
+        println!("{}", serde_json::json!({"version": 1, "sets": rows}));
+    } else if rows.is_empty() {
+        println!("No hay sets configurados. Usa `claunch` para crear uno.");
+    } else {
+        for set in &rows {
+            println!(
+                "{} · {} · {} entradas",
+                set["name"].as_str().unwrap_or(""),
+                set["layout"].as_str().unwrap_or(""),
+                set["entries"].as_array().map_or(0, Vec::len)
+            );
+        }
     }
     Ok(())
 }
@@ -413,7 +661,11 @@ fn buffer_to_html(buf: &ratatui::buffer::Buffer) -> String {
         let mut x = 0;
         while x < area.width {
             let cell = &buf[(x, y)];
-            let mut style = format!("color:{};background:{}", css(cell.fg, &fg), css(cell.bg, &bg));
+            let mut style = format!(
+                "color:{};background:{}",
+                css(cell.fg, &fg),
+                css(cell.bg, &bg)
+            );
             if cell.modifier.contains(Modifier::BOLD) {
                 style.push_str(";font-weight:bold");
             }
@@ -421,7 +673,10 @@ fn buffer_to_html(buf: &ratatui::buffer::Buffer) -> String {
                 style.push_str(";font-style:italic");
             }
             let sym = cell.symbol();
-            let esc = sym.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+            let esc = sym
+                .replace('&', "&amp;")
+                .replace('<', "&lt;")
+                .replace('>', "&gt;");
             let cw = unicode_width::UnicodeWidthStr::width(sym).max(1) as u16;
             let class = if cw > 1 { " class=w" } else { "" };
             s.push_str(&format!("<span{class} style=\"{style}\">{esc}</span>"));

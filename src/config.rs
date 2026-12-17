@@ -123,6 +123,48 @@ impl SetLayout {
     }
 }
 
+/// Distribución del área cuando el diseño del set usa paneles.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum PaneArrangement {
+    #[default]
+    Tiled,
+    Columns,
+    Rows,
+    MainLeft,
+    MainTop,
+}
+
+impl PaneArrangement {
+    pub const ALL: [PaneArrangement; 5] = [
+        PaneArrangement::Tiled,
+        PaneArrangement::Columns,
+        PaneArrangement::Rows,
+        PaneArrangement::MainLeft,
+        PaneArrangement::MainTop,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Tiled => "Cuadrícula",
+            Self::Columns => "Columnas",
+            Self::Rows => "Filas",
+            Self::MainLeft => "Principal a la izquierda",
+            Self::MainTop => "Principal arriba",
+        }
+    }
+
+    pub fn tmux_layout(self) -> &'static str {
+        match self {
+            Self::Tiled => "tiled",
+            Self::Columns => "even-horizontal",
+            Self::Rows => "even-vertical",
+            Self::MainLeft => "main-vertical",
+            Self::MainTop => "main-horizontal",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "kebab-case")]
 pub enum SetWindow {
@@ -198,6 +240,9 @@ pub struct SetEntry {
     /// Carpeta de arranque si no es la raíz (subcarpeta o worktree).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
+    /// Rama local a la que queda anclada esta conversación dentro del set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
     pub session: SessionRef,
     /// Harness de la sesión; sin indicar, Claude Code.
     #[serde(default, skip_serializing_if = "Harness::is_claude")]
@@ -225,6 +270,14 @@ pub struct SessionSet {
     pub window: SetWindow,
     #[serde(default, rename = "entry")]
     pub entries: Vec<SetEntry>,
+    #[serde(default)]
+    pub pane_arrangement: PaneArrangement,
+    #[serde(default = "default_pane_main_size")]
+    pub pane_main_size: u8,
+}
+
+fn default_pane_main_size() -> u8 {
+    60
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -276,12 +329,32 @@ pub const LEGACY_AUTO_TAB_COLOR: &str = "#D97757";
 
 /// Carpetas donde se suelen guardar los repos. Las que no existen se ignoran.
 #[cfg(windows)]
-const DEFAULT_ROOTS: [&str; 8] = ["~/Desktop", "~/Documents", "~/Downloads", "~/source", "~/Projects", "~/dev", "~/code", "~/repos"];
+const DEFAULT_ROOTS: [&str; 8] = [
+    "~/Desktop",
+    "~/Documents",
+    "~/Downloads",
+    "~/source",
+    "~/Projects",
+    "~/dev",
+    "~/code",
+    "~/repos",
+];
 /// En Linux se distinguen mayúsculas: `~/projects` y `~/Projects` son distintas.
 #[cfg(not(windows))]
 const DEFAULT_ROOTS: [&str; 13] = [
-    "~/Desktop", "~/Documents", "~/Downloads", "~/projects", "~/Projects", "~/src", "~/dev", "~/code", "~/repos",
-    "~/git", "~/work", "~/workspace", "~/source",
+    "~/Desktop",
+    "~/Documents",
+    "~/Downloads",
+    "~/projects",
+    "~/Projects",
+    "~/src",
+    "~/dev",
+    "~/code",
+    "~/repos",
+    "~/git",
+    "~/work",
+    "~/workspace",
+    "~/source",
 ];
 
 impl Default for General {
@@ -290,8 +363,19 @@ impl Default for General {
             scan_roots: DEFAULT_ROOTS.map(String::from).to_vec(),
             scan_depth: 5,
             scan_exclude: [
-                "node_modules", "AppData", "target", "dist", "build", "out", "venv", "__pycache__", "vendor",
-                "bin", "obj", "packages", "Pods",
+                "node_modules",
+                "AppData",
+                "target",
+                "dist",
+                "build",
+                "out",
+                "venv",
+                "__pycache__",
+                "vendor",
+                "bin",
+                "obj",
+                "packages",
+                "Pods",
             ]
             .map(String::from)
             .to_vec(),
@@ -335,7 +419,13 @@ pub struct HarnessCfg {
 
 impl Default for HarnessCfg {
     fn default() -> Self {
-        HarnessCfg { enabled: true, command: Vec::new(), home: String::new(), model: None, permission_mode: None }
+        HarnessCfg {
+            enabled: true,
+            command: Vec::new(),
+            home: String::new(),
+            model: None,
+            permission_mode: None,
+        }
     }
 }
 
@@ -367,7 +457,7 @@ const HEADER: &str = "\
 # [general] default_harness: agente de «Nueva sesión» (sin la clave, el primero instalado)
 #   spinner: \"cuadrante\" | \"braille\" | \"pulso\" | \"clasico\"
 #   tab_color: \"\" = cada agente con su color | \"#RRGGBB\" = el mismo para todas las pestañas
-#   terminal (Linux): [\"tmux\"] | [\"kitty\"] | [\"gnome-terminal\", \"--\"] | [] = autodetectar
+#   terminal (Linux): [\"kitty\", \"tmux\"] (Kitty + tmux) | [\"tmux\"] | [\"kitty\"] | [] = autodetectar
 # [harness.codex] enabled = false | command = [\"codex\"] | home = \"~/.codex\"   (igual para los demás)
 #   model / permission_mode: predeterminados de claunch para ese agente, en sesiones nuevas y
 #   traspasos (no al reanudar); Ctrl+S en las opciones de una sesión nueva los guarda aquí
@@ -416,7 +506,12 @@ impl Config {
     /// Lleva los valores heredados de versiones anteriores a su forma actual,
     /// para que la siguiente vez que se guarde la config ya no se escriban.
     pub fn normalize(&mut self) {
-        if self.general.tab_color.trim().eq_ignore_ascii_case(LEGACY_AUTO_TAB_COLOR) {
+        if self
+            .general
+            .tab_color
+            .trim()
+            .eq_ignore_ascii_case(LEGACY_AUTO_TAB_COLOR)
+        {
             self.general.tab_color.clear();
         }
     }
@@ -427,7 +522,11 @@ impl Config {
     }
 
     pub fn scan_roots(&self) -> Vec<PathBuf> {
-        self.general.scan_roots.iter().map(|r| paths::normalize(&paths::expand(r))).collect()
+        self.general
+            .scan_roots
+            .iter()
+            .map(|r| paths::normalize(&paths::expand(r)))
+            .collect()
     }
 
     /// `false` si el usuario apagó el harness con `[harness.x] enabled = false`.
@@ -437,7 +536,12 @@ impl Config {
 
     /// Carpeta de datos del harness: la configurada o la suya por defecto.
     pub fn harness_home(&self, h: Harness) -> PathBuf {
-        match self.harness.get(&h).map(|c| c.home.trim()).filter(|d| !d.is_empty()) {
+        match self
+            .harness
+            .get(&h)
+            .map(|c| c.home.trim())
+            .filter(|d| !d.is_empty())
+        {
             Some(dir) => paths::expand(dir),
             None => h.home(),
         }
@@ -455,7 +559,11 @@ impl Config {
 
     /// Harness activos con su carpeta de datos.
     pub fn harness_sources(&self) -> Vec<(Harness, PathBuf)> {
-        Harness::ALL.into_iter().filter(|h| self.harness_enabled(*h)).map(|h| (h, self.harness_home(h))).collect()
+        Harness::ALL
+            .into_iter()
+            .filter(|h| self.harness_enabled(*h))
+            .map(|h| (h, self.harness_home(h)))
+            .collect()
     }
 
     /// Modelo y permisos predeterminados de claunch para el agente
@@ -464,7 +572,12 @@ impl Config {
     /// con lo suyo (dec §9, Q-3).
     pub fn harness_defaults(&self, h: Harness) -> LaunchOptions {
         let cfg = self.harness.get(&h);
-        let pick = |v: Option<&Option<String>>| v.and_then(|s| s.as_deref()).map(str::trim).filter(|s| !s.is_empty()).map(String::from);
+        let pick = |v: Option<&Option<String>>| {
+            v.and_then(|s| s.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+        };
         LaunchOptions {
             model: pick(cfg.map(|c| &c.model)),
             permission_mode: pick(cfg.map(|c| &c.permission_mode)),
@@ -484,24 +597,35 @@ mod tests {
             name: "Mi proyecto".into(),
             layout: SetLayout::Panes,
             window: SetWindow::New,
+            pane_arrangement: PaneArrangement::MainLeft,
+            pane_main_size: 65,
             entries: vec![
                 SetEntry {
                     repo: r"c:\r\app".into(),
                     cwd: None,
+                    branch: None,
                     session: SessionRef::Latest,
                     harness: Harness::Claude,
                     title: Some("App".into()),
                     tab_color: None,
-                    options: LaunchOptions { model: Some("opus".into()), ..Default::default() },
+                    options: LaunchOptions {
+                        model: Some("opus".into()),
+                        ..Default::default()
+                    },
                 },
                 SetEntry {
                     repo: r"c:\r\vm".into(),
                     cwd: Some(r"c:\r\vm\infra".into()),
+                    branch: Some("release".into()),
                     session: SessionRef::Id("0f6c2b1e-5d4a-4c3b-9a8e-7d6f5e4c3b2a".into()),
                     harness: Harness::Codex,
                     title: None,
                     tab_color: Some("#7FB77E".into()),
-                    options: LaunchOptions { fork: true, shell: Some(Shell::Powershell), ..Default::default() },
+                    options: LaunchOptions {
+                        fork: true,
+                        shell: Some(Shell::Powershell),
+                        ..Default::default()
+                    },
                 },
             ],
         });
@@ -531,16 +655,24 @@ enabled = false
         let c: Config = toml::from_str(text).unwrap();
         assert_eq!(c.general.default_harness, Some(Harness::Pi));
         assert_eq!(c.harness_command(Harness::Codex), ["npx", "codex"]);
-        assert_eq!(c.harness_home(Harness::Codex), paths::home().join("codex-datos"));
+        assert_eq!(
+            c.harness_home(Harness::Codex),
+            paths::home().join("codex-datos")
+        );
         assert!(!c.harness_enabled(Harness::Opencode));
         assert!(c.harness_enabled(Harness::Antigravity));
         // `claude_command` sigue valiendo si no hay `[harness.claude] command`.
         assert_eq!(c.harness_command(Harness::Claude), ["claude-beta"]);
         assert!(c.harness_command(Harness::Pi).is_empty());
-        assert!(!c.harness_sources().iter().any(|(h, _)| *h == Harness::Opencode));
+        assert!(
+            !c.harness_sources()
+                .iter()
+                .any(|(h, _)| *h == Harness::Opencode)
+        );
         assert_eq!(c.harness_sources().len(), Harness::ALL.len() - 1);
 
-        let again: Config = toml::from_str(&format!("{HEADER}{}", toml::to_string_pretty(&c).unwrap())).unwrap();
+        let again: Config =
+            toml::from_str(&format!("{HEADER}{}", toml::to_string_pretty(&c).unwrap())).unwrap();
         assert_eq!(again, c);
     }
 
@@ -564,7 +696,11 @@ enabled = false
         // Lo que escribió la 0.4 al guardar se conserva tal cual.
         let c: Config = toml::from_str("[general]\ndefault_harness = \"claude\"\n").unwrap();
         assert_eq!(c.general.default_harness, Some(Harness::Claude));
-        assert!(toml::to_string_pretty(&c).unwrap().contains("default_harness = \"claude\""));
+        assert!(
+            toml::to_string_pretty(&c)
+                .unwrap()
+                .contains("default_harness = \"claude\"")
+        );
     }
 
     #[test]
@@ -574,7 +710,11 @@ enabled = false
         for legacy in ["#D97757", "#d97757", " #D97757 "] {
             let c = Config::parse(&format!("[general]\ntab_color = \"{legacy}\"\n")).unwrap();
             assert_eq!(c.general.tab_color, "", "{legacy}");
-            assert!(toml::to_string_pretty(&c).unwrap().contains("tab_color = \"\""));
+            assert!(
+                toml::to_string_pretty(&c)
+                    .unwrap()
+                    .contains("tab_color = \"\"")
+            );
         }
         // Un color propio no se toca.
         let c = Config::parse("[general]\ntab_color = \"#123456\"\n").unwrap();
@@ -594,16 +734,28 @@ enabled = false
     fn spinner_key_is_lenient_and_roundtrips() {
         // Sin la clave (configs de la 0.4): el de por defecto.
         assert_eq!(Config::default().general.spinner, SpinnerStyle::Cuadrante);
-        for (text, style) in [("braille", SpinnerStyle::Braille), ("Pulso", SpinnerStyle::Pulso), ("clásico", SpinnerStyle::Clasico)] {
+        for (text, style) in [
+            ("braille", SpinnerStyle::Braille),
+            ("Pulso", SpinnerStyle::Pulso),
+            ("clásico", SpinnerStyle::Clasico),
+        ] {
             let c: Config = toml::from_str(&format!("[general]\nspinner = \"{text}\"\n")).unwrap();
             assert_eq!(c.general.spinner, style, "{text}");
             let back: Config = toml::from_str(&toml::to_string_pretty(&c).unwrap()).unwrap();
             assert_eq!(back.general.spinner, style);
         }
         // Un valor desconocido no invalida la config.
-        let c: Config = toml::from_str("[general]\nspinner = \"estrellitas\"\nscan_depth = 3\n").unwrap();
-        assert_eq!((c.general.spinner, c.general.scan_depth), (SpinnerStyle::Cuadrante, 3));
-        assert!(toml::to_string_pretty(&Config::default()).unwrap().contains("spinner = \"cuadrante\""));
+        let c: Config =
+            toml::from_str("[general]\nspinner = \"estrellitas\"\nscan_depth = 3\n").unwrap();
+        assert_eq!(
+            (c.general.spinner, c.general.scan_depth),
+            (SpinnerStyle::Cuadrante, 3)
+        );
+        assert!(
+            toml::to_string_pretty(&Config::default())
+                .unwrap()
+                .contains("spinner = \"cuadrante\"")
+        );
     }
 
     #[test]
@@ -611,14 +763,28 @@ enabled = false
         let text = "[harness.codex]\nmodel = \"gpt-5.6\"\npermission_mode = \"auto\"\n\n[harness.pi]\nmodel = \"  \"\n";
         let c: Config = toml::from_str(text).unwrap();
         let codex = c.harness_defaults(Harness::Codex);
-        assert_eq!((codex.model.as_deref(), codex.permission_mode.as_deref()), (Some("gpt-5.6"), Some("auto")));
+        assert_eq!(
+            (codex.model.as_deref(), codex.permission_mode.as_deref()),
+            (Some("gpt-5.6"), Some("auto"))
+        );
         // En blanco o sin tabla: sin predeterminado.
         assert_eq!(c.harness_defaults(Harness::Pi), LaunchOptions::default());
-        assert_eq!(c.harness_defaults(Harness::Claude), LaunchOptions::default());
+        assert_eq!(
+            c.harness_defaults(Harness::Claude),
+            LaunchOptions::default()
+        );
         // Sin valores no se escriben las claves.
-        let empty = toml::to_string_pretty(&Config { harness: [(Harness::Opencode, HarnessCfg::default())].into(), ..Default::default() }).unwrap();
-        assert!(!empty.contains("model") && !empty.contains("permission_mode"), "{empty}");
-        let again: Config = toml::from_str(&format!("{HEADER}{}", toml::to_string_pretty(&c).unwrap())).unwrap();
+        let empty = toml::to_string_pretty(&Config {
+            harness: [(Harness::Opencode, HarnessCfg::default())].into(),
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(
+            !empty.contains("model") && !empty.contains("permission_mode"),
+            "{empty}"
+        );
+        let again: Config =
+            toml::from_str(&format!("{HEADER}{}", toml::to_string_pretty(&c).unwrap())).unwrap();
         assert_eq!(again, c);
     }
 }

@@ -2,7 +2,7 @@
 
 claunch muestra en la cabecera una fila con todos los agentes instalados, cada uno en su color y con **un solo valor**: el
 porcentaje de su ventana más apurada o, si el agente no tiene porcentaje, su consumo de hoy. La tecla `u` abre el panel de
-detalle con todas las ventanas de cada agente (barra, porcentaje y hora de reinicio), el desglose del consumo, la antigüedad
+detalle con la comparación de ventanas, el desglose del consumo, la antigüedad
 del dato y de dónde sale. `claunch usage` imprime lo mismo en la terminal.
 
 ```
@@ -14,6 +14,15 @@ cabeceras estrechas la fila se acorta (separadores, cifras del consumo, «sin da
 último, sin el «hoy» del consumo). Con 100 columnas o más salen siempre todos; por debajo, si aun así no caben, se ocultan
 primero los que no tienen datos y luego los menos apurados; los que quedan van de más a menos apurado y lo oculto se resume en
 «+N». El panel `u` los enseña siempre todos.
+
+El panel `u` empieza con una tabla comparativa de ventanas de **5 horas, semana y
+mes**. Cada celda resume el porcentaje usado, una barra y el reinicio próximo;
+los límites alcanzados se marcan en rojo y con `!`. «No compatible», «sin datos»,
+«vencido» y «desactivado» son estados distintos; ninguno se representa como 0 %.
+El detalle inferior complementa la tabla con fuente, antigüedad, presupuestos,
+avisos y consumo de hoy; no vuelve a dibujar las mismas barras y porcentajes.
+Si una fuente devuelve un último dato junto a un error, el panel lo atenúa y
+muestra el motivo.
 
 Para apagarlo: `show_usage = false` en `[general]`. Entonces no se lanza nada (ni la API de Claude, ni `opencode api`, ni agy)
 y la fila de la cabecera muestra solo los agentes instalados.

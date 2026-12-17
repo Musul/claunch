@@ -60,10 +60,14 @@ pub fn read(db: &Path, id: &str) -> anyhow::Result<Transcript> {
                 }
                 Some("tool") => {
                     let name = text(r, 5).unwrap_or_else(|| "herramienta".into());
-                    let input: Value = text(r, 6).and_then(|s| serde_json::from_str(&s).ok()).unwrap_or(Value::Null);
+                    let input: Value = text(r, 6)
+                        .and_then(|s| serde_json::from_str(&s).ok())
+                        .unwrap_or(Value::Null);
                     let call = format!("oc-{}", t.tools());
                     t.tool(&name, &tool_arg(&name, &input), Some(&call));
-                    if let Some(answers) = text(r, 7).and_then(|s| serde_json::from_str::<Value>(&s).ok()) {
+                    if let Some(answers) =
+                        text(r, 7).and_then(|s| serde_json::from_str::<Value>(&s).ok())
+                    {
                         t.answer(Some(&call), export::strings(&answers));
                     }
                 }
@@ -90,18 +94,24 @@ fn tool_arg(name: &str, input: &Value) -> String {
         "websearch" => s("query"),
         "execute" => Some("código".into()),
         "skill" => s("id"),
-        "question" => input
-            .get("questions")
-            .and_then(Value::as_array)
-            .map(|qs| qs.iter().filter_map(|q| export::str_of(q, "question")).collect::<Vec<_>>().join(" · ")),
+        "question" => input.get("questions").and_then(Value::as_array).map(|qs| {
+            qs.iter()
+                .filter_map(|q| export::str_of(q, "question"))
+                .collect::<Vec<_>>()
+                .join(" · ")
+        }),
         "subagent" => match (s("agent"), s("description")) {
             (Some(a), Some(d)) => Some(format!("{a}: {d}")),
             (a, d) => a.or(d),
         },
-        "apply_patch" => s("input").map(|p| export::patch_paths(&p)).filter(|p| !p.is_empty()),
+        "apply_patch" => s("input")
+            .map(|p| export::patch_paths(&p))
+            .filter(|p| !p.is_empty()),
         _ => None,
     };
-    found.or_else(|| export::first_string(input)).unwrap_or_default()
+    found
+        .or_else(|| export::first_string(input))
+        .unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -112,7 +122,9 @@ mod tests {
 
     #[test]
     fn reads_rows_in_seq_order_with_questions() {
-        let dir = std::env::temp_dir().join("claunch-tests").join(format!("traspaso-oc-{}", std::process::id()));
+        let dir = std::env::temp_dir()
+            .join("claunch-tests")
+            .join(format!("traspaso-oc-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let db = dir.join("opencode.db");
@@ -137,9 +149,19 @@ mod tests {
         let tools: Vec<(&str, &str, Vec<String>)> = t.turns[0]
             .items
             .iter()
-            .filter_map(|i| match i { Item::Tool(x) => Some((x.name.as_str(), x.arg.as_str(), x.answers.clone())), _ => None })
+            .filter_map(|i| match i {
+                Item::Tool(x) => Some((x.name.as_str(), x.arg.as_str(), x.answers.clone())),
+                _ => None,
+            })
             .collect();
-        assert_eq!(tools, [("read", "src/a.ts", vec![]), ("write", "b.ts", vec![]), ("question", "¿Seguimos?", vec!["Sí".to_string()])]);
+        assert_eq!(
+            tools,
+            [
+                ("read", "src/a.ts", vec![]),
+                ("write", "b.ts", vec![]),
+                ("question", "¿Seguimos?", vec!["Sí".to_string()])
+            ]
+        );
         assert!(t.turns[0].items.contains(&Item::Text("Hecho.".into())));
         assert!(t.turns[1].items.contains(&Item::Mark(COMPACTED.into())));
         let _ = std::fs::remove_dir_all(&dir);

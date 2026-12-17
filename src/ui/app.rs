@@ -6,7 +6,9 @@ use std::sync::Arc;
 use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
 
-use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+use ratatui::crossterm::event::{
+    KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
 use ratatui::layout::Rect;
 use tachyonfx::Motion;
 
@@ -14,11 +16,14 @@ use super::fx::Fx;
 use super::handoff_view::{HandoffModal, HandoffState};
 use super::limits_view::UsagePanel;
 use super::widgets::{ListState, TextInput};
-use crate::config::{Config, LaunchOptions, SessionRef, SessionSet, SetEntry, SetLayout, SetWindow, Shell, Target};
+use crate::claude_settings::{self, BypassStatus};
+use crate::config::{
+    Config, LaunchOptions, PaneArrangement, SessionRef, SessionSet, SetEntry, SetLayout, SetWindow,
+    Shell, Target,
+};
 use crate::data::graph::{self, Graph};
 use crate::data::prompt_index::PromptIndex;
-use crate::data::{Aliases, Catalog, LiveSession, Session, WorkerCmd};
-use crate::claude_settings::{self, BypassStatus};
+use crate::data::{Aliases, Catalog, LiveSession, RootKind, Session, WorkerCmd};
 use crate::harness::{Harness, ModelInput};
 use crate::launch::{Env, LaunchItem, Mode, Placement};
 use crate::{paths, util};
@@ -87,15 +92,32 @@ pub struct PickCtx {
 }
 
 pub enum Screen {
-    Repo { key: String, list: ListState, filter: Filter, pick: Option<PickCtx> },
-    PickRepo { list: ListState, filter: Filter, ctx: PickCtx },
-    SetEditor { set: usize, row: usize, name: TextInput },
+    Repo {
+        key: String,
+        list: ListState,
+        filter: Filter,
+        pick: Option<PickCtx>,
+    },
+    PickRepo {
+        list: ListState,
+        filter: Filter,
+        ctx: PickCtx,
+    },
+    SetEditor {
+        set: usize,
+        row: usize,
+        name: TextInput,
+    },
     /// Mapa de sesiones: `sel` es la clave del nodo elegido; `window`, índice en `MAP_WINDOWS`.
     Map { sel: Option<String>, window: usize },
 }
 
 /// Ventanas de tiempo del mapa: (milisegundos, rótulo).
-pub const MAP_WINDOWS: [(i64, &str); 3] = [(3_600_000, "1 h"), (86_400_000, "24 h"), (7 * 86_400_000, "7 días")];
+pub const MAP_WINDOWS: [(i64, &str); 3] = [
+    (3_600_000, "1 h"),
+    (86_400_000, "24 h"),
+    (7 * 86_400_000, "7 días"),
+];
 /// Nodos que caben en el mapa sin volverse ilegible.
 pub const MAP_MAX_NODES: usize = 18;
 
@@ -119,6 +141,8 @@ pub enum EdRow {
     Name,
     Layout,
     Window,
+    PaneArrangement,
+    PaneMainSize,
     Entry(usize),
     Add,
     Open,
@@ -142,13 +166,26 @@ pub enum FieldId {
 impl FieldId {
     /// Campos que cambian con el harness (se rehacen al elegir otro agente).
     fn depends_on_harness(self) -> bool {
-        matches!(self, FieldId::Mode | FieldId::Model | FieldId::Permission | FieldId::Name | FieldId::Worktree)
+        matches!(
+            self,
+            FieldId::Mode
+                | FieldId::Model
+                | FieldId::Permission
+                | FieldId::Name
+                | FieldId::Worktree
+        )
     }
 }
 
 pub enum FieldKind {
-    Cycle { opts: Vec<(String, String)>, idx: usize },
-    Text { input: TextInput, placeholder: String },
+    Cycle {
+        opts: Vec<(String, String)>,
+        idx: usize,
+    },
+    Text {
+        input: TextInput,
+        placeholder: String,
+    },
 }
 
 pub struct Field {
@@ -160,12 +197,30 @@ pub struct Field {
 }
 
 impl Field {
-    fn cycle(id: FieldId, label: &'static str, opts: Vec<(String, String)>, current: &str) -> Field {
+    fn cycle(
+        id: FieldId,
+        label: &'static str,
+        opts: Vec<(String, String)>,
+        current: &str,
+    ) -> Field {
         let idx = opts.iter().position(|(v, _)| v == current).unwrap_or(0);
-        Field { id, label, kind: FieldKind::Cycle { opts, idx }, hints: Vec::new() }
+        Field {
+            id,
+            label,
+            kind: FieldKind::Cycle { opts, idx },
+            hints: Vec::new(),
+        }
     }
     fn text(id: FieldId, label: &'static str, value: &str, placeholder: &str) -> Field {
-        Field { id, label, kind: FieldKind::Text { input: TextInput::new(value), placeholder: placeholder.into() }, hints: Vec::new() }
+        Field {
+            id,
+            label,
+            kind: FieldKind::Text {
+                input: TextInput::new(value),
+                placeholder: placeholder.into(),
+            },
+            hints: Vec::new(),
+        }
     }
     pub fn value(&self) -> String {
         match &self.kind {
@@ -176,11 +231,14 @@ impl Field {
     /// Texto de ayuda del valor actual.
     pub fn hint(&self) -> &'static str {
         if let FieldKind::Cycle { idx, .. } = &self.kind
-            && let Some(h) = self.hints.get(*idx) {
-                return h;
-            }
+            && let Some(h) = self.hints.get(*idx)
+        {
+            return h;
+        }
         let v = self.value();
         match (self.id, v.as_str()) {
+            (FieldId::Target, "tab") => "abre la sesión aparte; claunch queda abierto",
+            (FieldId::Target, "window") => "abre otra ventana; claunch sigue abierto",
             (FieldId::Mode, "fork") => "copia nueva; la original queda intacta",
             (FieldId::Mode, _) => "continúa la misma sesión",
             (FieldId::Target, "here") => "reemplaza esta TUI hasta salir de la sesión",
@@ -196,11 +254,23 @@ impl Field {
 /// Qué se abre o se guarda desde el modal de opciones.
 pub enum OptPurpose {
     /// `existing`: id de la sesión que se reanuda o bifurca; `file`, su archivo.
-    Launch { cwd: PathBuf, label: String, title: String, existing: Option<String>, file: Option<PathBuf> },
+    Launch {
+        cwd: PathBuf,
+        label: String,
+        title: String,
+        existing: Option<String>,
+        file: Option<PathBuf>,
+    },
     /// `own`: opciones que la entrada ya tenía escritas al abrir el modal; un
     /// modelo o unos permisos propios no se quitan aunque coincidan con el
     /// predeterminado del agente (el set no cambia de significado).
-    Entry { ctx: PickCtx, repo: String, cwd: Option<String>, session: SessionRef, own: LaunchOptions },
+    Entry {
+        ctx: PickCtx,
+        repo: String,
+        cwd: Option<String>,
+        session: SessionRef,
+        own: LaunchOptions,
+    },
 }
 
 pub struct OptionsModal {
@@ -269,32 +339,61 @@ impl OptionsModal {
     pub fn preview(&self) -> String {
         let opts = self.launch_options();
         let (mode, file) = match &self.purpose {
-            OptPurpose::Launch { existing: Some(id), file, .. } => {
-                (if opts.fork { Mode::Fork(id.clone()) } else { Mode::Resume(id.clone()) }, file.as_deref())
-            }
+            OptPurpose::Launch {
+                existing: Some(id),
+                file,
+                ..
+            } => (
+                if opts.fork {
+                    Mode::Fork(id.clone())
+                } else {
+                    Mode::Resume(id.clone())
+                },
+                file.as_deref(),
+            ),
             OptPurpose::Launch { existing: None, .. } => (Mode::New, None),
-            OptPurpose::Entry { session: SessionRef::New, .. } => (Mode::New, None),
-            OptPurpose::Entry { session: SessionRef::Latest, .. } => {
-                (if opts.fork { Mode::Fork("<última>".into()) } else { Mode::Resume("<última>".into()) }, None)
-            }
-            OptPurpose::Entry { session: SessionRef::Id(id), .. } => {
-                (if opts.fork { Mode::Fork(id.clone()) } else { Mode::Resume(id.clone()) }, None)
-            }
+            OptPurpose::Entry {
+                session: SessionRef::New,
+                ..
+            } => (Mode::New, None),
+            OptPurpose::Entry {
+                session: SessionRef::Latest,
+                ..
+            } => (
+                if opts.fork {
+                    Mode::Fork("<última>".into())
+                } else {
+                    Mode::Resume("<última>".into())
+                },
+                None,
+            ),
+            OptPurpose::Entry {
+                session: SessionRef::Id(id),
+                ..
+            } => (
+                if opts.fork {
+                    Mode::Fork(id.clone())
+                } else {
+                    Mode::Resume(id.clone())
+                },
+                None,
+            ),
         };
         let (args, _) = self.harness.args(&mode, &opts, file);
         let mut out = String::from(self.harness.info().program);
         for a in args {
-            let shown = if a.len() == 36 && a.is_ascii() && a.chars().filter(|c| *c == '-').count() == 4 {
-                format!("{}…", &a[..8])
-            } else if a.chars().count() > 30 && a.contains(['/', '\\']) {
-                // Ruta larga (archivo de sesión): basta el nombre.
-                let name = a.rsplit(['/', '\\']).next().unwrap_or(&a);
-                format!("…{}{}", paths::SEP, util::truncate(name, 24))
-            } else if a.contains(' ') {
-                format!("\"{a}\"")
-            } else {
-                a
-            };
+            let shown =
+                if a.len() == 36 && a.is_ascii() && a.chars().filter(|c| *c == '-').count() == 4 {
+                    format!("{}…", &a[..8])
+                } else if a.chars().count() > 30 && a.contains(['/', '\\']) {
+                    // Ruta larga (archivo de sesión): basta el nombre.
+                    let name = a.rsplit(['/', '\\']).next().unwrap_or(&a);
+                    format!("…{}{}", paths::SEP, util::truncate(name, 24))
+                } else if a.contains(' ') {
+                    format!("\"{a}\"")
+                } else {
+                    a
+                };
             out.push(' ');
             out.push_str(&shown);
         }
@@ -354,11 +453,25 @@ impl GuardModal {
     /// una única sesión (no al abrir un set, dec §8); se deduce de la petición
     /// para no añadir campos que tendría que rellenar quien abre la guarda.
     pub fn choices(&self) -> &'static [GuardChoice] {
-        let single = self.request.items.len() == 1 && !matches!(self.request.placement, Placement::Set(..));
+        let single =
+            self.request.items.len() == 1 && !matches!(self.request.placement, Placement::Set(..));
         match (self.can_fork, single) {
-            (true, true) => &[GuardChoice::Fork, GuardChoice::OpenAnyway, GuardChoice::Continue, GuardChoice::Cancel],
-            (true, false) => &[GuardChoice::Fork, GuardChoice::OpenAnyway, GuardChoice::Cancel],
-            (false, true) => &[GuardChoice::OpenAnyway, GuardChoice::Continue, GuardChoice::Cancel],
+            (true, true) => &[
+                GuardChoice::Fork,
+                GuardChoice::OpenAnyway,
+                GuardChoice::Continue,
+                GuardChoice::Cancel,
+            ],
+            (true, false) => &[
+                GuardChoice::Fork,
+                GuardChoice::OpenAnyway,
+                GuardChoice::Cancel,
+            ],
+            (false, true) => &[
+                GuardChoice::OpenAnyway,
+                GuardChoice::Continue,
+                GuardChoice::Cancel,
+            ],
             (false, false) => &[GuardChoice::OpenAnyway, GuardChoice::Cancel],
         }
     }
@@ -378,6 +491,14 @@ pub struct ConfirmModal {
     pub yes: bool,
 }
 
+pub struct BranchPickerModal {
+    pub set: usize,
+    pub entry: usize,
+    pub branches: Vec<String>,
+    pub filter: Filter,
+    pub list: ListState,
+}
+
 pub enum Modal {
     Options(OptionsModal),
     Guard(GuardModal),
@@ -387,6 +508,7 @@ pub enum Modal {
     Usage(UsagePanel),
     /// «Continuar en…» (tecla `c`).
     Handoff(HandoffModal),
+    BranchPicker(BranchPickerModal),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -406,6 +528,7 @@ pub struct Toast {
 
 struct Batch {
     label: String,
+    coordination_run: Option<String>,
     tokens: Vec<String>,
     confirmed: usize,
     born: Instant,
@@ -432,6 +555,10 @@ pub struct App {
     /// Límites de uso de cada agente (fila de la cabecera y panel `u`); el
     /// que aún no ha llegado se está consultando.
     pub limits: std::collections::BTreeMap<Harness, crate::data::limits::AgentState>,
+    /// Correos leídos de metadatos locales; nunca tokens ni credenciales.
+    pub account_emails: std::collections::BTreeMap<Harness, String>,
+    /// Estimaciones de contexto del editor de sets (caducan en pocos segundos).
+    context_estimates: HashMap<usize, (Instant, crate::data::context_estimate::SetEstimate)>,
     graph_cache: Option<GraphCache>,
     pub progress: Option<(usize, usize)>,
     pub loaded: bool,
@@ -487,6 +614,10 @@ struct PromptMemo {
 impl App {
     pub fn new(cfg: Config, cfg_error: Option<String>, worker: Option<Sender<WorkerCmd>>) -> App {
         let env = Env::resolve(&cfg).map_err(|e| format!("{e:#}"));
+        let account_emails = Harness::ALL
+            .into_iter()
+            .filter_map(|h| crate::data::accounts::email(&cfg, h).map(|email| (h, email)))
+            .collect();
         let animations = cfg.general.animations && std::env::var_os("CLAUNCH_NO_ANIM").is_none();
         // Aquí y no al dibujar: así lo heredan también `snapshot` y la demo.
         super::widgets::set_spinner(cfg.general.spinner);
@@ -501,6 +632,8 @@ impl App {
             live: Arc::new(HashMap::new()),
             aliases: Arc::new(Aliases::new()),
             limits: Default::default(),
+            account_emails,
+            context_estimates: HashMap::new(),
             graph_cache: None,
             progress: None,
             loaded: false,
@@ -544,7 +677,10 @@ impl App {
             // Un agente mal configurado no impide usar los demás, pero se avisa.
             Ok(env) => {
                 for (h, problem) in &env.problems {
-                    app.toast(ToastKind::Error, format!("{} mal configurado: {problem}", h.label()));
+                    app.toast(
+                        ToastKind::Error,
+                        format!("{} mal configurado: {problem}", h.label()),
+                    );
                 }
             }
         }
@@ -564,7 +700,12 @@ impl App {
             crate::warn_log!("{text}");
         }
         self.toasts.retain(|t| t.text != text);
-        self.toasts.push(Toast { text, kind, born: Instant::now(), ttl });
+        self.toasts.push(Toast {
+            text,
+            kind,
+            born: Instant::now(),
+            ttl,
+        });
         if self.toasts.len() > 4 {
             self.toasts.remove(0);
         }
@@ -576,16 +717,48 @@ impl App {
             return true;
         }
         if self.cfg_error.is_some() {
-            self.toast(ToastKind::Warn, "config.toml inválido: no se guardan cambios hasta corregirlo");
+            self.toast(
+                ToastKind::Warn,
+                "config.toml inválido: no se guardan cambios hasta corregirlo",
+            );
             return false;
         }
         match self.cfg.save() {
-            Ok(()) => true,
+            Ok(()) => {
+                self.context_estimates.clear();
+                true
+            }
             Err(e) => {
-                self.toast(ToastKind::Error, format!("no se pudo guardar la config: {e:#}"));
+                self.toast(
+                    ToastKind::Error,
+                    format!("no se pudo guardar la config: {e:#}"),
+                );
                 false
             }
         }
+    }
+
+    pub(crate) fn set_context_estimate(
+        &mut self,
+        set: usize,
+    ) -> crate::data::context_estimate::SetEstimate {
+        if let Some((at, estimate)) = self.context_estimates.get(&set)
+            && at.elapsed() < Duration::from_secs(4)
+        {
+            return estimate.clone();
+        }
+        let estimate = if self.demo {
+            crate::data::context_estimate::SetEstimate::default()
+        } else {
+            self.cfg
+                .sets
+                .get(set)
+                .map(crate::data::context_estimate::estimate)
+                .unwrap_or_default()
+        };
+        self.context_estimates
+            .insert(set, (Instant::now(), estimate.clone()));
+        estimate
     }
 
     pub fn now_ms(&self) -> i64 {
@@ -597,7 +770,11 @@ impl App {
         for s in &self.stack {
             match s {
                 Screen::Repo { key, pick, .. } => {
-                    let name = self.catalog.repo(key).map(|r| r.name.clone()).unwrap_or_else(|| "repo".into());
+                    let name = self
+                        .catalog
+                        .repo(key)
+                        .map(|r| r.name.clone())
+                        .unwrap_or_else(|| "repo".into());
                     if pick.is_some() {
                         v.push("elegir sesión".into());
                     }
@@ -615,7 +792,11 @@ impl App {
     }
 
     fn set_name(&self, i: usize) -> String {
-        self.cfg.sets.get(i).map(|s| s.name.clone()).unwrap_or_default()
+        self.cfg
+            .sets
+            .get(i)
+            .map(|s| s.name.clone())
+            .unwrap_or_default()
     }
 
     pub(crate) fn default_shell(&self) -> Shell {
@@ -631,7 +812,11 @@ impl App {
     /// primero disponible (o el elegido, para que el fallo diga cuál falta).
     pub fn new_session_harness(&self) -> Harness {
         let installed = self.installed();
-        if installed.is_empty() || installed.contains(&self.new_harness) { self.new_harness } else { installed[0] }
+        if installed.is_empty() || installed.contains(&self.new_harness) {
+            self.new_harness
+        } else {
+            installed[0]
+        }
     }
 
     /// Palabra con la que el filtro encuentra las sesiones de un harness
@@ -655,7 +840,8 @@ impl App {
     /// `Config::normalize` (p. ej. una `Config` montada a mano).
     pub fn tab_color(&self, h: Harness) -> String {
         let general = self.cfg.general.tab_color.trim();
-        if general.is_empty() || general.eq_ignore_ascii_case(crate::config::LEGACY_AUTO_TAB_COLOR) {
+        if general.is_empty() || general.eq_ignore_ascii_case(crate::config::LEGACY_AUTO_TAB_COLOR)
+        {
             h.info().color.to_string()
         } else {
             general.to_string()
@@ -666,23 +852,37 @@ impl App {
     /// una concreta (manda sobre lo que diga la entrada); si no, el de la entrada.
     pub fn entry_harness(&self, e: &SetEntry) -> Harness {
         match &e.session {
-            SessionRef::Id(id) => self.catalog.session(id).map_or(e.harness, |s| s.meta.harness),
+            SessionRef::Id(id) => self
+                .catalog
+                .session(id)
+                .map_or(e.harness, |s| s.meta.harness),
             _ => e.harness,
         }
     }
 
     /// Color de pestaña de una entrada de set: el suyo o, sin él, el de su harness.
     pub fn entry_color(&self, e: &SetEntry) -> String {
-        e.tab_color.clone().unwrap_or_else(|| self.tab_color(self.entry_harness(e)))
+        e.tab_color
+            .clone()
+            .unwrap_or_else(|| self.tab_color(self.entry_harness(e)))
     }
 
     // ------------------------------------------------------------ filas
 
     pub fn repo_rows(&self, filter: &str) -> Vec<usize> {
+        let roots = self.cfg.scan_roots();
         (0..self.catalog.repos.len())
             .filter(|&i| {
                 let r = &self.catalog.repos[i];
-                filter.is_empty() || util::matches(filter, &format!("{} {}", r.name, r.root.display()))
+                // La lista principal representa repos Git encontrados dentro
+                // del ámbito configurado, no carpetas deducidas de sesiones.
+                r.kind == RootKind::Git
+                    && r.root.join(".git").is_dir()
+                    && roots
+                        .iter()
+                        .any(|root| paths::key_within(&r.key, &paths::key(root)))
+                    && (filter.is_empty()
+                        || util::matches(filter, &format!("{} {}", r.name, r.root.display())))
             })
             .collect()
     }
@@ -696,8 +896,18 @@ impl App {
             if out.len() >= RECENTS {
                 break;
             }
-            let repo = self.catalog.repo(&s.repo_key).map(|r| r.name.as_str()).unwrap_or("");
-            let hay = format!("{} {} {} {}", s.meta.title(), repo, s.meta.git_branch.as_deref().unwrap_or(""), self.harness_word(s.meta.harness));
+            let repo = self
+                .catalog
+                .repo(&s.repo_key)
+                .map(|r| r.name.as_str())
+                .unwrap_or("");
+            let hay = format!(
+                "{} {} {} {}",
+                s.meta.title(),
+                repo,
+                s.meta.git_branch.as_deref().unwrap_or(""),
+                self.harness_word(s.meta.harness)
+            );
             if words.is_empty() || self.row_matches(i, &words, &hay) {
                 out.push(i);
             }
@@ -710,7 +920,9 @@ impl App {
     /// pidió algo de Postgres aunque su título no lo diga.
     fn row_matches(&self, i: usize, words: &[String], hay: &str) -> bool {
         let hay = util::fold(hay);
-        let missing: Vec<usize> = (0..words.len()).filter(|&k| !hay.contains(words[k].as_str())).collect();
+        let missing: Vec<usize> = (0..words.len())
+            .filter(|&k| !hay.contains(words[k].as_str()))
+            .collect();
         if missing.is_empty() {
             return true;
         }
@@ -718,7 +930,10 @@ impl App {
         let s = &self.catalog.sessions[i];
         missing.iter().all(|&k| match k {
             0..64 => hits & (1 << k) != 0,
-            _ => self.prompts.text(s.meta.harness, &s.meta.id).is_some_and(|t| t.contains(words[k].as_str())),
+            _ => self
+                .prompts
+                .text(s.meta.harness, &s.meta.id)
+                .is_some_and(|t| t.contains(words[k].as_str())),
         })
     }
 
@@ -738,8 +953,15 @@ impl App {
         }
         *memo.found.entry(i).or_insert_with(|| {
             let s = &self.catalog.sessions[i];
-            let Some(text) = self.prompts.text(s.meta.harness, &s.meta.id) else { return 0 };
-            words.iter().take(64).enumerate().filter(|(_, w)| text.contains(w.as_str())).fold(0, |m, (k, _)| m | 1 << k)
+            let Some(text) = self.prompts.text(s.meta.harness, &s.meta.id) else {
+                return 0;
+            };
+            words
+                .iter()
+                .take(64)
+                .enumerate()
+                .filter(|(_, w)| text.contains(w.as_str()))
+                .fold(0, |m, (k, _)| m | 1 << k)
         })
     }
 
@@ -747,7 +969,11 @@ impl App {
     /// la fila está en la lista, casó por un prompt. `None` sin filtro o si la
     /// fila ya lo dice todo.
     pub fn hidden_word(&self, s: &Session, filter: &str) -> Option<String> {
-        let repo = self.catalog.repo(&s.repo_key).map(|r| r.name.as_str()).unwrap_or("");
+        let repo = self
+            .catalog
+            .repo(&s.repo_key)
+            .map(|r| r.name.as_str())
+            .unwrap_or("");
         let shown = util::fold(&format!(
             "{} {} {} {} {}",
             s.meta.title(),
@@ -756,7 +982,9 @@ impl App {
             s.subpath.as_deref().unwrap_or(""),
             self.harness_word(s.meta.harness)
         ));
-        util::filter_words(filter).into_iter().find(|w| !shown.contains(w.as_str()))
+        util::filter_words(filter)
+            .into_iter()
+            .find(|w| !shown.contains(w.as_str()))
     }
 
     /// Si la fila de `s` casa con el filtro solo gracias a sus prompts, el
@@ -770,7 +998,13 @@ impl App {
         // posiciones del texto plegado no valen en el original.
         let same_length = |a: &str, b: &str| a.chars().count() == b.chars().count();
         // El primer y el último prompt están en el índice general.
-        for p in [s.meta.last_prompt.as_deref(), s.meta.first_prompt.as_deref()].into_iter().flatten() {
+        for p in [
+            s.meta.last_prompt.as_deref(),
+            s.meta.first_prompt.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
             let folded = util::fold(p);
             if let Some(at) = folded.find(word.as_str())
                 && same_length(&folded, p)
@@ -786,8 +1020,17 @@ impl App {
         let end = text[at..].find('\n').map_or(text.len(), |n| at + n);
         let line = &text[start..end];
         let nth = text[..start].matches('\n').count();
-        let original = self.prompts.original(s.meta.harness, &s.meta.id).and_then(|o| o.split('\n').nth(nth)).filter(|o| same_length(o, line));
-        Some(util::excerpt(original.unwrap_or(line), text[start..at].chars().count(), len, max))
+        let original = self
+            .prompts
+            .original(s.meta.harness, &s.meta.id)
+            .and_then(|o| o.split('\n').nth(nth))
+            .filter(|o| same_length(o, line));
+        Some(util::excerpt(
+            original.unwrap_or(line),
+            text[start..at].chars().count(),
+            len,
+            max,
+        ))
     }
 
     pub fn set_rows(&self, filter: &str) -> Vec<Option<usize>> {
@@ -830,6 +1073,19 @@ impl App {
 
     pub fn editor_rows(&self, set: usize) -> Vec<EdRow> {
         let mut v = vec![EdRow::Name, EdRow::Layout, EdRow::Window];
+        if self
+            .cfg
+            .sets
+            .get(set)
+            .is_some_and(|s| s.layout == SetLayout::Panes)
+        {
+            v.push(EdRow::PaneArrangement);
+            if self.cfg.sets[set].pane_arrangement == PaneArrangement::MainLeft
+                || self.cfg.sets[set].pane_arrangement == PaneArrangement::MainTop
+            {
+                v.push(EdRow::PaneMainSize);
+            }
+        }
         let n = self.cfg.sets.get(set).map(|s| s.entries.len()).unwrap_or(0);
         v.extend((0..n).map(EdRow::Entry));
         v.push(EdRow::Add);
@@ -837,11 +1093,137 @@ impl App {
         v
     }
 
+    pub(crate) fn branch_rows(branches: &[String], filter: &str) -> Vec<Option<String>> {
+        let words = util::filter_words(filter);
+        let mut rows = if words.is_empty() {
+            vec![None]
+        } else {
+            Vec::new()
+        };
+        rows.extend(branches.iter().filter_map(|branch| {
+            let folded = util::fold(branch);
+            words
+                .iter()
+                .all(|word| folded.contains(word))
+                .then(|| Some(branch.clone()))
+        }));
+        rows
+    }
+
+    fn open_branch_picker(&mut self, set: usize, entry: usize) {
+        let Some(e) = self.cfg.sets.get(set).and_then(|s| s.entries.get(entry)) else {
+            return;
+        };
+        let repo = paths::expand(&e.repo);
+        match crate::git::local_branches(&repo) {
+            Ok(branches) => {
+                let list = ListState {
+                    idx: 0,
+                    ..Default::default()
+                };
+                self.open_modal(Modal::BranchPicker(BranchPickerModal {
+                    set,
+                    entry,
+                    branches,
+                    filter: Filter::default(),
+                    list,
+                }));
+            }
+            Err(e) => self.toast(
+                ToastKind::Error,
+                format!("No se pudieron consultar las ramas: {e:#}"),
+            ),
+        }
+    }
+
+    fn branch_picker_key(&mut self, mut modal: BranchPickerModal, key: KeyEvent) {
+        if let Some(changed) = Self::filter_key(&mut modal.filter, &key) {
+            if changed {
+                let rows = Self::branch_rows(&modal.branches, modal.filter.text());
+                let keys: Vec<String> = rows
+                    .iter()
+                    .map(|b| b.as_deref().unwrap_or("\0").to_string())
+                    .collect();
+                modal.list.select(0, &keys);
+            }
+            self.modal = Some(Modal::BranchPicker(modal));
+            return;
+        }
+        let rows = Self::branch_rows(&modal.branches, modal.filter.text());
+        let keys: Vec<String> = rows
+            .iter()
+            .map(|b| b.as_deref().unwrap_or("\0").to_string())
+            .collect();
+        match key.code {
+            KeyCode::Esc if !modal.filter.text().is_empty() => modal.filter.clear(),
+            KeyCode::Esc | KeyCode::Backspace | KeyCode::Left => return,
+            KeyCode::Char('/') => modal.filter.editing = true,
+            KeyCode::Char('r') | KeyCode::F(5) => {
+                if let Some(e) = self
+                    .cfg
+                    .sets
+                    .get(modal.set)
+                    .and_then(|s| s.entries.get(modal.entry))
+                {
+                    match crate::git::local_branches(&paths::expand(&e.repo)) {
+                        Ok(branches) => modal.branches = branches,
+                        Err(e) => self.toast(
+                            ToastKind::Error,
+                            format!("No se pudieron consultar las ramas: {e:#}"),
+                        ),
+                    }
+                }
+            }
+            KeyCode::Up | KeyCode::Char('k') => modal.list.step(-1, &keys),
+            KeyCode::Down | KeyCode::Char('j') => modal.list.step(1, &keys),
+            KeyCode::PageUp => modal.list.step(-8, &keys),
+            KeyCode::PageDown => modal.list.step(8, &keys),
+            KeyCode::Enter | KeyCode::Right => {
+                let Some(branch) = rows.get(modal.list.idx).cloned() else {
+                    self.modal = Some(Modal::BranchPicker(modal));
+                    return;
+                };
+                if let Some(e) = self
+                    .cfg
+                    .sets
+                    .get_mut(modal.set)
+                    .and_then(|s| s.entries.get_mut(modal.entry))
+                {
+                    e.branch = branch.clone();
+                    if self.save_config() {
+                        self.toast(
+                            ToastKind::Success,
+                            branch.as_ref().map_or_else(
+                                || "Rama desanclada de la entrada".into(),
+                                |b| format!("Rama «{b}» anclada al set"),
+                            ),
+                        );
+                    }
+                }
+                return;
+            }
+            _ => {}
+        }
+        self.modal = Some(Modal::BranchPicker(modal));
+    }
+
     fn panel_keys(&self, p: Panel, filter: &str) -> Vec<String> {
         match p {
-            Panel::Repos => self.repo_rows(filter).into_iter().map(|i| self.catalog.repos[i].key.clone()).collect(),
-            Panel::Recents => self.recent_rows(filter).into_iter().map(|i| self.catalog.sessions[i].meta.id.clone()).collect(),
-            Panel::Sets => self.set_rows(filter).into_iter().map(|i| i.map(|i| i.to_string()).unwrap_or_else(|| "+".into())).collect(),
+            Panel::Repos => self
+                .repo_rows(filter)
+                .into_iter()
+                .map(|i| self.catalog.repos[i].key.clone())
+                .collect(),
+            Panel::Recents => self
+                .recent_rows(filter)
+                .into_iter()
+                .map(|i| self.catalog.sessions[i].meta.id.clone())
+                .collect(),
+            Panel::Sets => self
+                .set_rows(filter)
+                .into_iter()
+                .map(|i| i.map(|i| i.to_string()).unwrap_or_else(|| "+".into()))
+                .collect(),
         }
     }
 
@@ -866,12 +1248,21 @@ impl App {
         let mut stack = std::mem::take(&mut self.stack);
         for s in &mut stack {
             match s {
-                Screen::Repo { key, list, filter, pick } => {
+                Screen::Repo {
+                    key,
+                    list,
+                    filter,
+                    pick,
+                } => {
                     let rows = self.session_rows(key, filter.text(), pick.is_some());
                     list.sync(&self.sess_keys(&rows));
                 }
                 Screen::PickRepo { list, filter, .. } => {
-                    let keys: Vec<String> = self.repo_rows(filter.text()).into_iter().map(|i| self.catalog.repos[i].key.clone()).collect();
+                    let keys: Vec<String> = self
+                        .repo_rows(filter.text())
+                        .into_iter()
+                        .map(|i| self.catalog.repos[i].key.clone())
+                        .collect();
                     list.sync(&keys);
                 }
                 Screen::SetEditor { .. } | Screen::Map { .. } => {}
@@ -892,7 +1283,14 @@ impl App {
             return c.graph.clone();
         }
         let ms = MAP_WINDOWS[window.min(MAP_WINDOWS.len() - 1)].0;
-        let g = Arc::new(graph::build(&self.catalog, &self.live, &self.aliases, self.now_ms(), ms, MAP_MAX_NODES));
+        let g = Arc::new(graph::build(
+            &self.catalog,
+            &self.live,
+            &self.aliases,
+            self.now_ms(),
+            ms,
+            MAP_MAX_NODES,
+        ));
         self.graph_cache = Some(GraphCache {
             at: Instant::now(),
             window,
@@ -904,7 +1302,10 @@ impl App {
     }
 
     fn open_map(&mut self) {
-        self.push(Screen::Map { sel: None, window: 1 });
+        self.push(Screen::Map {
+            sel: None,
+            window: 1,
+        });
     }
 
     pub fn home_list(&mut self, p: Panel) -> &mut ListState {
@@ -920,7 +1321,9 @@ impl App {
     pub fn tick(&mut self) {
         let now = Instant::now();
         self.toasts.retain(|t| now.duration_since(t.born) < t.ttl);
-        if now.duration_since(self.last_poll) >= Duration::from_millis(250) && !self.batches.is_empty() {
+        if now.duration_since(self.last_poll) >= Duration::from_millis(250)
+            && !self.batches.is_empty()
+        {
             self.last_poll = now;
             self.poll_batches();
         }
@@ -947,8 +1350,13 @@ impl App {
             return;
         }
         // El bypass global es un ajuste de Claude Code: sin él no hay nada que cambiar.
-        if !self.installed().contains(&Harness::Claude) && !claude_settings::settings_path().exists() {
-            self.toast(ToastKind::Info, "El bypass global es de Claude Code, que no está instalado");
+        if !self.installed().contains(&Harness::Claude)
+            && !claude_settings::settings_path().exists()
+        {
+            self.toast(
+                ToastKind::Info,
+                "El bypass global es de Claude Code, que no está instalado",
+            );
             return;
         }
         match &self.bypass {
@@ -985,11 +1393,23 @@ impl App {
             Ok(backup) => {
                 self.bypass = claude_settings::status().map_err(|e| format!("{e:#}"));
                 let state = if on { "activado" } else { "desactivado" };
-                let b = backup.map(|b| format!(" · respaldo {}", paths::display(&b))).unwrap_or_default();
-                let kind = if on { ToastKind::Warn } else { ToastKind::Success };
-                self.toast(kind, format!("Bypass global {state} (aplica a sesiones nuevas){b}"));
+                let b = backup
+                    .map(|b| format!(" · respaldo {}", paths::display(&b)))
+                    .unwrap_or_default();
+                let kind = if on {
+                    ToastKind::Warn
+                } else {
+                    ToastKind::Success
+                };
+                self.toast(
+                    kind,
+                    format!("Bypass global {state} (aplica a sesiones nuevas){b}"),
+                );
             }
-            Err(e) => self.toast(ToastKind::Error, format!("No se cambió settings.json: {e:#}")),
+            Err(e) => self.toast(
+                ToastKind::Error,
+                format!("No se cambió settings.json: {e:#}"),
+            ),
         }
     }
 
@@ -1014,8 +1434,22 @@ impl App {
         for bi in done.into_iter().rev() {
             let b = self.batches.remove(bi);
             let total = b.confirmed + b.tokens.len();
+            if let Some(run_id) = &b.coordination_run {
+                crate::coordination::Store::finish_run(
+                    run_id,
+                    if b.tokens.is_empty() {
+                        "active"
+                    } else {
+                        "partial"
+                    },
+                );
+            }
             if b.tokens.is_empty() {
-                let msg = if total == 1 { format!("{} arrancó", b.label) } else { format!("{}: {total}/{total} sesiones arrancaron", b.label) };
+                let msg = if total == 1 {
+                    format!("{} arrancó", b.label)
+                } else {
+                    format!("{}: {total}/{total} sesiones arrancaron", b.label)
+                };
                 self.toast(ToastKind::Success, msg);
                 self.fx.shimmer();
                 if self.cfg.general.exit_after_launch {
@@ -1028,7 +1462,11 @@ impl App {
                         "{}: {}/{total} sin confirmar tras 15 s — revisa {}",
                         b.label,
                         b.tokens.len(),
-                        if cfg!(windows) { "Windows Terminal" } else { "la terminal (general.terminal)" }
+                        if cfg!(windows) {
+                            "Windows Terminal"
+                        } else {
+                            "la terminal (general.terminal)"
+                        }
                     ),
                 );
             }
@@ -1063,7 +1501,13 @@ impl App {
                 filter.clear();
                 Some(true)
             }
-            KeyCode::Up | KeyCode::Down | KeyCode::PageUp | KeyCode::PageDown | KeyCode::Enter | KeyCode::Tab | KeyCode::BackTab => None,
+            KeyCode::Up
+            | KeyCode::Down
+            | KeyCode::PageUp
+            | KeyCode::PageDown
+            | KeyCode::Enter
+            | KeyCode::Tab
+            | KeyCode::BackTab => None,
             KeyCode::Backspace if filter.input.value.is_empty() => {
                 filter.editing = false;
                 Some(false)
@@ -1106,7 +1550,9 @@ impl App {
             KeyCode::Char('n') => self.new_set(),
             KeyCode::Char('m') => self.open_map(),
             KeyCode::Char('B') => self.ask_bypass(),
-            KeyCode::Char('u') if !key.modifiers.contains(KeyModifiers::CONTROL) => self.open_limits_panel(),
+            KeyCode::Char('u') if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.open_limits_panel()
+            }
             KeyCode::Char('c') if focus == Panel::Recents => {
                 if let Some(&i) = self.recent_rows(&filter).get(self.home.recents.idx) {
                     self.open_handoff(i);
@@ -1114,7 +1560,11 @@ impl App {
             }
             KeyCode::Char('e') if focus == Panel::Sets => {
                 if let Some(i) = self.selected_set() {
-                    self.push(Screen::SetEditor { set: i, row: 0, name: TextInput::new(&self.cfg.sets[i].name) });
+                    self.push(Screen::SetEditor {
+                        set: i,
+                        row: 0,
+                        name: TextInput::new(&self.cfg.sets[i].name),
+                    });
                 }
             }
             KeyCode::Delete | KeyCode::Char('d') if focus == Panel::Sets => {
@@ -1144,7 +1594,10 @@ impl App {
     }
 
     fn cycle_panel(&mut self, d: isize) {
-        let i = Panel::ALL.iter().position(|p| *p == self.home.focus).unwrap_or(0) as isize;
+        let i = Panel::ALL
+            .iter()
+            .position(|p| *p == self.home.focus)
+            .unwrap_or(0) as isize;
         let n = Panel::ALL.len() as isize;
         self.focus_panel(Panel::ALL[((i + d).rem_euclid(n)) as usize]);
     }
@@ -1163,13 +1616,19 @@ impl App {
             Panel::Recents => {
                 let rows = self.recent_rows(&filter);
                 if let Some(&i) = rows.get(self.home.recents.idx) {
-                    if with_options { self.options_for_session(i) } else { self.launch_session(i) }
+                    if with_options {
+                        self.options_for_session(i)
+                    } else {
+                        self.launch_session(i)
+                    }
                 }
             }
             Panel::Sets => match self.set_rows(&filter).get(self.home.sets.idx).copied() {
-                Some(Some(i)) if with_options => {
-                    self.push(Screen::SetEditor { set: i, row: 0, name: TextInput::new(&self.cfg.sets[i].name) })
-                }
+                Some(Some(i)) if with_options => self.push(Screen::SetEditor {
+                    set: i,
+                    row: 0,
+                    name: TextInput::new(&self.cfg.sets[i].name),
+                }),
                 Some(Some(i)) => self.launch_set(i),
                 Some(None) => self.new_set(),
                 None => {}
@@ -1181,7 +1640,12 @@ impl App {
         let mut list = ListState::default();
         let rows = self.session_rows(&key, "", pick.is_some());
         list.select(0, &self.sess_keys(&rows));
-        self.push(Screen::Repo { key, list, filter: Filter::default(), pick });
+        self.push(Screen::Repo {
+            key,
+            list,
+            filter: Filter::default(),
+            pick,
+        });
     }
 
     fn push(&mut self, s: Screen) {
@@ -1209,10 +1673,11 @@ impl App {
         }
         self.limits_follow_installed();
         if let Some(w) = &self.worker
-            && w.send(WorkerCmd::Refresh).is_ok() {
-                self.toast(ToastKind::Info, "Reescaneando repos y sesiones…");
-                return;
-            }
+            && w.send(WorkerCmd::Refresh).is_ok()
+        {
+            self.toast(ToastKind::Info, "Reescaneando repos y sesiones…");
+            return;
+        }
         self.toast(ToastKind::Error, "el indexador no responde");
     }
 
@@ -1234,7 +1699,15 @@ impl App {
     }
 
     fn repo_key(&mut self, screen: &mut Screen, key: KeyEvent) -> bool {
-        let Screen::Repo { key: repo_key, list, filter, pick } = screen else { return true };
+        let Screen::Repo {
+            key: repo_key,
+            list,
+            filter,
+            pick,
+        } = screen
+        else {
+            return true;
+        };
         if let Some(changed) = Self::filter_key(filter, &key) {
             if changed {
                 let rows = self.session_rows(repo_key, filter.text(), pick.is_some());
@@ -1254,7 +1727,9 @@ impl App {
             // Agente de «Nueva sesión».
             KeyCode::Tab => self.cycle_new_harness(1),
             KeyCode::BackTab => self.cycle_new_harness(-1),
-            KeyCode::Char('u') if !key.modifiers.contains(KeyModifiers::CONTROL) => self.open_limits_panel(),
+            KeyCode::Char('u') if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.open_limits_panel()
+            }
             KeyCode::Char('c') if pick.is_none() => {
                 if let Some(SessRow::Session(i)) = rows.get(list.idx).copied() {
                     self.open_handoff(i);
@@ -1276,10 +1751,18 @@ impl App {
                         self.entry_options(ctx, &repo_key, r);
                     }
                     (Some(SessRow::New), None) => {
-                        if with_options { self.options_for_new(&repo_key) } else { self.launch_new(&repo_key) }
+                        if with_options {
+                            self.options_for_new(&repo_key)
+                        } else {
+                            self.launch_new(&repo_key)
+                        }
                     }
                     (Some(SessRow::Session(i)), None) => {
-                        if with_options { self.options_for_session(i) } else { self.launch_session(i) }
+                        if with_options {
+                            self.options_for_session(i)
+                        } else {
+                            self.launch_session(i)
+                        }
                     }
                     _ => {}
                 }
@@ -1290,7 +1773,9 @@ impl App {
     }
 
     fn map_key(&mut self, screen: &mut Screen, key: KeyEvent) -> bool {
-        let Screen::Map { sel, window } = screen else { return true };
+        let Screen::Map { sel, window } = screen else {
+            return true;
+        };
         let g = self.graph(*window);
         let n = g.nodes.len();
         let cur = sel.as_deref().and_then(|k| g.index_of(k));
@@ -1308,22 +1793,38 @@ impl App {
             KeyCode::Char('q') => self.quit = true,
             KeyCode::Char('?') => self.open_modal(Modal::Help),
             KeyCode::Char('r') | KeyCode::F(5) => self.refresh(),
-            KeyCode::Up | KeyCode::Left | KeyCode::Char('k') | KeyCode::Char('h') | KeyCode::BackTab => step(-1),
-            KeyCode::Down | KeyCode::Right | KeyCode::Char('j') | KeyCode::Char('l') | KeyCode::Tab => step(1),
+            KeyCode::Up
+            | KeyCode::Left
+            | KeyCode::Char('k')
+            | KeyCode::Char('h')
+            | KeyCode::BackTab => step(-1),
+            KeyCode::Down
+            | KeyCode::Right
+            | KeyCode::Char('j')
+            | KeyCode::Char('l')
+            | KeyCode::Tab => step(1),
             KeyCode::Char('t') => {
                 *window = (*window + 1) % MAP_WINDOWS.len();
                 self.graph_cache = None;
             }
-            KeyCode::Char('u') if !key.modifiers.contains(KeyModifiers::CONTROL) => self.open_limits_panel(),
+            KeyCode::Char('u') if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.open_limits_panel()
+            }
             KeyCode::Char('c') => {
                 let id = cur.and_then(|i| g.nodes[i].session_id.clone());
-                if let Some(si) = id.as_deref().and_then(|id| self.catalog.by_id.get(id).copied()) {
+                if let Some(si) = id
+                    .as_deref()
+                    .and_then(|id| self.catalog.by_id.get(id).copied())
+                {
                     self.open_handoff(si);
                 }
             }
             KeyCode::Enter => {
                 let id = cur.and_then(|i| g.nodes[i].session_id.clone());
-                match id.as_deref().and_then(|id| self.catalog.by_id.get(id).copied()) {
+                match id
+                    .as_deref()
+                    .and_then(|id| self.catalog.by_id.get(id).copied())
+                {
                     Some(si) => {
                         let repo_key = self.catalog.sessions[si].repo_key.clone();
                         self.open_repo(repo_key.clone(), None);
@@ -1335,7 +1836,9 @@ impl App {
                             list.select(pos, &keys);
                         }
                     }
-                    None if cur.is_some() => self.toast(ToastKind::Info, "Esa sesión no está en este equipo"),
+                    None if cur.is_some() => {
+                        self.toast(ToastKind::Info, "Esa sesión no está en este equipo")
+                    }
                     None => {}
                 }
             }
@@ -1345,21 +1848,32 @@ impl App {
     }
 
     fn pick_key(&mut self, screen: &mut Screen, key: KeyEvent) -> bool {
-        let Screen::PickRepo { list, filter, ctx } = screen else { return true };
+        let Screen::PickRepo { list, filter, ctx } = screen else {
+            return true;
+        };
         if let Some(changed) = Self::filter_key(filter, &key) {
             if changed {
-                let keys: Vec<String> = self.repo_rows(filter.text()).into_iter().map(|i| self.catalog.repos[i].key.clone()).collect();
+                let keys: Vec<String> = self
+                    .repo_rows(filter.text())
+                    .into_iter()
+                    .map(|i| self.catalog.repos[i].key.clone())
+                    .collect();
                 list.select(0, &keys);
             }
             return true;
         }
         let rows = self.repo_rows(filter.text());
-        let keys: Vec<String> = rows.iter().map(|&i| self.catalog.repos[i].key.clone()).collect();
+        let keys: Vec<String> = rows
+            .iter()
+            .map(|&i| self.catalog.repos[i].key.clone())
+            .collect();
         match key.code {
             KeyCode::Esc if !filter.text().is_empty() => filter.clear(),
             KeyCode::Esc | KeyCode::Backspace | KeyCode::Left => return false,
             KeyCode::Char('/') => filter.editing = true,
-            KeyCode::Char('u') if !key.modifiers.contains(KeyModifiers::CONTROL) => self.open_limits_panel(),
+            KeyCode::Char('u') if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.open_limits_panel()
+            }
             KeyCode::Up | KeyCode::Char('k') => list.step(-1, &keys),
             KeyCode::Down | KeyCode::Char('j') => list.step(1, &keys),
             KeyCode::PageUp => list.step(-8, &keys),
@@ -1377,7 +1891,9 @@ impl App {
     }
 
     fn editor_key(&mut self, screen: &mut Screen, key: KeyEvent) -> bool {
-        let Screen::SetEditor { set, row, name } = screen else { return true };
+        let Screen::SetEditor { set, row, name } = screen else {
+            return true;
+        };
         let set = *set;
         if set >= self.cfg.sets.len() {
             return false;
@@ -1385,11 +1901,17 @@ impl App {
         let rows = self.editor_rows(set);
         *row = (*row).min(rows.len() - 1);
         let current = rows[*row];
-        let shift = key.modifiers.contains(KeyModifiers::SHIFT) || key.modifiers.contains(KeyModifiers::ALT);
+        let shift = key.modifiers.contains(KeyModifiers::SHIFT)
+            || key.modifiers.contains(KeyModifiers::ALT);
 
         if current == EdRow::Name {
             match key.code {
-                KeyCode::Up | KeyCode::Down | KeyCode::Tab | KeyCode::BackTab | KeyCode::Enter | KeyCode::Esc => {
+                KeyCode::Up
+                | KeyCode::Down
+                | KeyCode::Tab
+                | KeyCode::BackTab
+                | KeyCode::Enter
+                | KeyCode::Esc => {
                     self.commit_set_name(set, name);
                 }
                 _ => {
@@ -1403,18 +1925,42 @@ impl App {
             KeyCode::Up if shift => self.move_entry(set, row, &rows, -1),
             KeyCode::Down if shift => self.move_entry(set, row, &rows, 1),
             KeyCode::Up | KeyCode::BackTab | KeyCode::Char('k') => *row = row.saturating_sub(1),
-            KeyCode::Down | KeyCode::Tab | KeyCode::Char('j') => *row = (*row + 1).min(rows.len() - 1),
+            KeyCode::Down | KeyCode::Tab | KeyCode::Char('j') => {
+                *row = (*row + 1).min(rows.len() - 1)
+            }
             KeyCode::Char('?') => self.open_modal(Modal::Help),
-            KeyCode::Char('u') if !key.modifiers.contains(KeyModifiers::CONTROL) => self.open_limits_panel(),
+            KeyCode::Char('u') if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.open_limits_panel()
+            }
             KeyCode::Char('a') => self.start_pick(set, None),
+            KeyCode::Char('b') => {
+                if let EdRow::Entry(i) = current {
+                    self.open_branch_picker(set, i);
+                }
+            }
             KeyCode::Left | KeyCode::Right | KeyCode::Char(' ') | KeyCode::Enter
-                if matches!(current, EdRow::Layout | EdRow::Window) =>
+                if matches!(
+                    current,
+                    EdRow::Layout | EdRow::Window | EdRow::PaneArrangement | EdRow::PaneMainSize
+                ) =>
             {
                 let d: isize = if key.code == KeyCode::Left { -1 } else { 1 };
                 let s = &mut self.cfg.sets[set];
                 match current {
-                    EdRow::Layout => s.layout = cycle(&SetLayout::ALL, s.layout, d),
-                    _ => s.window = cycle(&SetWindow::ALL, s.window, d),
+                    EdRow::Layout => {
+                        s.layout = cycle(&SetLayout::ALL, s.layout, d);
+                        if s.layout == SetLayout::Panes {
+                            *row = 3;
+                        }
+                    }
+                    EdRow::Window => s.window = cycle(&SetWindow::ALL, s.window, d),
+                    EdRow::PaneArrangement => {
+                        s.pane_arrangement = cycle(&PaneArrangement::ALL, s.pane_arrangement, d)
+                    }
+                    EdRow::PaneMainSize => {
+                        s.pane_main_size = (s.pane_main_size as isize + d * 5).clamp(30, 80) as u8
+                    }
+                    _ => {}
                 }
                 self.save_config();
             }
@@ -1469,37 +2015,68 @@ impl App {
         let mut list = ListState::default();
         let keys: Vec<String> = self.catalog.repos.iter().map(|r| r.key.clone()).collect();
         list.select(0, &keys);
-        self.push(Screen::PickRepo { list, filter: Filter::default(), ctx: PickCtx { set, replace } });
+        self.push(Screen::PickRepo {
+            list,
+            filter: Filter::default(),
+            ctx: PickCtx { set, replace },
+        });
     }
 
     fn new_set(&mut self) {
         if self.cfg_error.is_some() {
-            self.toast(ToastKind::Warn, "config.toml inválido: corrígelo antes de crear sets");
+            self.toast(
+                ToastKind::Warn,
+                "config.toml inválido: corrígelo antes de crear sets",
+            );
             return;
         }
         let n = self.cfg.sets.len() + 1;
-        self.cfg.sets.push(SessionSet { name: format!("Set {n}"), ..Default::default() });
+        self.cfg.sets.push(SessionSet {
+            name: format!("Set {n}"),
+            ..Default::default()
+        });
         let i = self.cfg.sets.len() - 1;
         self.save_config();
         self.home.focus = Panel::Sets;
         let keys = self.panel_keys(Panel::Sets, "");
         self.home.sets.select(i, &keys);
-        self.push(Screen::SetEditor { set: i, row: 0, name: TextInput::new(&self.cfg.sets[i].name) });
+        self.push(Screen::SetEditor {
+            set: i,
+            row: 0,
+            name: TextInput::new(&self.cfg.sets[i].name),
+        });
     }
 
     fn edit_entry(&mut self, set: usize, i: usize) {
         let e = self.cfg.sets[set].entries[i].clone();
-        let repo_name = self.catalog.repo_for_path(&paths::expand(&e.repo)).map(|r| r.name.clone()).unwrap_or_else(|| folder_name(&e.repo));
+        let repo_name = self
+            .catalog
+            .repo_for_path(&paths::expand(&e.repo))
+            .map(|r| r.name.clone())
+            .unwrap_or_else(|| folder_name(&e.repo));
         let harness = self.entry_harness(&e);
         let default_title = default_entry_title(&repo_name, &e.session, harness, &self.catalog);
-        let ctx = PickCtx { set, replace: Some(i) };
-        let modal = self.build_entry_modal(ctx, e.repo.clone(), e.cwd.clone(), e.session.clone(), harness, default_title, Some(&e));
+        let ctx = PickCtx {
+            set,
+            replace: Some(i),
+        };
+        let modal = self.build_entry_modal(
+            ctx,
+            e.repo.clone(),
+            e.cwd.clone(),
+            e.session.clone(),
+            harness,
+            default_title,
+            Some(&e),
+        );
         self.open_modal(Modal::Options(modal));
     }
 
     /// Tras elegir sesión para un set: abre el modal de la entrada.
     fn entry_options(&mut self, ctx: PickCtx, repo_key: &str, row: SessRow) {
-        let Some(repo) = self.catalog.repo(repo_key) else { return };
+        let Some(repo) = self.catalog.repo(repo_key) else {
+            return;
+        };
         let repo_root = repo.root.to_string_lossy().into_owned();
         let repo_name = repo.name.clone();
         // Nueva y «última» usan el agente elegido con ⇥ (se puede cambiar en el modal).
@@ -1508,12 +2085,14 @@ impl App {
             SessRow::Latest => (SessionRef::Latest, None, self.new_session_harness()),
             SessRow::Session(i) => {
                 let s = &self.catalog.sessions[i];
-                let cwd = (paths::key(&s.launch_cwd) != repo.key).then(|| s.launch_cwd.to_string_lossy().into_owned());
+                let cwd = (paths::key(&s.launch_cwd) != repo.key)
+                    .then(|| s.launch_cwd.to_string_lossy().into_owned());
                 (SessionRef::Id(s.meta.id.clone()), cwd, s.meta.harness)
             }
         };
         let default_title = default_entry_title(&repo_name, &session, harness, &self.catalog);
-        let modal = self.build_entry_modal(ctx, repo_root, cwd, session, harness, default_title, None);
+        let modal =
+            self.build_entry_modal(ctx, repo_root, cwd, session, harness, default_title, None);
         self.open_modal(Modal::Options(modal));
     }
 
@@ -1532,27 +2111,62 @@ impl App {
         // Una entrada «Nueva sesión» sin modelo o permisos propios sigue a los
         // predeterminados del agente: el modal los enseña como valor inicial.
         let defaults = (session == SessionRef::New).then(|| self.cfg.harness_defaults(harness));
-        let shown = defaults.as_ref().map_or_else(|| o.clone(), |d| with_defaults(o.clone(), d));
-        let mut fields = vec![Field::text(FieldId::Title, "Título", existing.and_then(|e| e.title.as_deref()).unwrap_or(""), &default_title)];
+        let shown = defaults
+            .as_ref()
+            .map_or_else(|| o.clone(), |d| with_defaults(o.clone(), d));
+        let mut fields = vec![Field::text(
+            FieldId::Title,
+            "Título",
+            existing.and_then(|e| e.title.as_deref()).unwrap_or(""),
+            &default_title,
+        )];
         if cfg!(windows) {
             fields.push(shell_field(o.shell.unwrap_or(self.default_shell())));
         }
         // El agente se elige para sesiones nuevas y «última»; una sesión concreta ya tiene el suyo.
         if !matches!(session, SessionRef::Id(_))
-            && let Some(f) = self.harness_field(harness) {
-                fields.push(f);
-            }
-        fields.extend(harness_fields(harness, session != SessionRef::New, &shown, defaults.as_ref()));
-        fields.push(color_field(&existing.and_then(|e| e.tab_color.clone()).unwrap_or_else(|| self.tab_color(harness))));
+            && let Some(f) = self.harness_field(harness)
+        {
+            fields.push(f);
+        }
+        fields.extend(harness_fields(
+            harness,
+            session != SessionRef::New,
+            &shown,
+            defaults.as_ref(),
+        ));
+        fields.push(color_field(
+            &existing
+                .and_then(|e| e.tab_color.clone())
+                .unwrap_or_else(|| self.tab_color(harness)),
+        ));
         let what = match &session {
             SessionRef::New => "Nueva sesión".to_string(),
             SessionRef::Latest => "Última sesión (al abrir)".to_string(),
-            SessionRef::Id(id) => self.catalog.session(id).map(|s| s.meta.title().to_string()).unwrap_or_else(|| id.clone()),
+            SessionRef::Id(id) => self
+                .catalog
+                .session(id)
+                .map(|s| s.meta.title().to_string())
+                .unwrap_or_else(|| id.clone()),
         };
         OptionsModal {
-            heading: format!("{} · {}", if ctx.replace.is_some() { "Editar entrada" } else { "Añadir al set" }, util::truncate(&what, 36)),
+            heading: format!(
+                "{} · {}",
+                if ctx.replace.is_some() {
+                    "Editar entrada"
+                } else {
+                    "Añadir al set"
+                },
+                util::truncate(&what, 36)
+            ),
             sub: paths::display(Path::new(cwd.as_deref().unwrap_or(&repo))),
-            purpose: OptPurpose::Entry { ctx, repo, cwd, session, own: o },
+            purpose: OptPurpose::Entry {
+                ctx,
+                repo,
+                cwd,
+                session,
+                own: o,
+            },
             fields,
             focus: 0,
             harness,
@@ -1568,7 +2182,10 @@ impl App {
             all.push(current);
             all.sort();
         }
-        let opts = all.iter().map(|h| (h.id().to_string(), h.label().to_string())).collect();
+        let opts = all
+            .iter()
+            .map(|h| (h.id().to_string(), h.label().to_string()))
+            .collect();
         (all.len() > 1).then(|| Field::cycle(FieldId::Harness, "Agente", opts, current.id()))
     }
 
@@ -1587,8 +2204,11 @@ impl App {
             }
         };
         let old: Vec<Field> = std::mem::take(&mut m.fields);
-        let typed: HashMap<FieldId, String> =
-            old.iter().filter(|f| matches!(f.id, FieldId::Name | FieldId::Worktree)).map(|f| (f.id, f.value())).collect();
+        let typed: HashMap<FieldId, String> = old
+            .iter()
+            .filter(|f| matches!(f.id, FieldId::Name | FieldId::Worktree))
+            .map(|f| (f.id, f.value()))
+            .collect();
         // Modelo y permisos empiezan en los predeterminados del agente nuevo.
         if m.defaults.is_some() {
             m.defaults = Some(self.cfg.harness_defaults(h));
@@ -1607,7 +2227,11 @@ impl App {
             }
             let is_agent = f.id == FieldId::Harness;
             // El color sigue al harness mientras no se haya elegido otro.
-            let f = if f.id == FieldId::Color && f.value().eq_ignore_ascii_case(&old_color) { color_field(&self.tab_color(h)) } else { f };
+            let f = if f.id == FieldId::Color && f.value().eq_ignore_ascii_case(&old_color) {
+                color_field(&self.tab_color(h))
+            } else {
+                f
+            };
             m.fields.push(f);
             if is_agent && let Some(fresh) = fresh.take() {
                 m.fields.extend(fresh);
@@ -1615,13 +2239,25 @@ impl App {
         }
         // El título por defecto de una entrada nombra al agente: también cambia.
         if let OptPurpose::Entry { repo, session, .. } = &m.purpose {
-            let repo_name = self.catalog.repo_for_path(&paths::expand(repo)).map(|r| r.name.clone()).unwrap_or_else(|| folder_name(repo));
+            let repo_name = self
+                .catalog
+                .repo_for_path(&paths::expand(repo))
+                .map(|r| r.name.clone())
+                .unwrap_or_else(|| folder_name(repo));
             let default_title = default_entry_title(&repo_name, session, h, &self.catalog);
-            if let Some(Field { kind: FieldKind::Text { placeholder, .. }, .. }) = m.fields.iter_mut().find(|f| f.id == FieldId::Title) {
+            if let Some(Field {
+                kind: FieldKind::Text { placeholder, .. },
+                ..
+            }) = m.fields.iter_mut().find(|f| f.id == FieldId::Title)
+            {
                 *placeholder = default_title;
             }
         }
-        m.focus = m.fields.iter().position(|f| f.id == FieldId::Harness).unwrap_or(0);
+        m.focus = m
+            .fields
+            .iter()
+            .position(|f| f.id == FieldId::Harness)
+            .unwrap_or(0);
     }
 
     fn launch_fields(&self, harness: Harness, existing: bool) -> Vec<Field> {
@@ -1652,20 +2288,28 @@ impl App {
             f.push(shell_field(g.default_shell));
         }
         // El agente solo se elige al crear: una sesión existente ya tiene el suyo.
-        if !existing
-            && let Some(a) = self.harness_field(harness) {
-                f.push(a);
-            }
+        if !existing && let Some(a) = self.harness_field(harness) {
+            f.push(a);
+        }
         // Una sesión nueva empieza con los predeterminados del agente; al
         // reanudar, en blanco: la sesión sigue con lo suyo.
         let defaults = (!existing).then(|| self.cfg.harness_defaults(harness));
-        f.extend(harness_fields(harness, existing, &defaults.clone().unwrap_or_default(), defaults.as_ref()));
+        f.extend(harness_fields(
+            harness,
+            existing,
+            &defaults.clone().unwrap_or_default(),
+            defaults.as_ref(),
+        ));
         f
     }
 
     fn options_for_session(&mut self, i: usize) {
         let s = &self.catalog.sessions[i];
-        let label = self.catalog.repo(&s.repo_key).map(|r| r.name.clone()).unwrap_or_default();
+        let label = self
+            .catalog
+            .repo(&s.repo_key)
+            .map(|r| r.name.clone())
+            .unwrap_or_default();
         let harness = s.meta.harness;
         let modal = OptionsModal {
             heading: format!("Abrir · {}", util::truncate(s.meta.title(), 40)),
@@ -1686,7 +2330,9 @@ impl App {
     }
 
     fn options_for_new(&mut self, repo_key: &str) {
-        let Some(r) = self.catalog.repo(repo_key) else { return };
+        let Some(r) = self.catalog.repo(repo_key) else {
+            return;
+        };
         let harness = self.new_session_harness();
         let modal = OptionsModal {
             heading: format!("Nueva sesión · {}", util::truncate(&r.name, 40)),
@@ -1716,6 +2362,7 @@ impl App {
             Modal::Confirm(m) => self.confirm_key(m, key),
             Modal::Usage(m) => self.limits_panel_key(m, key),
             Modal::Handoff(m) => self.handoff_key(m, key),
+            Modal::BranchPicker(m) => self.branch_picker_key(m, key),
         }
     }
 
@@ -1729,19 +2376,26 @@ impl App {
                 return;
             }
             // Con Ctrl: las letras sueltas van al campo de texto (dec §8).
-            KeyCode::Char('s') if key.modifiers.contains(KeyModifiers::CONTROL) => self.save_defaults(&mut m),
+            KeyCode::Char('s') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.save_defaults(&mut m)
+            }
             KeyCode::Up | KeyCode::BackTab => m.focus = (m.focus + n - 1) % n,
             KeyCode::Down | KeyCode::Tab => m.focus = (m.focus + 1) % n,
             KeyCode::Left | KeyCode::Right | KeyCode::Char(' ') if !is_text => {
                 if let FieldKind::Cycle { opts, idx } = &mut m.fields[m.focus].kind {
                     let len = opts.len();
-                    *idx = if key.code == KeyCode::Left { (*idx + len - 1) % len } else { (*idx + 1) % len };
+                    *idx = if key.code == KeyCode::Left {
+                        (*idx + len - 1) % len
+                    } else {
+                        (*idx + 1) % len
+                    };
                 }
                 // Otro agente: otros modelos, permisos y opciones.
                 if m.fields[m.focus].id == FieldId::Harness
-                    && let Some(h) = Harness::parse(&m.fields[m.focus].value()) {
-                        self.set_modal_harness(&mut m, h);
-                    }
+                    && let Some(h) = Harness::parse(&m.fields[m.focus].value())
+                {
+                    self.set_modal_harness(&mut m, h);
+                }
             }
             _ => {
                 if let FieldKind::Text { input, .. } = &mut m.fields[m.focus].kind {
@@ -1759,11 +2413,17 @@ impl App {
     /// en blanco y guardar los borraría sin querer.
     fn save_defaults(&mut self, m: &mut OptionsModal) {
         if m.defaults.is_none() {
-            self.toast(ToastKind::Info, "Los predeterminados se guardan desde las opciones de una sesión nueva");
+            self.toast(
+                ToastKind::Info,
+                "Los predeterminados se guardan desde las opciones de una sesión nueva",
+            );
             return;
         }
         if self.cfg_error.is_some() {
-            self.toast(ToastKind::Warn, "config.toml inválido: no se guardan cambios hasta corregirlo");
+            self.toast(
+                ToastKind::Warn,
+                "config.toml inválido: no se guardan cambios hasta corregirlo",
+            );
             return;
         }
         let h = m.harness;
@@ -1793,13 +2453,22 @@ impl App {
             parts.push(format!("modelo {model}"));
         }
         if let Some(p) = &d.permission_mode {
-            let label = h.info().permissions.iter().find(|x| x.value == p).map_or(p.as_str(), |x| x.label);
+            let label = h
+                .info()
+                .permissions
+                .iter()
+                .find(|x| x.value == p)
+                .map_or(p.as_str(), |x| x.label);
             parts.push(format!("permisos {label}"));
         }
         let text = if parts.is_empty() {
             format!("Predeterminados de {} borrados", h.label())
         } else {
-            format!("Predeterminados de {} guardados ({})", h.label(), parts.join(" · "))
+            format!(
+                "Predeterminados de {} guardados ({})",
+                h.label(),
+                parts.join(" · ")
+            )
         };
         self.toast(ToastKind::Success, text);
         if let Some(t) = self.toasts.last_mut() {
@@ -1810,7 +2479,9 @@ impl App {
         for f in &mut m.fields {
             let fresh = match f.id {
                 FieldId::Model => model_field(h, &f.value(), d.model.as_deref()),
-                FieldId::Permission => permission_field(h, &f.value(), d.permission_mode.as_deref()),
+                FieldId::Permission => {
+                    permission_field(h, &f.value(), d.permission_mode.as_deref())
+                }
                 _ => None,
             };
             if let Some(fresh) = fresh {
@@ -1824,11 +2495,20 @@ impl App {
         // Sin rellenar con los predeterminados: distingue la opción en blanco.
         let raw = m.options();
         let target = m.target();
-        let entry_title = m.field(FieldId::Title).map(Field::value).filter(|t| !t.is_empty());
+        let entry_title = m
+            .field(FieldId::Title)
+            .map(Field::value)
+            .filter(|t| !t.is_empty());
         let entry_color = m.field(FieldId::Color).map(Field::value);
         let harness = m.harness;
         match m.purpose {
-            OptPurpose::Launch { cwd, label, title, existing, file } => {
+            OptPurpose::Launch {
+                cwd,
+                label,
+                title,
+                existing,
+                file,
+            } => {
                 let mode = match existing {
                     Some(id) if opts.fork => Mode::Fork(id),
                     Some(id) => Mode::Resume(id),
@@ -1851,21 +2531,37 @@ impl App {
                     tab_color: Some(self.tab_color(harness)),
                     fixed_title: false,
                     mode,
-                    opts: LaunchOptions { shell: None, ..opts },
+                    opts: LaunchOptions {
+                        shell: None,
+                        ..opts
+                    },
                     first_prompt: None,
                 };
                 self.request(LaunchRequest {
                     label: planned.title.clone(),
-                    placement: if target == Target::Window { Placement::NewWindow } else { Placement::NewTab },
+                    placement: if target == Target::Window {
+                        Placement::NewWindow
+                    } else {
+                        Placement::NewTab
+                    },
                     here: target == Target::Here,
                     items: vec![planned],
                 });
             }
-            OptPurpose::Entry { ctx, repo, cwd, session, own } => {
+            OptPurpose::Entry {
+                ctx,
+                repo,
+                cwd,
+                session,
+                own,
+            } => {
                 let title = entry_title;
                 // El color por defecto del harness no se guarda: sigue a la config.
-                let color = entry_color.filter(|c| !c.eq_ignore_ascii_case(&self.tab_color(harness)));
+                let color =
+                    entry_color.filter(|c| !c.eq_ignore_ascii_case(&self.tab_color(harness)));
                 let mut options = opts;
+                // Conserva configuraciones anteriores sin volver a pedir un nombre libre.
+                options.worktree = own.worktree.clone();
                 if options.shell == Some(self.default_shell()) {
                     options.shell = None;
                 }
@@ -1874,32 +2570,76 @@ impl App {
                 // guarda y la entrada lo sigue si cambia. Si la entrada ya tenía ese
                 // valor escrito, se queda fijado aunque coincida (dec §1).
                 if let Some(d) = &m.defaults {
-                    let written = |v: &Option<String>| v.as_deref().is_some_and(|s| !s.trim().is_empty());
+                    let written =
+                        |v: &Option<String>| v.as_deref().is_some_and(|s| !s.trim().is_empty());
                     if raw.model.is_none() || (!written(&own.model) && options.model == d.model) {
                         options.model = None;
                     }
-                    if raw.permission_mode.is_none() || (!written(&own.permission_mode) && options.permission_mode == d.permission_mode) {
+                    if raw.permission_mode.is_none()
+                        || (!written(&own.permission_mode)
+                            && options.permission_mode == d.permission_mode)
+                    {
                         options.permission_mode = None;
                     }
                 }
-                let entry = SetEntry { repo, cwd, session, harness, title, tab_color: color, options };
-                let Some(set) = self.cfg.sets.get_mut(ctx.set) else { return };
+                let branch = ctx
+                    .replace
+                    .and_then(|i| self.cfg.sets.get(ctx.set)?.entries.get(i)?.branch.clone())
+                    .or_else(|| match &session {
+                        SessionRef::Id(id) => {
+                            let branch = self.catalog.session(id)?.meta.git_branch.clone()?;
+                            crate::git::local_branches(&paths::expand(&repo))
+                                .ok()?
+                                .contains(&branch)
+                                .then_some(branch)
+                        }
+                        _ => None,
+                    });
+                let entry = SetEntry {
+                    repo,
+                    cwd,
+                    branch,
+                    session,
+                    harness,
+                    title,
+                    tab_color: color,
+                    options,
+                };
+                let Some(set) = self.cfg.sets.get_mut(ctx.set) else {
+                    return;
+                };
                 match ctx.replace {
                     Some(i) if i < set.entries.len() => set.entries[i] = entry,
                     _ => set.entries.push(entry),
                 }
                 let saved = self.save_config();
                 // Volver al editor del set.
-                while matches!(self.stack.last(), Some(Screen::Repo { pick: Some(_), .. }) | Some(Screen::PickRepo { .. })) {
+                while matches!(
+                    self.stack.last(),
+                    Some(Screen::Repo { pick: Some(_), .. }) | Some(Screen::PickRepo { .. })
+                ) {
                     self.stack.pop();
                 }
                 self.pop();
+                let n = self.cfg.sets[ctx.set].entries.len();
+                let entry = ctx.replace.unwrap_or(n.saturating_sub(1));
+                let entry_row = self
+                    .editor_rows(ctx.set)
+                    .iter()
+                    .position(|r| *r == EdRow::Entry(entry))
+                    .unwrap_or(0);
                 if let Some(Screen::SetEditor { row, .. }) = self.stack.last_mut() {
-                    let n = self.cfg.sets[ctx.set].entries.len();
-                    *row = 3 + ctx.replace.unwrap_or(n.saturating_sub(1));
+                    *row = entry_row;
                 }
                 if saved {
-                    self.toast(ToastKind::Success, if ctx.replace.is_some() { "Entrada actualizada" } else { "Sesión añadida al set" });
+                    self.toast(
+                        ToastKind::Success,
+                        if ctx.replace.is_some() {
+                            "Entrada actualizada"
+                        } else {
+                            "Sesión añadida al set"
+                        },
+                    );
                 }
             }
         }
@@ -1909,7 +2649,11 @@ impl App {
         let choices = m.choices();
         let choice = match key.code {
             // Como en la confirmación: una letra con Ctrl o Alt no elige nada.
-            KeyCode::Char(_) if key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) => {
+            KeyCode::Char(_)
+                if key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
                 self.modal = Some(Modal::Guard(m));
                 return;
             }
@@ -1952,7 +2696,10 @@ impl App {
                 };
                 match id.and_then(|id| self.catalog.by_id.get(id).copied()) {
                     Some(i) => self.open_handoff(i),
-                    None => self.toast(ToastKind::Error, "Esa sesión no está en el catálogo: no se puede exportar"),
+                    None => self.toast(
+                        ToastKind::Error,
+                        "Esa sesión no está en el catálogo: no se puede exportar",
+                    ),
                 }
             }
             GuardChoice::Cancel => {}
@@ -1963,7 +2710,11 @@ impl App {
         let yes = match key.code {
             // Una letra con Ctrl o Alt no es una respuesta (§6.1): Ctrl+S es
             // «guardar» en el modal de opciones y no debe borrar ni activar nada.
-            KeyCode::Char(_) if key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) => {
+            KeyCode::Char(_)
+                if key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
                 self.modal = Some(Modal::Confirm(m));
                 return;
             }
@@ -1990,10 +2741,19 @@ impl App {
                     self.toast(ToastKind::Success, format!("Set «{name}» borrado"));
                 }
                 // Cierra editores que apunten a índices desplazados.
-                self.stack.retain(|s| !matches!(s, Screen::SetEditor { .. } | Screen::PickRepo { .. } | Screen::Repo { pick: Some(_), .. }));
+                self.stack.retain(|s| {
+                    !matches!(
+                        s,
+                        Screen::SetEditor { .. }
+                            | Screen::PickRepo { .. }
+                            | Screen::Repo { pick: Some(_), .. }
+                    )
+                });
                 self.sync_lists();
             }
-            ConfirmAction::RemoveEntry(s, i) if s < self.cfg.sets.len() && i < self.cfg.sets[s].entries.len() => {
+            ConfirmAction::RemoveEntry(s, i)
+                if s < self.cfg.sets.len() && i < self.cfg.sets[s].entries.len() =>
+            {
                 self.cfg.sets[s].entries.remove(i);
                 self.save_config();
             }
@@ -2006,7 +2766,11 @@ impl App {
 
     pub(crate) fn planned_for_session(&self, i: usize, opts: LaunchOptions) -> Planned {
         let s = &self.catalog.sessions[i];
-        let label = self.catalog.repo(&s.repo_key).map(|r| r.name.clone()).unwrap_or_default();
+        let label = self
+            .catalog
+            .repo(&s.repo_key)
+            .map(|r| r.name.clone())
+            .unwrap_or_default();
         let harness = s.meta.harness;
         Planned {
             cwd: s.launch_cwd.clone(),
@@ -2017,7 +2781,11 @@ impl App {
             shell: opts.shell.unwrap_or(self.default_shell()),
             tab_color: Some(self.tab_color(harness)),
             fixed_title: false,
-            mode: if opts.fork && harness.info().fork { Mode::Fork(s.meta.id.clone()) } else { Mode::Resume(s.meta.id.clone()) },
+            mode: if opts.fork && harness.info().fork {
+                Mode::Fork(s.meta.id.clone())
+            } else {
+                Mode::Resume(s.meta.id.clone())
+            },
             opts,
             first_prompt: None,
         }
@@ -2034,18 +2802,31 @@ impl App {
     pub fn launch_session(&mut self, i: usize) {
         let s = &self.catalog.sessions[i];
         if !s.cwd_exists {
-            self.toast(ToastKind::Error, format!("La carpeta {} ya no existe", paths::display(&s.launch_cwd)));
+            self.toast(
+                ToastKind::Error,
+                format!("La carpeta {} ya no existe", paths::display(&s.launch_cwd)),
+            );
             return;
         }
         let p = self.planned_for_session(i, LaunchOptions::default());
         let (placement, here) = self.single_placement();
-        self.request(LaunchRequest { label: p.title.clone(), items: vec![p], placement, here });
+        self.request(LaunchRequest {
+            label: p.title.clone(),
+            items: vec![p],
+            placement,
+            here,
+        });
     }
 
     pub fn launch_new(&mut self, repo_key: &str) {
-        let Some(r) = self.catalog.repo(repo_key) else { return };
+        let Some(r) = self.catalog.repo(repo_key) else {
+            return;
+        };
         if !r.exists {
-            self.toast(ToastKind::Error, format!("La carpeta {} ya no existe", paths::display(&r.root)));
+            self.toast(
+                ToastKind::Error,
+                format!("La carpeta {} ya no existe", paths::display(&r.root)),
+            );
             return;
         }
         let harness = self.new_session_harness();
@@ -2064,20 +2845,50 @@ impl App {
             first_prompt: None,
         };
         let (placement, here) = self.single_placement();
-        self.request(LaunchRequest { label: p.title.clone(), items: vec![p], placement, here });
+        self.request(LaunchRequest {
+            label: p.title.clone(),
+            items: vec![p],
+            placement,
+            here,
+        });
     }
 
     pub fn launch_set(&mut self, set: usize) {
-        let Some(s) = self.cfg.sets.get(set).cloned() else { return };
+        let Some(s) = self.cfg.sets.get(set).cloned() else {
+            return;
+        };
         if s.entries.is_empty() {
-            self.toast(ToastKind::Warn, format!("El set «{}» no tiene sesiones: añade con a", s.name));
+            self.toast(
+                ToastKind::Warn,
+                format!("El set «{}» no tiene sesiones: añade con a", s.name),
+            );
             return;
         }
         let mut items = Vec::new();
         let mut skipped = Vec::new();
         for e in &s.entries {
-            let dir = e.launch_dir();
-            let repo_name = self.catalog.repo_for_path(&dir).map(|r| r.name.clone()).unwrap_or_else(|| folder_name(&e.repo));
+            let dir = if let Some(branch) = &e.branch {
+                let repo_root = paths::expand(&e.repo);
+                let configured_dir = e.launch_dir();
+                let subdir = configured_dir
+                    .strip_prefix(&repo_root)
+                    .ok()
+                    .map(Path::to_path_buf);
+                match crate::git::ensure_branch_worktree(&repo_root, branch) {
+                    Ok(root) => subdir.map_or(root.clone(), |sub| root.join(sub)),
+                    Err(err) => {
+                        skipped.push(format!("{} · rama {branch} ({err})", folder_name(&e.repo)));
+                        continue;
+                    }
+                }
+            } else {
+                e.launch_dir()
+            };
+            let repo_name = self
+                .catalog
+                .repo_for_path(&dir)
+                .map(|r| r.name.clone())
+                .unwrap_or_else(|| folder_name(&e.repo));
             if !dir.is_dir() {
                 skipped.push(format!("{repo_name} (carpeta no existe)"));
                 continue;
@@ -2088,9 +2899,27 @@ impl App {
                 // La más reciente de ese harness en la carpeta; si no hay, una nueva.
                 SessionRef::Latest => {
                     let k = paths::key(&dir);
-                    self.catalog.sessions.iter().find(|x| x.meta.harness == e.harness && paths::key(&x.launch_cwd) == k)
+                    self.catalog
+                        .sessions
+                        .iter()
+                        .find(|x| x.meta.harness == e.harness && paths::key(&x.launch_cwd) == k)
                 }
                 SessionRef::Id(id) => match self.catalog.session(id) {
+                    Some(x)
+                        if e.branch.as_deref().is_some_and(|branch| {
+                            let current = x
+                                .meta
+                                .git_branch
+                                .clone()
+                                .or_else(|| crate::git::current_branch(&x.launch_cwd));
+                            current.as_deref() != Some(branch)
+                        }) =>
+                    {
+                        skipped.push(format!(
+                            "{repo_name} (la conversación pertenece a otra rama)"
+                        ));
+                        continue;
+                    }
                     Some(x) => Some(x),
                     None => {
                         let short: String = id.chars().take(8).collect();
@@ -2105,7 +2934,9 @@ impl App {
                 Some(x) => Mode::Resume(x.meta.id.clone()),
                 None => Mode::New,
             };
-            let title = e.title.clone().unwrap_or_else(|| default_entry_title(&repo_name, &e.session, harness, &self.catalog));
+            let title = e.title.clone().unwrap_or_else(|| {
+                default_entry_title(&repo_name, &e.session, harness, &self.catalog)
+            });
             // Lo que la entrada deja en blanco sigue al predeterminado del
             // agente, pero solo si la sesión es nueva: la que se retoma sigue
             // con lo suyo (también una «última» que encuentra sesión).
@@ -2113,6 +2944,12 @@ impl App {
                 Mode::New => with_defaults(e.options.clone(), &self.cfg.harness_defaults(harness)),
                 _ => e.options.clone(),
             };
+            let mut opts = opts;
+            if e.branch.is_some() {
+                // La rama seleccionada ya tiene su propio git worktree; evita
+                // que un flag antiguo del arnés cree un segundo worktree aparte.
+                opts.worktree = None;
+            }
             items.push(Planned {
                 cwd: dir,
                 label: repo_name,
@@ -2121,7 +2958,11 @@ impl App {
                 fixed_title: e.title.is_some(),
                 title,
                 shell: e.options.shell.unwrap_or(self.default_shell()),
-                tab_color: Some(e.tab_color.clone().unwrap_or_else(|| self.tab_color(harness))),
+                tab_color: Some(
+                    e.tab_color
+                        .clone()
+                        .unwrap_or_else(|| self.tab_color(harness)),
+                ),
                 mode,
                 opts,
                 first_prompt: None,
@@ -2133,7 +2974,12 @@ impl App {
         if items.is_empty() {
             return;
         }
-        self.request(LaunchRequest { label: s.name.clone(), items, placement: Placement::Set(s.layout, s.window), here: false });
+        self.request(LaunchRequest {
+            label: s.name.clone(),
+            items,
+            placement: Placement::Set(s.layout, s.window, s.pane_arrangement, s.pane_main_size),
+            here: false,
+        });
     }
 
     /// Revisa conflictos (sesión ya abierta) y lanza o abre la guarda.
@@ -2158,31 +3004,58 @@ impl App {
                 let detail = if l.external {
                     // Vista por su proceso: no hay superficie, y «inactiva» solo
                     // diría que el agente guardó el turno entero.
-                    format!("abierta fuera de claunch · pid {}{} · desde {since}", l.pid, if l.is_busy() { " · trabajando" } else { "" })
+                    format!(
+                        "abierta fuera de claunch · pid {}{} · desde {since}",
+                        l.pid,
+                        if l.is_busy() { " · trabajando" } else { "" }
+                    )
                 } else {
-                    format!("abierta en {} · pid {}{state} · desde {since}", if surface.is_empty() { "otra superficie" } else { surface }, l.pid)
+                    format!(
+                        "abierta en {} · pid {}{state} · desde {since}",
+                        if surface.is_empty() {
+                            "otra superficie"
+                        } else {
+                            surface
+                        },
+                        l.pid
+                    )
                 };
-                conflicts.push(Conflict { item: i, title: p.title.clone(), detail });
+                conflicts.push(Conflict {
+                    item: i,
+                    title: p.title.clone(),
+                    detail,
+                });
             } else if let Some(s) = self.catalog.session(id)
-                && now - s.meta.mtime_ms < RECENT_ACTIVITY_MS {
-                    conflicts.push(Conflict {
-                        item: i,
-                        title: p.title.clone(),
-                        detail: format!("con actividad {} (puede seguir abierta)", util::relative_time(s.meta.mtime_ms, now)),
-                    });
-                }
+                && now - s.meta.mtime_ms < RECENT_ACTIVITY_MS
+            {
+                conflicts.push(Conflict {
+                    item: i,
+                    title: p.title.clone(),
+                    detail: format!(
+                        "con actividad {} (puede seguir abierta)",
+                        util::relative_time(s.meta.mtime_ms, now)
+                    ),
+                });
+            }
         }
         if conflicts.is_empty() {
             self.execute(req);
         } else {
             // El fork solo se ofrece si todos los harness en conflicto saben bifurcar.
-            let can_fork = conflicts.iter().all(|c| req.items[c.item].harness.info().fork);
-            self.open_modal(Modal::Guard(GuardModal { request: req, conflicts, choice: 0, can_fork }));
+            let can_fork = conflicts
+                .iter()
+                .all(|c| req.items[c.item].harness.info().fork);
+            self.open_modal(Modal::Guard(GuardModal {
+                request: req,
+                conflicts,
+                choice: 0,
+                can_fork,
+            }));
         }
     }
 
     pub(crate) fn execute(&mut self, req: LaunchRequest) {
-        let items: Vec<LaunchItem> = req
+        let mut items: Vec<LaunchItem> = req
             .items
             .iter()
             .map(|p| {
@@ -2196,19 +3069,28 @@ impl App {
                     harness: p.harness,
                     args,
                     title: p.title.clone(),
+                    set_name: if matches!(req.placement, Placement::Set(..)) {
+                        Some(req.label.clone())
+                    } else {
+                        None
+                    },
                     label: p.label.clone(),
                     shell: p.shell,
                     tab_color: p.tab_color.clone(),
                     fixed_title: p.fixed_title,
                     session_id,
                     first_prompt: p.first_prompt.is_some(),
+                    coordination: None,
                 }
             })
             .collect();
         if let Some(log) = &mut self.dry_run {
             log.push((items, req.placement, req.here));
             if self.demo {
-                self.toast(ToastKind::Info, format!("Modo demo: aquí se abriría {}", req.label));
+                self.toast(
+                    ToastKind::Info,
+                    format!("Modo demo: aquí se abriría {}", req.label),
+                );
             }
             return;
         }
@@ -2232,20 +3114,67 @@ impl App {
             self.run_here = items.into_iter().next();
             return;
         }
+        let coordination_run = if matches!(req.placement, Placement::Set(..)) {
+            // Una conversación elegida para continuar debe coordinar el set;
+            // si todas son nuevas, el primer miembro creado queda de principal.
+            let lead_index = req
+                .items
+                .iter()
+                .position(|planned| matches!(&planned.mode, Mode::Resume(_) | Mode::Fork(_)))
+                .unwrap_or(0);
+            let members: Vec<_> = items
+                .iter()
+                .enumerate()
+                .map(|(i, item)| crate::coordination::MemberInput {
+                    name: item.title.clone(),
+                    harness: item.harness,
+                    repo: item.cwd.clone(),
+                    session_id: item.session_id.clone(),
+                    lead: i == lead_index,
+                })
+                .collect();
+            match crate::coordination::Store::start_run(&req.label, &members) {
+                Ok(run) => {
+                    for (item, identity) in items.iter_mut().zip(run.identities) {
+                        item.coordination = Some(identity);
+                    }
+                    Some(run.run_id)
+                }
+                Err(e) => {
+                    self.toast(
+                        ToastKind::Error,
+                        format!("No se pudo iniciar la coordinación: {e:#}"),
+                    );
+                    return;
+                }
+            }
+        } else {
+            None
+        };
         match env.launch(&items, req.placement) {
             Ok(tokens) => {
                 self.record_handoffs(&req, &items);
                 let n = tokens.len();
                 self.batches.push(Batch {
                     label: req.label.clone(),
+                    coordination_run,
                     tokens: tokens.into_iter().map(|(t, _)| t).collect(),
                     confirmed: 0,
                     born: Instant::now(),
                 });
-                let what = if n == 1 { "Abriendo".to_string() } else { format!("Abriendo {n} sesiones de") };
+                let what = if n == 1 {
+                    "Abriendo".to_string()
+                } else {
+                    format!("Abriendo {n} sesiones de")
+                };
                 self.toast(ToastKind::Info, format!("{what} {}…", req.label));
             }
-            Err(e) => self.toast(ToastKind::Error, format!("No se pudo abrir: {e:#}")),
+            Err(e) => {
+                if let Some(run_id) = coordination_run {
+                    crate::coordination::Store::finish_run(&run_id, "failed");
+                }
+                self.toast(ToastKind::Error, format!("No se pudo abrir: {e:#}"));
+            }
         }
     }
 
@@ -2259,7 +3188,11 @@ impl App {
             return;
         }
         let (x, y) = (ev.column, ev.row);
-        let Some(hit) = self.hits.iter().find(|h| x >= h.rect.x && x < h.rect.right() && y >= h.rect.y && y < h.rect.bottom()).cloned()
+        let Some(hit) = self
+            .hits
+            .iter()
+            .find(|h| x >= h.rect.x && x < h.rect.right() && y >= h.rect.y && y < h.rect.bottom())
+            .cloned()
         else {
             return;
         };
@@ -2308,12 +3241,23 @@ impl App {
             _ => {
                 let mut stack = std::mem::take(&mut self.stack);
                 match stack.last_mut() {
-                    Some(Screen::Repo { key, list: l, filter, pick }) => {
+                    Some(Screen::Repo {
+                        key,
+                        list: l,
+                        filter,
+                        pick,
+                    }) => {
                         let rows = self.session_rows(key, filter.text(), pick.is_some());
                         l.select(idx, &self.sess_keys(&rows));
                     }
-                    Some(Screen::PickRepo { list: l, filter, .. }) => {
-                        let keys: Vec<String> = self.repo_rows(filter.text()).into_iter().map(|i| self.catalog.repos[i].key.clone()).collect();
+                    Some(Screen::PickRepo {
+                        list: l, filter, ..
+                    }) => {
+                        let keys: Vec<String> = self
+                            .repo_rows(filter.text())
+                            .into_iter()
+                            .map(|i| self.catalog.repos[i].key.clone())
+                            .collect();
                         l.select(idx, &keys);
                     }
                     Some(Screen::Map { window, .. }) => {
@@ -2322,7 +3266,9 @@ impl App {
                             self.stack = stack;
                             let g = self.graph(w);
                             stack = std::mem::take(&mut self.stack);
-                            if let (Some(node), Some(Screen::Map { sel, .. })) = (g.nodes.get(idx), stack.last_mut()) {
+                            if let (Some(node), Some(Screen::Map { sel, .. })) =
+                                (g.nodes.get(idx), stack.last_mut())
+                            {
                                 *sel = Some(node.key.clone());
                             }
                         }
@@ -2354,8 +3300,18 @@ impl App {
     /// ni lanza sesiones).
     pub fn apply_snapshot_script(&mut self, screen: &str) {
         self.read_only = true;
-        let first_repo = self.catalog.repos.iter().position(|r| r.sessions.len() > 2).unwrap_or(0);
-        let repo_key = self.catalog.repos.get(first_repo).map(|r| r.key.clone()).unwrap_or_default();
+        let first_repo = self
+            .catalog
+            .repos
+            .iter()
+            .position(|r| r.sessions.len() > 2)
+            .unwrap_or(0);
+        let repo_key = self
+            .catalog
+            .repos
+            .get(first_repo)
+            .map(|r| r.key.clone())
+            .unwrap_or_default();
         match screen {
             "recents" => self.home.focus = Panel::Recents,
             "sets" | "editor" | "editor-panes" | "editor-windows" => {
@@ -2369,14 +3325,24 @@ impl App {
                         .map(|(i, r)| SetEntry {
                             repo: r.root.to_string_lossy().into_owned(),
                             cwd: None,
-                            session: if i == 1 { SessionRef::New } else { SessionRef::Latest },
+                            branch: None,
+                            session: if i == 1 {
+                                SessionRef::New
+                            } else {
+                                SessionRef::Latest
+                            },
                             harness: Harness::Claude,
                             title: None,
                             tab_color: Some(super::theme::TAB_COLORS[i].0.into()),
                             options: LaunchOptions::default(),
                         })
                         .collect();
-                    self.cfg.sets.push(SessionSet { name: "Mi proyecto".into(), layout: SetLayout::Panes, entries, ..Default::default() });
+                    self.cfg.sets.push(SessionSet {
+                        name: "Mi proyecto".into(),
+                        layout: SetLayout::Panes,
+                        entries,
+                        ..Default::default()
+                    });
                 }
                 self.home.focus = Panel::Sets;
                 if screen.starts_with("editor") {
@@ -2385,12 +3351,22 @@ impl App {
                     } else if screen == "editor" {
                         self.cfg.sets[0].layout = SetLayout::Tabs;
                     }
-                    self.stack.push(Screen::SetEditor { set: 0, row: 3, name: TextInput::new(&self.cfg.sets[0].name) });
+                    self.stack.push(Screen::SetEditor {
+                        set: 0,
+                        row: 3,
+                        name: TextInput::new(&self.cfg.sets[0].name),
+                    });
                 }
             }
             "help" => self.modal = Some(Modal::Help),
-            "map" => self.stack.push(Screen::Map { sel: None, window: 1 }),
-            "map-week" => self.stack.push(Screen::Map { sel: None, window: 2 }),
+            "map" => self.stack.push(Screen::Map {
+                sel: None,
+                window: 1,
+            }),
+            "map-week" => self.stack.push(Screen::Map {
+                sel: None,
+                window: 2,
+            }),
             "bypass" => self.ask_bypass(),
             "limits" => self.open_limits_panel(),
             "handoff" => {
@@ -2404,7 +3380,10 @@ impl App {
                     list.idx = 1;
                     list.key = None;
                 }
-                let sess = self.catalog.repo(&repo_key).and_then(|r| r.sessions.first().copied());
+                let sess = self
+                    .catalog
+                    .repo(&repo_key)
+                    .and_then(|r| r.sessions.first().copied());
                 match (screen, sess) {
                     ("options", Some(i)) => self.options_for_session(i),
                     ("new", _) => self.options_for_new(&repo_key),
@@ -2413,8 +3392,18 @@ impl App {
                         let title = p.title.clone();
                         let can_fork = p.harness.info().fork;
                         self.modal = Some(Modal::Guard(GuardModal {
-                            request: LaunchRequest { label: title.clone(), items: vec![p], placement: Placement::NewTab, here: false },
-                            conflicts: vec![Conflict { item: 0, title, detail: "abierta en VS Code · pid 2372 · inactiva · desde hace 2 h".into() }],
+                            request: LaunchRequest {
+                                label: title.clone(),
+                                items: vec![p],
+                                placement: Placement::NewTab,
+                                here: false,
+                            },
+                            conflicts: vec![Conflict {
+                                item: 0,
+                                title,
+                                detail: "abierta en VS Code · pid 2372 · inactiva · desde hace 2 h"
+                                    .into(),
+                            }],
                             choice: 0,
                             can_fork,
                         }));
@@ -2442,14 +3431,25 @@ fn shell_field(current: Shell) -> Field {
         Shell::Powershell => "powershell",
         Shell::Cmd => "cmd",
     };
-    Field::cycle(FieldId::Shell, "Shell", Shell::ALL.iter().map(|s| (v(*s).to_string(), s.label().to_string())).collect(), v(current))
+    Field::cycle(
+        FieldId::Shell,
+        "Shell",
+        Shell::ALL
+            .iter()
+            .map(|s| (v(*s).to_string(), s.label().to_string()))
+            .collect(),
+        v(current),
+    )
 }
 
 fn mode_field(fork: bool) -> Field {
     Field::cycle(
         FieldId::Mode,
         "Modo",
-        vec![("resume".into(), "Reanudar".into()), ("fork".into(), "Fork".into())],
+        vec![
+            ("resume".into(), "Reanudar".into()),
+            ("fork".into(), "Fork".into()),
+        ],
         if fork { "fork" } else { "resume" },
     )
 }
@@ -2458,7 +3458,12 @@ fn mode_field(fork: bool) -> Field {
 /// y, para sesiones nuevas, nombre y worktree. Solo los que el harness admite.
 /// `o` trae los valores iniciales; `defaults`, los predeterminados de claunch
 /// cuando se aplican (sesión nueva), para rotular la opción en blanco.
-fn harness_fields(h: Harness, existing: bool, o: &LaunchOptions, defaults: Option<&LaunchOptions>) -> Vec<Field> {
+fn harness_fields(
+    h: Harness,
+    existing: bool,
+    o: &LaunchOptions,
+    defaults: Option<&LaunchOptions>,
+) -> Vec<Field> {
     let info = h.info();
     let mut f = Vec::new();
     if existing && info.fork {
@@ -2466,14 +3471,24 @@ fn harness_fields(h: Harness, existing: bool, o: &LaunchOptions, defaults: Optio
     }
     let default_model = defaults.and_then(|d| d.model.as_deref());
     let default_perm = defaults.and_then(|d| d.permission_mode.as_deref());
-    f.extend(model_field(h, o.model.as_deref().unwrap_or(""), default_model));
-    f.extend(permission_field(h, o.permission_mode.as_deref().unwrap_or(""), default_perm));
+    f.extend(model_field(
+        h,
+        o.model.as_deref().unwrap_or(""),
+        default_model,
+    ));
+    f.extend(permission_field(
+        h,
+        o.permission_mode.as_deref().unwrap_or(""),
+        default_perm,
+    ));
     if !existing {
         if info.name {
-            f.push(Field::text(FieldId::Name, "Nombre", o.name.as_deref().unwrap_or(""), "opcional"));
-        }
-        if info.worktree {
-            f.push(Field::text(FieldId::Worktree, "Worktree", o.worktree.as_deref().unwrap_or(""), "opcional"));
+            f.push(Field::text(
+                FieldId::Name,
+                "Nombre",
+                o.name.as_deref().unwrap_or(""),
+                "opcional",
+            ));
         }
     }
     f
@@ -2490,8 +3505,19 @@ fn model_field(h: Harness, current: &str, default: Option<&str>) -> Option<Field
     match h.info().model {
         ModelInput::Choice(models) => {
             let blank = default.map_or_else(|| "por defecto".to_string(), follows_default);
-            let mut opts: Vec<(String, String)> =
-                models.iter().map(|m| (m.to_string(), if m.is_empty() { blank.clone() } else { m.to_string() })).collect();
+            let mut opts: Vec<(String, String)> = models
+                .iter()
+                .map(|m| {
+                    (
+                        m.to_string(),
+                        if m.is_empty() {
+                            blank.clone()
+                        } else {
+                            m.to_string()
+                        },
+                    )
+                })
+                .collect();
             // Un modelo escrito a mano en la config no se pierde al editar.
             if !models.contains(&current) {
                 opts.push((current.to_string(), current.to_string()));
@@ -2499,7 +3525,10 @@ fn model_field(h: Harness, current: &str, default: Option<&str>) -> Option<Field
             Some(Field::cycle(FieldId::Model, "Modelo", opts, current))
         }
         ModelInput::Free(example) => {
-            let placeholder = default.map_or_else(|| format!("por defecto · p. ej. {example}"), follows_default);
+            let placeholder = default.map_or_else(
+                || format!("por defecto · p. ej. {example}"),
+                follows_default,
+            );
             Some(Field::text(FieldId::Model, "Modelo", current, &placeholder))
         }
         ModelInput::None => None,
@@ -2512,13 +3541,23 @@ fn permission_field(h: Harness, current: &str, default: Option<&str>) -> Option<
     if perms.len() < 2 {
         return None;
     }
-    let label = |v: &str| perms.iter().find(|p| p.value == v).map_or_else(|| v.to_string(), |p| p.label.to_string());
+    let label = |v: &str| {
+        perms
+            .iter()
+            .find(|p| p.value == v)
+            .map_or_else(|| v.to_string(), |p| p.label.to_string())
+    };
     let mut opts: Vec<(String, String)> = perms
         .iter()
-        .map(|p| (p.value.to_string(), match default {
-            Some(d) if p.value.is_empty() => follows_default(&label(d)),
-            _ => p.label.to_string(),
-        }))
+        .map(|p| {
+            (
+                p.value.to_string(),
+                match default {
+                    Some(d) if p.value.is_empty() => follows_default(&label(d)),
+                    _ => p.label.to_string(),
+                },
+            )
+        })
         .collect();
     let mut hints: Vec<&'static str> = perms.iter().map(|p| p.hint).collect();
     if !perms.iter().any(|p| p.value == current) {
@@ -2532,19 +3571,28 @@ fn permission_field(h: Harness, current: &str, default: Option<&str>) -> Option<
 
 /// Campo de color de pestaña: la paleta y, si no está en ella, el color actual.
 fn color_field(color: &str) -> Field {
-    let mut opts: Vec<(String, String)> = super::theme::TAB_COLORS.iter().map(|(h, n)| (h.to_string(), n.to_string())).collect();
+    let mut opts: Vec<(String, String)> = super::theme::TAB_COLORS
+        .iter()
+        .map(|(h, n)| (h.to_string(), n.to_string()))
+        .collect();
     if !opts.iter().any(|(h, _)| h.eq_ignore_ascii_case(color)) {
         opts.insert(0, (color.to_string(), color.to_string()));
     }
     let mut field = Field::cycle(FieldId::Color, "Color", opts, "");
     if let FieldKind::Cycle { opts, idx } = &mut field.kind {
-        *idx = opts.iter().position(|(h, _)| h.eq_ignore_ascii_case(color)).unwrap_or(0);
+        *idx = opts
+            .iter()
+            .position(|(h, _)| h.eq_ignore_ascii_case(color))
+            .unwrap_or(0);
     }
     field
 }
 
 pub fn folder_name(p: &str) -> String {
-    Path::new(p).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| p.to_string())
+    Path::new(p)
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| p.to_string())
 }
 
 /// «repo · claude», «repo · codex»…: el agente se nombra siempre (Claude ya no
@@ -2561,12 +3609,20 @@ pub fn new_session_title(repo_name: &str, harness: Harness) -> String {
 
 /// Título por defecto de una entrada de set. `harness` es el de la entrada
 /// (para una sesión concreta no cuenta: la nombra su propio título).
-pub fn default_entry_title(repo_name: &str, session: &SessionRef, harness: Harness, catalog: &Catalog) -> String {
+pub fn default_entry_title(
+    repo_name: &str,
+    session: &SessionRef,
+    harness: Harness,
+    catalog: &Catalog,
+) -> String {
     match session {
         SessionRef::New => new_session_title(repo_name, harness),
         SessionRef::Latest => format!("{} · última", repo_and_agent(repo_name, harness)),
         SessionRef::Id(id) => {
-            let t = catalog.session(id).map(|s| s.meta.title().to_string()).unwrap_or_else(|| id.chars().take(8).collect());
+            let t = catalog
+                .session(id)
+                .map(|s| s.meta.title().to_string())
+                .unwrap_or_else(|| id.chars().take(8).collect());
             format!("{repo_name} · {}", util::truncate(&t, 28))
         }
     }
@@ -2577,7 +3633,10 @@ pub fn entry_label(e: &SetEntry, catalog: &Catalog) -> String {
         return t.clone();
     }
     let dir = e.launch_dir();
-    let repo = catalog.repo_for_path(&dir).map(|r| r.name.clone()).unwrap_or_else(|| folder_name(&e.repo));
+    let repo = catalog
+        .repo_for_path(&dir)
+        .map(|r| r.name.clone())
+        .unwrap_or_else(|| folder_name(&e.repo));
     default_entry_title(&repo, &e.session, e.harness, catalog)
 }
 
@@ -2590,12 +3649,42 @@ mod tests {
     fn assert_fields_match(m: &OptionsModal, h: Harness, existing: bool) {
         let info = h.info();
         let has = |id: FieldId| m.fields.iter().any(|f| f.id == id);
-        assert_eq!(has(FieldId::Mode), existing && info.fork, "{}: modo", info.id);
-        assert_eq!(has(FieldId::Model), info.model != ModelInput::None, "{}: modelo", info.id);
-        assert_eq!(has(FieldId::Permission), info.permissions.len() > 1, "{}: permisos", info.id);
-        assert_eq!(has(FieldId::Name), !existing && info.name, "{}: nombre", info.id);
-        assert_eq!(has(FieldId::Worktree), !existing && info.worktree, "{}: worktree", info.id);
-        assert!(m.preview().starts_with(info.program), "{}: {}", info.id, m.preview());
+        assert_eq!(
+            has(FieldId::Mode),
+            existing && info.fork,
+            "{}: modo",
+            info.id
+        );
+        assert_eq!(
+            has(FieldId::Model),
+            info.model != ModelInput::None,
+            "{}: modelo",
+            info.id
+        );
+        assert_eq!(
+            has(FieldId::Permission),
+            info.permissions.len() > 1,
+            "{}: permisos",
+            info.id
+        );
+        assert_eq!(
+            has(FieldId::Name),
+            !existing && info.name,
+            "{}: nombre",
+            info.id
+        );
+        assert_eq!(
+            has(FieldId::Worktree),
+            !existing && info.worktree,
+            "{}: worktree",
+            info.id
+        );
+        assert!(
+            m.preview().starts_with(info.program),
+            "{}: {}",
+            info.id,
+            m.preview()
+        );
     }
 
     #[test]
@@ -2603,7 +3692,9 @@ mod tests {
         let (mut app, _alpha, beta) = fixture("nav");
         assert_eq!(app.catalog.repos[0].root, beta);
         app.on_key(key(KeyCode::Enter));
-        assert!(matches!(app.stack.last(), Some(Screen::Repo { key, .. }) if *key == paths::key(&beta)));
+        assert!(
+            matches!(app.stack.last(), Some(Screen::Repo { key, .. }) if *key == paths::key(&beta))
+        );
         app.on_key(key(KeyCode::Esc));
         assert!(app.stack.is_empty());
     }
@@ -2628,7 +3719,13 @@ mod tests {
         let mut live = HashMap::new();
         live.insert(
             "s3".to_string(),
-            LiveSession { pid: 1, session_id: "s3".into(), entrypoint: "claude-vscode".into(), status: "idle".into(), ..Default::default() },
+            LiveSession {
+                pid: 1,
+                session_id: "s3".into(),
+                entrypoint: "claude-vscode".into(),
+                status: "idle".into(),
+                ..Default::default()
+            },
         );
         app.live = Arc::new(live);
         app.on_key(key(KeyCode::Enter));
@@ -2637,7 +3734,10 @@ mod tests {
         assert!(matches!(app.modal, Some(Modal::Guard(_))));
         assert!(launched(&app).is_empty());
         app.on_key(ch('f'));
-        assert_eq!(launched(&app)[0].0[0].args, vec!["-r", "s3", "--fork-session"]);
+        assert_eq!(
+            launched(&app)[0].0[0].args,
+            vec!["-r", "s3", "--fork-session"]
+        );
     }
 
     #[test]
@@ -2647,7 +3747,9 @@ mod tests {
         typed(&mut app, "alp");
         assert_eq!(app.repo_rows("alp").len(), 1);
         app.on_key(key(KeyCode::Enter));
-        assert!(matches!(app.stack.last(), Some(Screen::Repo { key, .. }) if *key == paths::key(&alpha)));
+        assert!(
+            matches!(app.stack.last(), Some(Screen::Repo { key, .. }) if *key == paths::key(&alpha))
+        );
     }
 
     #[test]
@@ -2658,7 +3760,9 @@ mod tests {
         assert!(matches!(app.modal, Some(Modal::Options(_))));
         app.on_key(key(KeyCode::Right)); // Destino → ventana nueva
         // Bajar hasta «Modo» (en Windows hay antes una fila «Shell»).
-        let Some(Modal::Options(m)) = &app.modal else { unreachable!() };
+        let Some(Modal::Options(m)) = &app.modal else {
+            unreachable!()
+        };
         let mode = m.fields.iter().position(|f| f.id == FieldId::Mode).unwrap();
         for _ in 0..mode {
             app.on_key(key(KeyCode::Down));
@@ -2696,7 +3800,10 @@ mod tests {
         }
         app.on_key(key(KeyCode::Enter));
         let (items, placement, _) = &launched(&app)[0];
-        assert_eq!(*placement, Placement::Set(SetLayout::Tabs, SetWindow::New));
+        assert_eq!(
+            *placement,
+            Placement::Set(SetLayout::Tabs, SetWindow::New, PaneArrangement::Tiled, 60)
+        );
         assert_eq!(items[0].cwd, beta);
         assert_eq!(items[0].args, vec!["-r", "s3"]);
         assert_eq!(items[0].harness, Harness::Claude);
@@ -2704,7 +3811,11 @@ mod tests {
 
     #[test]
     fn tab_picks_the_agent_for_new_sessions() {
-        let (mut app, _alpha, beta) = fixture_with("tab-agent", &[Harness::Claude, Harness::Codex, Harness::Pi], &[]);
+        let (mut app, _alpha, beta) = fixture_with(
+            "tab-agent",
+            &[Harness::Claude, Harness::Codex, Harness::Pi],
+            &[],
+        );
         app.on_key(key(KeyCode::Enter)); // entra a beta
         assert_eq!(app.new_session_harness(), Harness::Claude);
         app.on_key(key(KeyCode::Tab));
@@ -2719,7 +3830,10 @@ mod tests {
         assert_eq!(items[0].harness, Harness::Pi);
         // Los harness que no son Claude arrancan con la ruta como la da el sistema.
         assert_eq!(items[0].cwd, paths::natural(&beta));
-        assert_eq!(items[0].tab_color.as_deref(), Some(Harness::Pi.info().color));
+        assert_eq!(
+            items[0].tab_color.as_deref(),
+            Some(Harness::Pi.info().color)
+        );
         // El título de la pestaña nombra al agente.
         assert_eq!(items[0].title, "beta · pi · nueva");
     }
@@ -2744,7 +3858,8 @@ mod tests {
 
     #[test]
     fn without_default_harness_new_sessions_use_the_first_installed_agent() {
-        let (mut app, _a, _b) = fixture_with("first-installed", &[Harness::Codex, Harness::Pi], &[]);
+        let (mut app, _a, _b) =
+            fixture_with("first-installed", &[Harness::Codex, Harness::Pi], &[]);
         assert_eq!(app.cfg.general.default_harness, None);
         assert_eq!(app.new_session_harness(), Harness::Codex);
         // Con Claude instalado es Claude: el primero de la lista.
@@ -2764,8 +3879,16 @@ mod tests {
         let (mut app, _a, _b) = fixture("legacy-tab-color");
         for auto in ["", "#d97757", "#D97757"] {
             app.cfg.general.tab_color = auto.into();
-            assert_eq!(app.tab_color(Harness::Pi), Harness::Pi.info().color, "{auto:?}");
-            assert_eq!(app.tab_color(Harness::Claude), Harness::Claude.info().color, "{auto:?}");
+            assert_eq!(
+                app.tab_color(Harness::Pi),
+                Harness::Pi.info().color,
+                "{auto:?}"
+            );
+            assert_eq!(
+                app.tab_color(Harness::Claude),
+                Harness::Claude.info().color,
+                "{auto:?}"
+            );
         }
         app.cfg.general.tab_color = "#123456".into();
         assert_eq!(app.tab_color(Harness::Pi), "#123456");
@@ -2778,15 +3901,29 @@ mod tests {
         app.on_key(ch('o')); // opciones de «Nueva sesión»
         assert_eq!(options(&app).harness, Harness::Claude);
         assert_fields_match(options(&app), Harness::Claude, false);
-        let agent = options(&app).fields.iter().position(|f| f.id == FieldId::Harness).expect("campo Agente");
+        let agent = options(&app)
+            .fields
+            .iter()
+            .position(|f| f.id == FieldId::Harness)
+            .expect("campo Agente");
         for _ in 0..agent {
             app.on_key(key(KeyCode::Down));
         }
-        for expected in [Harness::Codex, Harness::Opencode, Harness::Antigravity, Harness::Pi, Harness::Claude] {
+        for expected in [
+            Harness::Codex,
+            Harness::Opencode,
+            Harness::Antigravity,
+            Harness::Pi,
+            Harness::Claude,
+        ] {
             app.on_key(key(KeyCode::Right));
             let m = options(&app);
             assert_eq!(m.harness, expected);
-            assert_eq!(m.fields[m.focus].id, FieldId::Harness, "el foco sigue en Agente");
+            assert_eq!(
+                m.fields[m.focus].id,
+                FieldId::Harness,
+                "el foco sigue en Agente"
+            );
             assert_fields_match(m, expected, false);
             // Destino y agente siguen ahí; ningún campo se repite.
             let mut ids: Vec<FieldId> = m.fields.iter().map(|f| f.id).collect();
@@ -2809,6 +3946,7 @@ mod tests {
         let entry = |session: SessionRef, harness: Harness| SetEntry {
             repo: beta.to_string_lossy().into_owned(),
             cwd: None,
+            branch: None,
             session,
             harness,
             title: None,
@@ -2816,19 +3954,37 @@ mod tests {
             options: LaunchOptions::default(),
         };
         // Mismo repo, dos agentes: títulos distintos.
-        assert_eq!(entry_label(&entry(SessionRef::Latest, Harness::Claude), &app.catalog), "beta · claude · última");
-        assert_eq!(entry_label(&entry(SessionRef::Latest, Harness::Codex), &app.catalog), "beta · codex · última");
-        assert_eq!(entry_label(&entry(SessionRef::New, Harness::Opencode), &app.catalog), "beta · opencode · nueva");
+        assert_eq!(
+            entry_label(&entry(SessionRef::Latest, Harness::Claude), &app.catalog),
+            "beta · claude · última"
+        );
+        assert_eq!(
+            entry_label(&entry(SessionRef::Latest, Harness::Codex), &app.catalog),
+            "beta · codex · última"
+        );
+        assert_eq!(
+            entry_label(&entry(SessionRef::New, Harness::Opencode), &app.catalog),
+            "beta · opencode · nueva"
+        );
         // Una sesión concreta manda sobre el harness de la entrada: color y agente son los suyos.
         let stale = entry(SessionRef::Id("x1".into()), Harness::Claude);
         assert_eq!(app.entry_harness(&stale), Harness::Codex);
         assert_eq!(app.entry_color(&stale), Harness::Codex.info().color);
-        assert_eq!(app.entry_color(&entry(SessionRef::New, Harness::Pi)), Harness::Pi.info().color);
+        assert_eq!(
+            app.entry_color(&entry(SessionRef::New, Harness::Pi)),
+            Harness::Pi.info().color
+        );
         // El color propio de la entrada, o uno general elegido por el usuario, mandan.
-        let own = SetEntry { tab_color: Some("#000001".into()), ..entry(SessionRef::New, Harness::Pi) };
+        let own = SetEntry {
+            tab_color: Some("#000001".into()),
+            ..entry(SessionRef::New, Harness::Pi)
+        };
         assert_eq!(app.entry_color(&own), "#000001");
         app.cfg.general.tab_color = "#123456".into();
-        assert_eq!(app.entry_color(&entry(SessionRef::New, Harness::Pi)), "#123456");
+        assert_eq!(
+            app.entry_color(&entry(SessionRef::New, Harness::Pi)),
+            "#123456"
+        );
     }
 
     #[test]
@@ -2844,7 +4000,11 @@ mod tests {
             _ => unreachable!(),
         };
         assert_eq!(placeholder(&app), "beta · claude · nueva");
-        let agent = options(&app).fields.iter().position(|f| f.id == FieldId::Harness).unwrap();
+        let agent = options(&app)
+            .fields
+            .iter()
+            .position(|f| f.id == FieldId::Harness)
+            .unwrap();
         for _ in 0..agent {
             app.on_key(key(KeyCode::Down));
         }
@@ -2860,13 +4020,20 @@ mod tests {
         app.on_key(ch('o'));
         let m = options(&app);
         assert_eq!(m.harness, Harness::Codex);
-        assert!(m.field(FieldId::Harness).is_none(), "una sesión existente no cambia de agente");
+        assert!(
+            m.field(FieldId::Harness).is_none(),
+            "una sesión existente no cambia de agente"
+        );
         assert_fields_match(m, Harness::Codex, true);
         app.on_key(key(KeyCode::Esc));
 
         // Abrir la de Pi: su harness, su carpeta y su archivo de sesión.
         let i = app.catalog.by_id["p1"];
-        let file = app.catalog.sessions[i].meta.file.to_string_lossy().into_owned();
+        let file = app.catalog.sessions[i]
+            .meta
+            .file
+            .to_string_lossy()
+            .into_owned();
         app.launch_session(i);
         let (items, _, _) = &launched(&app)[0];
         assert_eq!(items[0].harness, Harness::Pi);
@@ -2889,7 +4056,10 @@ mod tests {
         assert!(options(&app).field(FieldId::Harness).is_some());
         app.on_key(key(KeyCode::Enter)); // guardar
         let entry = &app.cfg.sets[0].entries[0];
-        assert_eq!((entry.harness, &entry.session), (Harness::Codex, &SessionRef::Latest));
+        assert_eq!(
+            (entry.harness, &entry.session),
+            (Harness::Codex, &SessionRef::Latest)
+        );
         // El color por defecto del harness no se guarda en la entrada.
         assert_eq!(entry.tab_color, None);
 
@@ -2899,7 +4069,10 @@ mod tests {
         assert_eq!(items[0].harness, Harness::Codex);
         assert_eq!(items[0].session_id.as_deref(), Some("x1"));
         assert_eq!(items[0].cwd, paths::natural(&beta));
-        assert_eq!(items[0].tab_color.as_deref(), Some(Harness::Codex.info().color));
+        assert_eq!(
+            items[0].tab_color.as_deref(),
+            Some(Harness::Codex.info().color)
+        );
 
         // Sin sesiones de ese agente en la carpeta, abre una nueva con él.
         app.cfg.sets[0].entries[0].harness = Harness::Antigravity;
@@ -2920,17 +4093,40 @@ mod tests {
     #[test]
     fn guard_without_fork_only_offers_to_open_anyway() {
         // Un harness que no sabe bifurcar desde la línea de comandos.
-        let Some(h) = Harness::ALL.into_iter().find(|h| !h.info().fork) else { return };
-        let (mut app, _a, _b) = fixture_with("guard-no-fork", &Harness::ALL, &[("n1", h, true, 200_000, "Sin fork")]);
+        let Some(h) = Harness::ALL.into_iter().find(|h| !h.info().fork) else {
+            return;
+        };
+        let (mut app, _a, _b) = fixture_with(
+            "guard-no-fork",
+            &Harness::ALL,
+            &[("n1", h, true, 200_000, "Sin fork")],
+        );
         let mut live = HashMap::new();
-        live.insert("n1".to_string(), LiveSession { harness: h, pid: 7, session_id: "n1".into(), entrypoint: "cli".into(), ..Default::default() });
+        live.insert(
+            "n1".to_string(),
+            LiveSession {
+                harness: h,
+                pid: 7,
+                session_id: "n1".into(),
+                entrypoint: "cli".into(),
+                ..Default::default()
+            },
+        );
         app.live = Arc::new(live);
         app.on_key(ch('2')); // Recientes: n1 es la más reciente
         app.on_key(key(KeyCode::Enter));
-        let Some(Modal::Guard(g)) = &app.modal else { panic!("se esperaba la guarda") };
+        let Some(Modal::Guard(g)) = &app.modal else {
+            panic!("se esperaba la guarda")
+        };
         assert!(!g.can_fork);
-        assert!(!g.choices().contains(&GuardChoice::Fork) && g.choices()[0] == GuardChoice::OpenAnyway);
-        assert!(!g.conflicts[0].detail.contains("inactiva"), "solo se sabe que está abierta: {}", g.conflicts[0].detail);
+        assert!(
+            !g.choices().contains(&GuardChoice::Fork) && g.choices()[0] == GuardChoice::OpenAnyway
+        );
+        assert!(
+            !g.conflicts[0].detail.contains("inactiva"),
+            "solo se sabe que está abierta: {}",
+            g.conflicts[0].detail
+        );
         app.on_key(ch('f')); // sin fork, la tecla no hace nada
         assert!(matches!(app.modal, Some(Modal::Guard(_))));
         assert!(launched(&app).is_empty());
@@ -2943,7 +4139,12 @@ mod tests {
     #[test]
     fn filter_finds_sessions_by_agent() {
         let (app, _a, _b) = mixed("filter-agent");
-        let ids = |f: &str| -> Vec<String> { app.recent_rows(f).into_iter().map(|i| app.catalog.sessions[i].meta.id.clone()).collect() };
+        let ids = |f: &str| -> Vec<String> {
+            app.recent_rows(f)
+                .into_iter()
+                .map(|i| app.catalog.sessions[i].meta.id.clone())
+                .collect()
+        };
         assert_eq!(ids("codex"), ["x1"]);
         assert_eq!(ids("claude").len(), 3);
         assert_eq!(ids("pi alfa"), ["p1"]);
@@ -2955,7 +4156,10 @@ mod tests {
 
     fn screen_text(app: &mut App) -> String {
         let buf = render(app, 140, 40);
-        (0..40).map(|y| row_text(&buf, y)).collect::<Vec<_>>().join("\n")
+        (0..40)
+            .map(|y| row_text(&buf, y))
+            .collect::<Vec<_>>()
+            .join("\n")
     }
 
     #[test]
@@ -2963,10 +4167,19 @@ mod tests {
         let (mut app, alpha, beta) = mixed("filtro-prompts");
         // Una palabra que solo está en un prompt antiguo de s2 (alpha) y otra en x1 (Codex, beta).
         app.prompts = Arc::new(PromptIndex::with(&[
-            (Harness::Claude, "s2", &["Primero", "Migración a Postgres 17", "último"]),
+            (
+                Harness::Claude,
+                "s2",
+                &["Primero", "Migración a Postgres 17", "último"],
+            ),
             (Harness::Codex, "x1", &["tests de integración"]),
         ]));
-        let ids = |app: &App, f: &str| app.recent_rows(f).into_iter().map(|i| app.catalog.sessions[i].meta.id.clone()).collect::<Vec<_>>();
+        let ids = |app: &App, f: &str| {
+            app.recent_rows(f)
+                .into_iter()
+                .map(|i| app.catalog.sessions[i].meta.id.clone())
+                .collect::<Vec<_>>()
+        };
         assert_eq!(ids(&app, "postgres"), ["s2"]);
         assert_eq!(ids(&app, "MIGRACIÓN"), ["s2"], "sin tildes ni mayúsculas");
         // Cada palabra vale en la fila o en los prompts: el agente y algo que se pidió.
@@ -2974,8 +4187,14 @@ mod tests {
         assert!(ids(&app, "claude integracion").is_empty());
         // En un repo, solo sus sesiones; Repositorios sigue buscando nombres y rutas.
         let s2 = app.catalog.by_id["s2"];
-        assert_eq!(app.session_rows(&paths::key(&alpha), "postgres", false), [SessRow::New, SessRow::Session(s2)]);
-        assert_eq!(app.session_rows(&paths::key(&beta), "postgres", false), [SessRow::New]);
+        assert_eq!(
+            app.session_rows(&paths::key(&alpha), "postgres", false),
+            [SessRow::New, SessRow::Session(s2)]
+        );
+        assert_eq!(
+            app.session_rows(&paths::key(&beta), "postgres", false),
+            [SessRow::New]
+        );
         assert!(app.repo_rows("postgres").is_empty());
         // Con el filtro escrito, la fila enseña el prompt por el que está ahí,
         // tal como se escribió (aunque se busque en el texto plegado).
@@ -2985,7 +4204,11 @@ mod tests {
         let all = screen_text(&mut app);
         assert!(all.contains("«Migración a Postgres 17»"), "{all}");
         // Otro índice (llega uno nuevo del hilo): lo recordado ya no vale.
-        app.prompts = Arc::new(PromptIndex::with(&[(Harness::Claude, "s1", &["postgres en alfa"])]));
+        app.prompts = Arc::new(PromptIndex::with(&[(
+            Harness::Claude,
+            "s1",
+            &["postgres en alfa"],
+        )]));
         assert_eq!(ids(&app, "postgres"), ["s1"]);
     }
 
@@ -2998,9 +4221,16 @@ mod tests {
             c.sessions[s3].meta.first_prompt = Some("Arranca el proyecto".into());
             c.sessions[s3].meta.last_prompt = Some("Revisa la Migración del almacén".into());
         }
-        app.prompts = Arc::new(PromptIndex::with(&[(Harness::Claude, "s3", &["Arranca el proyecto", "Revisa la Migración del almacén"])]));
+        app.prompts = Arc::new(PromptIndex::with(&[(
+            Harness::Claude,
+            "s3",
+            &["Arranca el proyecto", "Revisa la Migración del almacén"],
+        )]));
         let s3 = app.catalog.session("s3").unwrap().clone();
-        assert_eq!(app.prompt_excerpt(&s3, "migracion", 60).as_deref(), Some("Revisa la Migración del almacén"));
+        assert_eq!(
+            app.prompt_excerpt(&s3, "migracion", 60).as_deref(),
+            Some("Revisa la Migración del almacén")
+        );
         // Lo que ya se ve en la fila (título, agente) no necesita fragmento.
         assert_eq!(app.prompt_excerpt(&s3, "beta claude", 60), None);
         assert_eq!(app.prompt_excerpt(&s3, "", 60), None);
@@ -3014,7 +4244,11 @@ mod tests {
     }
 
     fn set_defaults(app: &mut App, h: Harness, model: Option<&str>, perm: Option<&str>) {
-        let cfg = crate::config::HarnessCfg { model: model.map(Into::into), permission_mode: perm.map(Into::into), ..Default::default() };
+        let cfg = crate::config::HarnessCfg {
+            model: model.map(Into::into),
+            permission_mode: perm.map(Into::into),
+            ..Default::default()
+        };
         app.cfg.harness.insert(h, cfg);
     }
 
@@ -3028,7 +4262,11 @@ mod tests {
 
     /// Lleva el foco del modal de opciones al campo `id`.
     fn focus_field(app: &mut App, id: FieldId) {
-        let target = options(app).fields.iter().position(|f| f.id == id).expect("campo");
+        let target = options(app)
+            .fields
+            .iter()
+            .position(|f| f.id == id)
+            .expect("campo");
         while options(app).focus != target {
             app.on_key(key(KeyCode::Down));
         }
@@ -3048,7 +4286,10 @@ mod tests {
         app.on_key(key(KeyCode::Enter)); // entra a beta
         app.on_key(key(KeyCode::Enter)); // «Nueva sesión»
         let args = &launched(&app)[0].0[0].args;
-        assert!(has_pair(args, "--model", "opus") && has_pair(args, "--permission-mode", "plan"), "{args:?}");
+        assert!(
+            has_pair(args, "--model", "opus") && has_pair(args, "--permission-mode", "plan"),
+            "{args:?}"
+        );
         // Reanudar con ⏎: la sesión sigue con lo suyo (dec §9, Q-3).
         app.on_key(key(KeyCode::Down));
         app.on_key(key(KeyCode::Enter));
@@ -3056,7 +4297,10 @@ mod tests {
         // Tampoco las opciones de una sesión que se reanuda empiezan en ellos.
         app.on_key(ch('o'));
         assert_eq!(options(&app).field(FieldId::Model).unwrap().value(), "");
-        assert_eq!(cycle_labels(options(&app), FieldId::Model)[0], "por defecto");
+        assert_eq!(
+            cycle_labels(options(&app), FieldId::Model)[0],
+            "por defecto"
+        );
     }
 
     #[test]
@@ -3071,7 +4315,10 @@ mod tests {
         assert_eq!(cycle_labels(m, FieldId::Model)[0], "predeterminado (opus)");
         assert_eq!(cycle_labels(m, FieldId::Permission)[0], "por defecto");
         assert!(m.preview().contains("--model opus"), "{}", m.preview());
-        assert!(screen_text(&mut app).contains("ctrl+s"), "el pie anuncia el atajo");
+        assert!(
+            screen_text(&mut app).contains("ctrl+s"),
+            "el pie anuncia el atajo"
+        );
 
         // Permisos «plan» y Ctrl+S: los dos quedan como predeterminados (en memoria: solo lectura).
         focus_field(&mut app, FieldId::Permission);
@@ -3080,11 +4327,26 @@ mod tests {
         }
         app.on_key(ctrl_s());
         let saved = &app.cfg.harness[&Harness::Claude];
-        assert_eq!((saved.model.as_deref(), saved.permission_mode.as_deref()), (Some("opus"), Some("plan")));
+        assert_eq!(
+            (saved.model.as_deref(), saved.permission_mode.as_deref()),
+            (Some("opus"), Some("plan"))
+        );
         let toast = &app.toasts.last().unwrap().text;
-        assert_eq!(*toast, format!("Predeterminados de {} guardados (modelo opus · permisos plan)", Harness::Claude.label()));
-        assert!(matches!(app.modal, Some(Modal::Options(_))), "el modal sigue abierto");
-        assert_eq!(cycle_labels(options(&app), FieldId::Permission)[0], "predeterminado (plan)");
+        assert_eq!(
+            *toast,
+            format!(
+                "Predeterminados de {} guardados (modelo opus · permisos plan)",
+                Harness::Claude.label()
+            )
+        );
+        assert!(
+            matches!(app.modal, Some(Modal::Options(_))),
+            "el modal sigue abierto"
+        );
+        assert_eq!(
+            cycle_labels(options(&app), FieldId::Permission)[0],
+            "predeterminado (plan)"
+        );
 
         // Vaciar los dos y guardar: se borran, y sin nada propio no queda tabla.
         while options(&app).field(FieldId::Permission).unwrap().value() != "" {
@@ -3096,8 +4358,14 @@ mod tests {
         }
         app.on_key(ctrl_s());
         assert!(!app.cfg.harness.contains_key(&Harness::Claude));
-        assert_eq!(app.toasts.last().unwrap().text, format!("Predeterminados de {} borrados", Harness::Claude.label()));
-        assert_eq!(cycle_labels(options(&app), FieldId::Model)[0], "por defecto");
+        assert_eq!(
+            app.toasts.last().unwrap().text,
+            format!("Predeterminados de {} borrados", Harness::Claude.label())
+        );
+        assert_eq!(
+            cycle_labels(options(&app), FieldId::Model)[0],
+            "por defecto"
+        );
 
         // En las opciones de una sesión que se reanuda, Ctrl+S no guarda nada.
         set_defaults(&mut app, Harness::Claude, Some("opus"), None);
@@ -3106,7 +4374,10 @@ mod tests {
         app.on_key(ch('o'));
         assert!(!screen_text(&mut app).contains("ctrl+s"));
         app.on_key(ctrl_s());
-        assert_eq!(app.cfg.harness[&Harness::Claude].model.as_deref(), Some("opus"));
+        assert_eq!(
+            app.cfg.harness[&Harness::Claude].model.as_deref(),
+            Some("opus")
+        );
     }
 
     #[test]
@@ -3120,12 +4391,22 @@ mod tests {
             FieldKind::Text { input, placeholder } => (input.value.clone(), placeholder.clone()),
             FieldKind::Cycle { .. } => panic!("Codex escribe el modelo"),
         };
-        assert_eq!(field(&app), ("gpt-5.6".to_string(), "predeterminado (gpt-5.6)".to_string()));
+        assert_eq!(
+            field(&app),
+            (
+                "gpt-5.6".to_string(),
+                "predeterminado (gpt-5.6)".to_string()
+            )
+        );
         // Borrado a mano, sigue al predeterminado: se lanza con él.
         focus_field(&mut app, FieldId::Model);
         app.on_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
         assert_eq!(field(&app).0, "");
-        assert!(options(&app).preview().contains("--model gpt-5.6"), "{}", options(&app).preview());
+        assert!(
+            options(&app).preview().contains("--model gpt-5.6"),
+            "{}",
+            options(&app).preview()
+        );
         app.on_key(key(KeyCode::Enter));
         let args = &launched(&app)[0].0[0].args;
         assert!(has_pair(args, "--model", "gpt-5.6"), "{args:?}");
@@ -3138,19 +4419,32 @@ mod tests {
         let entry = |session: SessionRef| SetEntry {
             repo: beta.to_string_lossy().into_owned(),
             cwd: None,
+            branch: None,
             session,
             harness: Harness::Codex,
             title: None,
             tab_color: None,
             options: LaunchOptions::default(),
         };
-        app.cfg.sets.push(SessionSet { name: "S".into(), entries: vec![entry(SessionRef::New), entry(SessionRef::Latest)], ..Default::default() });
+        app.cfg.sets.push(SessionSet {
+            name: "S".into(),
+            entries: vec![entry(SessionRef::New), entry(SessionRef::Latest)],
+            ..Default::default()
+        });
         app.launch_set(0);
         let items = &launched(&app)[0].0;
-        assert!(has_pair(&items[0].args, "--model", "gpt-5.6"), "{:?}", items[0].args);
+        assert!(
+            has_pair(&items[0].args, "--model", "gpt-5.6"),
+            "{:?}",
+            items[0].args
+        );
         // «Última» encuentra x1: se reanuda sin modelo ni permisos.
         assert_eq!(items[1].session_id.as_deref(), Some("x1"));
-        assert!(!items[1].args.iter().any(|a| a == "--model"), "{:?}", items[1].args);
+        assert!(
+            !items[1].args.iter().any(|a| a == "--model"),
+            "{:?}",
+            items[1].args
+        );
         // Lo que dice la entrada manda sobre el predeterminado.
         app.cfg.sets[0].entries[0].options.model = Some("gpt-5.5".into());
         app.launch_set(0);
@@ -3159,12 +4453,26 @@ mod tests {
         // Al añadir una «Nueva sesión» al set, el modal empieza en el
         // predeterminado y la entrada no lo copia: lo sigue si cambia.
         set_defaults(&mut app, Harness::Claude, Some("opus"), None);
-        app.entry_options(PickCtx { set: 0, replace: None }, &paths::key(&beta), SessRow::New);
+        app.entry_options(
+            PickCtx {
+                set: 0,
+                replace: None,
+            },
+            &paths::key(&beta),
+            SessRow::New,
+        );
         assert_eq!(options(&app).harness, Harness::Claude);
         assert_eq!(options(&app).field(FieldId::Model).unwrap().value(), "opus");
         app.on_key(key(KeyCode::Enter)); // guardar
         let added = app.cfg.sets[0].entries.last().unwrap();
-        assert_eq!((added.harness, &added.session, added.options.model.as_deref()), (Harness::Claude, &SessionRef::New, None));
+        assert_eq!(
+            (
+                added.harness,
+                &added.session,
+                added.options.model.as_deref()
+            ),
+            (Harness::Claude, &SessionRef::New, None)
+        );
     }
 
     #[test]
@@ -3172,17 +4480,26 @@ mod tests {
         let (mut app, _alpha, beta) = mixed("predeterminados-entrada-fija");
         set_defaults(&mut app, Harness::Claude, Some("opus"), Some("plan"));
         // Una entrada de la 0.4 con modelo y permisos escritos, iguales al predeterminado.
-        let written = LaunchOptions { model: Some("opus".into()), permission_mode: Some("plan".into()), ..Default::default() };
+        let written = LaunchOptions {
+            model: Some("opus".into()),
+            permission_mode: Some("plan".into()),
+            ..Default::default()
+        };
         let entry = SetEntry {
             repo: beta.to_string_lossy().into_owned(),
             cwd: None,
+            branch: None,
             session: SessionRef::New,
             harness: Harness::Claude,
             title: None,
             tab_color: None,
             options: written,
         };
-        app.cfg.sets.push(SessionSet { name: "S".into(), entries: vec![entry], ..Default::default() });
+        app.cfg.sets.push(SessionSet {
+            name: "S".into(),
+            entries: vec![entry],
+            ..Default::default()
+        });
         let own = |app: &App| {
             let o = &app.cfg.sets[0].entries[0].options;
             (o.model.clone(), o.permission_mode.clone())
@@ -3199,15 +4516,28 @@ mod tests {
         app.on_key(key(KeyCode::Enter));
         assert_eq!(own(&app), fixed);
         // Cambiar después el predeterminado no cambia lo que abre el set.
-        set_defaults(&mut app, Harness::Claude, Some("sonnet"), Some("bypassPermissions"));
+        set_defaults(
+            &mut app,
+            Harness::Claude,
+            Some("sonnet"),
+            Some("bypassPermissions"),
+        );
         app.launch_set(0);
         let args = &launched(&app)[0].0[0].args;
-        assert!(has_pair(args, "--model", "opus") && has_pair(args, "--permission-mode", "plan"), "{args:?}");
+        assert!(
+            has_pair(args, "--model", "opus") && has_pair(args, "--permission-mode", "plan"),
+            "{args:?}"
+        );
 
         // Elegir a propósito la opción en blanco sí la pasa a seguir el predeterminado.
         app.edit_entry(0, 0);
         focus_field(&mut app, FieldId::Permission);
-        while !options(&app).field(FieldId::Permission).unwrap().value().is_empty() {
+        while !options(&app)
+            .field(FieldId::Permission)
+            .unwrap()
+            .value()
+            .is_empty()
+        {
             app.on_key(key(KeyCode::Right));
         }
         app.on_key(key(KeyCode::Enter));
@@ -3218,14 +4548,24 @@ mod tests {
     fn the_new_shortcuts_fit_in_the_home_footer_at_100_columns() {
         let (mut app, _a, _b) = mixed("pie-inicio");
         // El estado real del bypass del equipo no cuenta en la prueba.
-        app.bypass = Ok(crate::claude_settings::BypassStatus { enabled: false, mode: None, blocked_by_policy: false });
+        app.bypass = Ok(crate::claude_settings::BypassStatus {
+            enabled: false,
+            mode: None,
+            blocked_by_policy: false,
+        });
         app.on_key(ch('2')); // Recientes, con una sesión elegida
         let footer = |app: &mut App, w: u16| {
             let buf = render(app, w, 30);
-            (0..30).map(|y| row_text(&buf, y)).find(|r| r.contains(" mover ")).expect("pie")
+            (0..30)
+                .map(|y| row_text(&buf, y))
+                .find(|r| r.contains(" mover "))
+                .expect("pie")
         };
         let f = footer(&mut app, 100);
-        assert!(f.contains(" u ") && f.contains("límites") && f.contains("continuar en…"), "{f}");
+        assert!(
+            f.contains(" u ") && f.contains("límites") && f.contains("continuar en…"),
+            "{f}"
+        );
         // Lo que no cabe entero no sale: ningún atajo cortado a mitad.
         assert!(f.trim_end().ends_with("continuar en…"), "{f}");
         assert!(footer(&mut app, 140).contains("bypass"));
@@ -3237,21 +4577,36 @@ mod tests {
     #[test]
     fn letters_with_ctrl_do_not_answer_the_confirmation_or_the_guard() {
         let (mut app, _a, _b) = fixture("confirmar-ctrl");
-        app.cfg.sets.push(SessionSet { name: "S".into(), ..Default::default() });
+        app.cfg.sets.push(SessionSet {
+            name: "S".into(),
+            ..Default::default()
+        });
         app.on_key(ch('3')); // Sets
         app.on_key(ch('g'));
         app.on_key(ch('d'));
         assert!(matches!(app.modal, Some(Modal::Confirm(_))));
         // Ctrl+S es «guardar» en las opciones: aquí no borra el set.
         app.on_key(ctrl_s());
-        assert!(matches!(app.modal, Some(Modal::Confirm(_))), "sigue preguntando");
+        assert!(
+            matches!(app.modal, Some(Modal::Confirm(_))),
+            "sigue preguntando"
+        );
         assert_eq!(app.cfg.sets.len(), 1);
         app.on_key(ch('s'));
         assert!(app.cfg.sets.is_empty());
 
         // En la guarda de «ya abierta», Ctrl+A no abre la sesión.
         let mut live = HashMap::new();
-        live.insert("s3".to_string(), LiveSession { harness: Harness::Claude, pid: 7, session_id: "s3".into(), entrypoint: "cli".into(), ..Default::default() });
+        live.insert(
+            "s3".to_string(),
+            LiveSession {
+                harness: Harness::Claude,
+                pid: 7,
+                session_id: "s3".into(),
+                entrypoint: "cli".into(),
+                ..Default::default()
+            },
+        );
         app.live = Arc::new(live);
         app.on_key(ch('2')); // Recientes: s3 es la más reciente
         app.on_key(key(KeyCode::Enter));

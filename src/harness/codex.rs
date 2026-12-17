@@ -35,14 +35,33 @@ pub const INFO: Info = Info {
     color: "#7FC4C0",
     fork: true,
     name: false,
-    worktree: false,
     model: ModelInput::Free("gpt-5.5"),
     permissions: &[
-        Perm { value: "", label: "por defecto", hint: "" },
-        Perm { value: "ask", label: "preguntar", hint: "edita el proyecto y pregunta lo demás" },
-        Perm { value: "read-only", label: "solo lectura", hint: "no modifica nada" },
-        Perm { value: "never-ask", label: "sin preguntar", hint: "nunca pregunta; sandbox en el proyecto" },
-        Perm { value: "bypass", label: "sin sandbox", hint: "sin sandbox ni aprobaciones: peligroso" },
+        Perm {
+            value: "",
+            label: "por defecto",
+            hint: "",
+        },
+        Perm {
+            value: "ask",
+            label: "preguntar",
+            hint: "edita el proyecto y pregunta lo demás",
+        },
+        Perm {
+            value: "read-only",
+            label: "solo lectura",
+            hint: "no modifica nada",
+        },
+        Perm {
+            value: "never-ask",
+            label: "sin preguntar",
+            hint: "nunca pregunta; sandbox en el proyecto",
+        },
+        Perm {
+            value: "bypass",
+            label: "sin sandbox",
+            hint: "sin sandbox ni aprobaciones: peligroso",
+        },
     ],
 };
 
@@ -85,39 +104,71 @@ const EXE: &str = "codex";
 
 /// Ejecutable de Codex fuera del PATH (el que instalan sus aplicaciones), si lo hay.
 pub fn locate() -> Option<PathBuf> {
-    let local = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()).map(PathBuf::from);
+    let local = std::env::var_os("LOCALAPPDATA")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
     locate_in(local.as_deref(), &crate::paths::home(), &home())
 }
 
 /// Busca el ejecutable en las ubicaciones habituales y se queda con el más
 /// reciente: un Codex nuevo reanuda sesiones de uno antiguo, pero no al revés.
-fn locate_in(local_app_data: Option<&Path>, user_home: &Path, codex_home: &Path) -> Option<PathBuf> {
+fn locate_in(
+    local_app_data: Option<&Path>,
+    user_home: &Path,
+    codex_home: &Path,
+) -> Option<PathBuf> {
     let mut dirs = Vec::new();
     // App de escritorio (Windows): %LOCALAPPDATA%\OpenAI\Codex\bin\<hash>\codex.exe
     if let Some(local) = local_app_data {
-        dirs.extend(subdirs(&local.join("OpenAI").join("Codex").join("bin"), |_| true));
+        dirs.extend(subdirs(
+            &local.join("OpenAI").join("Codex").join("bin"),
+            |_| true,
+        ));
     }
     // Extensión de VS Code: .vscode/extensions/openai.chatgpt-<ver>/bin/<plataforma>/codex
     let plat = if cfg!(windows) { "windows" } else { "linux" };
-    let exts = subdirs(&user_home.join(".vscode").join("extensions"), |n| n.starts_with("openai.chatgpt-"));
-    dirs.extend(exts.into_iter().flat_map(|e| subdirs(&e.join("bin"), |n| n.starts_with(plat))));
+    let exts = subdirs(&user_home.join(".vscode").join("extensions"), |n| {
+        n.starts_with("openai.chatgpt-")
+    });
+    dirs.extend(
+        exts.into_iter()
+            .flat_map(|e| subdirs(&e.join("bin"), |n| n.starts_with(plat))),
+    );
     // Instalación gestionada y local del usuario.
-    dirs.push(codex_home.join("packages").join("app-server-daemon").join("current").join("bin"));
+    dirs.push(
+        codex_home
+            .join("packages")
+            .join("app-server-daemon")
+            .join("current")
+            .join("bin"),
+    );
     dirs.push(user_home.join(".local").join("bin"));
     newest_exe(dirs)
 }
 
 /// Subcarpetas de `dir` cuyo nombre cumple `keep`.
 fn subdirs(dir: &Path, keep: impl Fn(&str) -> bool) -> Vec<PathBuf> {
-    let Ok(rd) = std::fs::read_dir(dir) else { return Vec::new() };
-    rd.flatten().filter(|e| e.file_type().is_ok_and(|t| t.is_dir()) && e.file_name().to_str().is_some_and(&keep)).map(|e| e.path()).collect()
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    rd.flatten()
+        .filter(|e| {
+            e.file_type().is_ok_and(|t| t.is_dir()) && e.file_name().to_str().is_some_and(&keep)
+        })
+        .map(|e| e.path())
+        .collect()
 }
 
 /// El `codex` más recientemente modificado de entre las carpetas dadas.
 fn newest_exe(dirs: Vec<PathBuf>) -> Option<PathBuf> {
     dirs.into_iter()
         .map(|d| d.join(EXE))
-        .filter_map(|p| std::fs::metadata(&p).ok().filter(|m| m.is_file()).map(|m| (sessions::mtime_ms(&m), p)))
+        .filter_map(|p| {
+            std::fs::metadata(&p)
+                .ok()
+                .filter(|m| m.is_file())
+                .map(|m| (sessions::mtime_ms(&m), p))
+        })
         .max()
         .map(|(_, p)| p)
 }
@@ -137,7 +188,9 @@ fn thread_id_of(name: &str) -> Option<&str> {
 }
 
 fn walk(dir: &Path, depth: usize, out: &mut Vec<(String, PathBuf)>) {
-    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
     for e in rd.flatten() {
         // `file_type` de la entrada no sigue enlaces simbólicos: se ignoran.
         let Ok(t) = e.file_type() else { continue };
@@ -171,7 +224,14 @@ pub fn units(home: &Path) -> Vec<PathBuf> {
         .into_values()
         .filter_map(|mut v| {
             if v.len() > 1 {
-                v.sort_by_cached_key(|p| (std::fs::metadata(p).map(|m| sessions::mtime_ms(&m)).unwrap_or(0), p.clone()));
+                v.sort_by_cached_key(|p| {
+                    (
+                        std::fs::metadata(p)
+                            .map(|m| sessions::mtime_ms(&m))
+                            .unwrap_or(0),
+                        p.clone(),
+                    )
+                });
             }
             v.pop()
         })
@@ -276,7 +336,9 @@ fn on_line(line: &[u8], meta: &mut SessionMeta) {
         return;
     }
     let head = &line[..line.len().min(HEAD)];
-    let Some(top) = str_after(head, b"\"type\":\"") else { return };
+    let Some(top) = str_after(head, b"\"type\":\"") else {
+        return;
+    };
     match top {
         b"session_meta" => {
             // Un solo encabezado por rollout; los copiados de un padre no cuentan.
@@ -290,18 +352,27 @@ fn on_line(line: &[u8], meta: &mut SessionMeta) {
             if let Some(p) = parse(line).and_then(|l| l.payload) {
                 set_model(meta, p.model.as_ref());
                 if meta.cwd.is_none() {
-                    meta.cwd = p.cwd.as_ref().and_then(Value::as_str).map(strip_verbatim).filter(|c| !c.is_empty());
+                    meta.cwd = p
+                        .cwd
+                        .as_ref()
+                        .and_then(Value::as_str)
+                        .map(strip_verbatim)
+                        .filter(|c| !c.is_empty());
                 }
             }
         }
         b"event_msg" => {
-            let Some(kind) = str_after(head, b"\"payload\":{\"type\":\"") else { return };
+            let Some(kind) = str_after(head, b"\"payload\":{\"type\":\"") else {
+                return;
+            };
             match kind {
                 b"task_started" => meta.busy = true,
                 b"task_complete" | b"turn_aborted" => meta.busy = false,
                 b"item_completed" if memchr::memmem::find(line, b"\"UserMessage\"").is_some() => {
                     if let Some(p) = parse(line).and_then(|l| l.payload)
-                        && let Some(item) = p.item.filter(|i| i.kind.as_ref().and_then(Value::as_str) == Some("UserMessage"))
+                        && let Some(item) = p.item.filter(|i| {
+                            i.kind.as_ref().and_then(Value::as_str) == Some("UserMessage")
+                        })
                     {
                         add_prompt(meta, item.content);
                     }
@@ -314,7 +385,10 @@ fn on_line(line: &[u8], meta: &mut SessionMeta) {
                     }
                 }
                 b"thread_settings_applied" => {
-                    if let Some(s) = parse(line).and_then(|l| l.payload).and_then(|p| p.thread_settings) {
+                    if let Some(s) = parse(line)
+                        .and_then(|l| l.payload)
+                        .and_then(|p| p.thread_settings)
+                    {
                         set_model(meta, s.model.as_ref());
                     }
                 }
@@ -330,7 +404,11 @@ fn parse(line: &[u8]) -> Option<Line> {
 }
 
 fn set_model(meta: &mut SessionMeta, model: Option<&Value>) {
-    if let Some(m) = model.and_then(Value::as_str).map(str::trim).filter(|m| !m.is_empty()) {
+    if let Some(m) = model
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+    {
         meta.model = Some(m.to_string());
     }
 }
@@ -348,7 +426,10 @@ type Obj = serde_json::Map<String, Value>;
 
 /// Cadena no vacía de `key`.
 fn text_of<'a>(o: &'a Obj, key: &str) -> Option<&'a str> {
-    o.get(key).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())
+    o.get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
 }
 
 /// ¿Es el `source` de una sesión interactiva? Ausente cuenta como `vscode`.
@@ -356,7 +437,10 @@ fn interactive_source(source: Option<&Value>) -> bool {
     match source {
         None | Some(Value::Null) => true,
         Some(Value::String(s)) => matches!(s.as_str(), "cli" | "vscode"),
-        Some(Value::Object(o)) => o.get("custom").and_then(Value::as_str).is_some_and(|c| matches!(c, "atlas" | "chatgpt")),
+        Some(Value::Object(o)) => o
+            .get("custom")
+            .and_then(Value::as_str)
+            .is_some_and(|c| matches!(c, "atlas" | "chatgpt")),
         Some(_) => false,
     }
 }
@@ -365,8 +449,12 @@ fn interactive_source(source: Option<&Value>) -> bool {
 /// subagente, guardian, `exec`, `mcp`…). Un fork del usuario sí cuenta.
 fn is_user_thread(p: &Obj) -> bool {
     let source = p.get("source");
-    let subagent_source = source.and_then(Value::as_object).is_some_and(|o| o.contains_key("subagent"));
-    let child = ["parent_thread_id", "agent_nickname", "agent_path"].iter().any(|k| text_of(p, k).is_some());
+    let subagent_source = source
+        .and_then(Value::as_object)
+        .is_some_and(|o| o.contains_key("subagent"));
+    let child = ["parent_thread_id", "agent_nickname", "agent_path"]
+        .iter()
+        .any(|k| text_of(p, k).is_some());
     let foreign_thread = text_of(p, "thread_source").is_some_and(|t| t != "user");
     !(subagent_source || child || foreign_thread) && interactive_source(source)
 }
@@ -391,15 +479,31 @@ fn entrypoint(p: &Obj) -> Option<&'static str> {
 }
 
 fn apply_header(line: &Value, meta: &mut SessionMeta) {
-    let Some(p) = line.get("payload").and_then(Value::as_object) else { return };
+    let Some(p) = line.get("payload").and_then(Value::as_object) else {
+        return;
+    };
     meta.hidden = !is_user_thread(p);
     // Sin id en el encabezado, el UUID del nombre del archivo.
-    let name_id = meta.file.file_name().and_then(|n| n.to_str()).and_then(thread_id_of);
+    let name_id = meta
+        .file
+        .file_name()
+        .and_then(|n| n.to_str())
+        .and_then(thread_id_of);
     meta.id = text_of(p, "id").or(name_id).unwrap_or("sin-id").to_string();
-    meta.cwd = text_of(p, "cwd").map(strip_verbatim).filter(|c| !c.is_empty());
-    meta.git_branch = p.get("git").and_then(Value::as_object).and_then(|g| text_of(g, "branch")).filter(|b| *b != "HEAD").map(String::from);
+    meta.cwd = text_of(p, "cwd")
+        .map(strip_verbatim)
+        .filter(|c| !c.is_empty());
+    meta.git_branch = p
+        .get("git")
+        .and_then(Value::as_object)
+        .and_then(|g| text_of(g, "branch"))
+        .filter(|b| *b != "HEAD")
+        .map(String::from);
     meta.entrypoint = entrypoint(p).map(String::from);
-    let ts = |t: Option<&str>| t.and_then(|t| t.parse::<jiff::Timestamp>().ok()).map(|t| t.as_millisecond());
+    let ts = |t: Option<&str>| {
+        t.and_then(|t| t.parse::<jiff::Timestamp>().ok())
+            .map(|t| t.as_millisecond())
+    };
     let line_ts = line.as_object().and_then(|o| text_of(o, "timestamp"));
     meta.started_ms = ts(text_of(p, "timestamp")).or_else(|| ts(line_ts));
 }
@@ -407,14 +511,20 @@ fn apply_header(line: &Value, meta: &mut SessionMeta) {
 /// Texto humano de un mensaje: sin el envoltorio del IDE ni contenido de sistema.
 fn human_text(content: Content) -> Option<String> {
     let parts = match content {
-        Content::Text(t) => vec![Part { kind: Some(Value::from("text")), text: Some(Value::String(t)) }],
+        Content::Text(t) => vec![Part {
+            kind: Some(Value::from("text")),
+            text: Some(Value::String(t)),
+        }],
         Content::Parts(p) => p,
         Content::Other(_) => return None,
     };
     let mut text = String::new();
     let mut image = false;
     for part in &parts {
-        match (part.kind.as_ref().and_then(Value::as_str), part.text.as_ref().and_then(Value::as_str)) {
+        match (
+            part.kind.as_ref().and_then(Value::as_str),
+            part.text.as_ref().and_then(Value::as_str),
+        ) {
             (Some("text" | "input_text"), Some(t)) => {
                 if !text.is_empty() {
                     text.push(' ');
@@ -444,7 +554,9 @@ fn human_text(content: Content) -> Option<String> {
 }
 
 fn add_prompt(meta: &mut SessionMeta, content: Option<Content>) {
-    let Some(p) = content.and_then(human_text) else { return };
+    let Some(p) = content.and_then(human_text) else {
+        return;
+    };
     meta.prompts += 1;
     meta.has_messages = true;
     if meta.first_prompt.is_none() {
@@ -476,7 +588,9 @@ fn read_names(data: &[u8]) -> HashMap<String, String> {
         if line.len() > MAX_LINE || memchr::memmem::find(line, b"\"thread_name\"").is_none() {
             continue;
         }
-        let Ok(row) = serde_json::from_slice::<IndexRow>(line) else { continue };
+        let Ok(row) = serde_json::from_slice::<IndexRow>(line) else {
+            continue;
+        };
         if let (Some(id), Some(name)) = (row.id, row.thread_name) {
             let name = collapse(&name);
             // Gana la última línea de cada id; un nombre vacío no borra el anterior.
@@ -492,22 +606,36 @@ fn read_names(data: &[u8]) -> HashMap<String, String> {
 /// tamaño y fecha del archivo) e idempotente.
 pub fn finish(home: &Path, metas: &mut Prev) {
     let path = home.join("session_index.jsonl");
-    let mut cache = NAMES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut cache = NAMES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let md = match std::fs::metadata(&path) {
         Ok(md) => md,
         Err(e) => {
             cache.remove(&path);
-            if e.kind() != std::io::ErrorKind::NotFound && !WARNED_NAMES.swap(true, Ordering::Relaxed) {
+            if e.kind() != std::io::ErrorKind::NotFound
+                && !WARNED_NAMES.swap(true, Ordering::Relaxed)
+            {
                 crate::warn_log!("no se pudo leer {}: {e}", path.display());
             }
             return;
         }
     };
     let (size, mtime) = (md.len(), sessions::mtime_ms(&md));
-    if !cache.get(&path).is_some_and(|c| c.size == size && c.mtime_ms == mtime) {
+    if !cache
+        .get(&path)
+        .is_some_and(|c| c.size == size && c.mtime_ms == mtime)
+    {
         match std::fs::read(&path) {
             Ok(data) => {
-                cache.insert(path.clone(), Names { size, mtime_ms: mtime, by_id: read_names(&data) });
+                cache.insert(
+                    path.clone(),
+                    Names {
+                        size,
+                        mtime_ms: mtime,
+                        by_id: read_names(&data),
+                    },
+                );
             }
             Err(e) => {
                 if !WARNED_NAMES.swap(true, Ordering::Relaxed) {
@@ -517,7 +645,9 @@ pub fn finish(home: &Path, metas: &mut Prev) {
             }
         }
     }
-    let Some(names) = cache.get(&path) else { return };
+    let Some(names) = cache.get(&path) else {
+        return;
+    };
     for m in metas.values_mut() {
         if let Some(name) = names.by_id.get(&m.id)
             && m.ai_title.as_deref() != Some(name)
@@ -555,7 +685,12 @@ pub fn args(mode: &Mode, opts: &LaunchOptions) -> (Vec<String>, Option<String>) 
             None
         }
     };
-    if let Some(m) = opts.model.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
+    if let Some(m) = opts
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+    {
         a.extend(["--model".to_string(), m.to_string()]);
     }
     if let Some(p) = opts.permission_mode.as_deref() {
@@ -582,7 +717,11 @@ mod tests {
     impl Tmp {
         fn new(name: &str) -> Tmp {
             static N: AtomicU32 = AtomicU32::new(0);
-            let dir = std::env::temp_dir().join("claunch-tests").join(format!("codex-{name}-{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
+            let dir = std::env::temp_dir().join("claunch-tests").join(format!(
+                "codex-{name}-{}-{}",
+                std::process::id(),
+                N.fetch_add(1, Ordering::Relaxed)
+            ));
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).unwrap();
             Tmp(dir)
@@ -636,15 +775,27 @@ mod tests {
     }
 
     fn agent(text: &str) -> String {
-        line("2026-07-16T13:18:10.000Z", "event_msg", json!({"type": "item_completed", "item": {"type": "AgentMessage", "content": [{"type": "text", "text": text}]}}))
+        line(
+            "2026-07-16T13:18:10.000Z",
+            "event_msg",
+            json!({"type": "item_completed", "item": {"type": "AgentMessage", "content": [{"type": "text", "text": text}]}}),
+        )
     }
 
     fn event(kind: &str) -> String {
-        line("2026-07-16T13:17:50.000Z", "event_msg", json!({"type": kind, "turn_id": "t1"}))
+        line(
+            "2026-07-16T13:17:50.000Z",
+            "event_msg",
+            json!({"type": kind, "turn_id": "t1"}),
+        )
     }
 
     fn turn_context(model: &str) -> String {
-        line("2026-07-16T13:17:50.100Z", "turn_context", json!({"turn_id": "t1", "cwd": r"C:\Users\demo\Desktop\proyecto-a", "model": model, "effort": "high"}))
+        line(
+            "2026-07-16T13:17:50.100Z",
+            "turn_context",
+            json!({"turn_id": "t1", "cwd": r"C:\Users\demo\Desktop\proyecto-a", "model": model, "effort": "high"}),
+        )
     }
 
     fn index_one(p: &Path, prev: Option<&SessionMeta>) -> SessionMeta {
@@ -658,7 +809,10 @@ mod tests {
     }
 
     fn index_lines(t: &Tmp, id: &str, lines: &[String]) -> SessionMeta {
-        let p = t.write(&format!("sessions/2026/07/16/{}", rollout_name(id)), &(lines.join("\n") + "\n"));
+        let p = t.write(
+            &format!("sessions/2026/07/16/{}", rollout_name(id)),
+            &(lines.join("\n") + "\n"),
+        );
         index_one(&p, None)
     }
 
@@ -668,7 +822,10 @@ mod tests {
     fn rollout_names() {
         assert_eq!(thread_id_of(&rollout_name(ID1)), Some(ID1));
         // Hilo revertido: dos UUID separados por `_`; el del hilo es el primero.
-        assert_eq!(thread_id_of(&format!("rollout-2026-07-16T09-17-40-{ID1}_{ID2}.jsonl")), Some(ID1));
+        assert_eq!(
+            thread_id_of(&format!("rollout-2026-07-16T09-17-40-{ID1}_{ID2}.jsonl")),
+            Some(ID1)
+        );
         for bad in [
             "rollout-2026-07-16T09-17-40-corto.jsonl",
             &format!("rollout-2026-07-16T09-17-40-{ID1}.jsonl.zst"),
@@ -684,10 +841,19 @@ mod tests {
     #[test]
     fn units_walk_sessions_only_and_dedupe_threads() {
         let t = Tmp::new("units");
-        let a = t.write(&format!("sessions/2026/07/16/{}", rollout_name(ID1)), "{}\n");
-        let b = t.write(&format!("sessions/2026/08/01/{}", rollout_name(ID2)), "{}\n");
+        let a = t.write(
+            &format!("sessions/2026/07/16/{}", rollout_name(ID1)),
+            "{}\n",
+        );
+        let b = t.write(
+            &format!("sessions/2026/08/01/{}", rollout_name(ID2)),
+            "{}\n",
+        );
         t.write(&format!("archived_sessions/{}", rollout_name(ID3)), "{}\n");
-        t.write(&format!("sessions/2026/07/16/rollout-2026-07-16T09-17-40-{ID4}.jsonl.zst"), "x");
+        t.write(
+            &format!("sessions/2026/07/16/rollout-2026-07-16T09-17-40-{ID4}.jsonl.zst"),
+            "x",
+        );
         t.write("sessions/2026/07/16/notas.txt", "x");
         t.write("session_index.jsonl", "");
         let mut first = units(&t.0);
@@ -695,10 +861,17 @@ mod tests {
         assert_eq!(first, [a, b]);
 
         // Un hilo revertido deja dos rollouts: solo cuenta el más reciente.
-        let old = t.write(&format!("sessions/2026/09/01/{}", rollout_name(ID3)), "{}\n");
-        let new = t.write(&format!("sessions/2026/09/02/rollout-2026-09-02T10-00-00-{ID3}_{ID4}.jsonl"), "{}\n{}\n");
+        let old = t.write(
+            &format!("sessions/2026/09/01/{}", rollout_name(ID3)),
+            "{}\n",
+        );
+        let new = t.write(
+            &format!("sessions/2026/09/02/rollout-2026-09-02T10-00-00-{ID3}_{ID4}.jsonl"),
+            "{}\n{}\n",
+        );
         let f = std::fs::File::options().write(true).open(&old).unwrap();
-        f.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000)).unwrap();
+        f.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000))
+            .unwrap();
         drop(f);
         let all = units(&t.0);
         assert_eq!(all.len(), 3);
@@ -707,7 +880,14 @@ mod tests {
 
     #[test]
     fn units_of_missing_home_is_empty() {
-        assert!(units(&std::env::temp_dir().join("claunch-tests").join("codex-no-existe")).is_empty());
+        assert!(
+            units(
+                &std::env::temp_dir()
+                    .join("claunch-tests")
+                    .join("codex-no-existe")
+            )
+            .is_empty()
+        );
     }
 
     #[cfg(unix)]
@@ -733,7 +913,9 @@ mod tests {
                 meta_line(ID1, json!({})),
                 event("task_started"),
                 turn_context("gpt-5.5"),
-                user("# Context from my IDE setup:\n\n## Active file: src/main.rs\n\n## My request for Codex:\nHaz un resumen ficticio"),
+                user(
+                    "# Context from my IDE setup:\n\n## Active file: src/main.rs\n\n## My request for Codex:\nHaz un resumen ficticio",
+                ),
                 agent("respuesta ficticia"),
                 event("task_complete"),
             ],
@@ -758,7 +940,13 @@ mod tests {
         let m = index_lines(
             &t,
             ID2,
-            &[meta_line(ID2, json!({"git": null, "thread_source": null, "cli_version": "0.115.0-alpha.11"})), user("hola")],
+            &[
+                meta_line(
+                    ID2,
+                    json!({"git": null, "thread_source": null, "cli_version": "0.115.0-alpha.11"}),
+                ),
+                user("hola"),
+            ],
         );
         assert!(!m.hidden && m.has_messages);
         assert_eq!(m.git_branch, None);
@@ -771,21 +959,65 @@ mod tests {
         let sub = json!({"subagent": {"thread_spawn": {"parent_thread_id": ID1, "depth": 1, "agent_path": "/root/w", "agent_nickname": "Ada", "agent_role": null}}});
         let cases: Vec<(&str, Value, bool)> = vec![
             ("vscode", json!({}), false),
-            ("cli", json!({"source": "cli", "originator": "codex_cli_rs", "thread_source": null}), false),
+            (
+                "cli",
+                json!({"source": "cli", "originator": "codex_cli_rs", "thread_source": null}),
+                false,
+            ),
             ("sin source", json!({"source": null}), false),
             ("fork de usuario", json!({"forked_from_id": ID1}), false),
-            ("custom atlas", json!({"source": {"custom": "atlas"}}), false),
-            ("custom chatgpt", json!({"source": {"custom": "chatgpt"}}), false),
-            ("thread_spawn", json!({"source": sub, "thread_source": "subagent", "parent_thread_id": ID1, "agent_nickname": "Ada"}), true),
-            ("solo parent_thread_id", json!({"parent_thread_id": ID1}), true),
+            (
+                "custom atlas",
+                json!({"source": {"custom": "atlas"}}),
+                false,
+            ),
+            (
+                "custom chatgpt",
+                json!({"source": {"custom": "chatgpt"}}),
+                false,
+            ),
+            (
+                "thread_spawn",
+                json!({"source": sub, "thread_source": "subagent", "parent_thread_id": ID1, "agent_nickname": "Ada"}),
+                true,
+            ),
+            (
+                "solo parent_thread_id",
+                json!({"parent_thread_id": ID1}),
+                true,
+            ),
             ("solo agent_path", json!({"agent_path": "/root/x"}), true),
             ("revisión", json!({"source": {"subagent": "review"}}), true),
-            ("guardian antiguo", json!({"source": {"subagent": {"other": "guardian"}}, "thread_source": "subagent"}), true),
-            ("guardian nuevo", json!({"source": {"internal": "guardian"}}), true),
-            ("thread_source guardian", json!({"thread_source": "guardian_review"}), true),
-            ("memoria", json!({"thread_source": "memory_consolidation"}), true),
-            ("thread_source desconocido", json!({"thread_source": "otra-cosa"}), true),
-            ("exec", json!({"source": "exec", "originator": "codex_exec"}), true),
+            (
+                "guardian antiguo",
+                json!({"source": {"subagent": {"other": "guardian"}}, "thread_source": "subagent"}),
+                true,
+            ),
+            (
+                "guardian nuevo",
+                json!({"source": {"internal": "guardian"}}),
+                true,
+            ),
+            (
+                "thread_source guardian",
+                json!({"thread_source": "guardian_review"}),
+                true,
+            ),
+            (
+                "memoria",
+                json!({"thread_source": "memory_consolidation"}),
+                true,
+            ),
+            (
+                "thread_source desconocido",
+                json!({"thread_source": "otra-cosa"}),
+                true,
+            ),
+            (
+                "exec",
+                json!({"source": "exec", "originator": "codex_exec"}),
+                true,
+            ),
             ("mcp", json!({"source": "mcp"}), true),
             ("custom otro", json!({"source": {"custom": "otro"}}), true),
             ("unknown", json!({"source": "weird"}), true),
@@ -801,7 +1033,15 @@ mod tests {
     #[test]
     fn hidden_threads_stay_hidden_and_stop_parsing() {
         let t = Tmp::new("hidden");
-        let m = index_lines(&t, ID3, &[meta_line(ID3, json!({"source": "exec"})), user("hola"), event("task_started")]);
+        let m = index_lines(
+            &t,
+            ID3,
+            &[
+                meta_line(ID3, json!({"source": "exec"})),
+                user("hola"),
+                event("task_started"),
+            ],
+        );
         assert!(m.hidden && m.prompts == 0 && !m.busy);
     }
 
@@ -811,9 +1051,15 @@ mod tests {
         for (extra, want) in [
             (json!({"originator": "Codex Desktop"}), Some("desktop")),
             (json!({"originator": "codex_vscode"}), Some("vscode")),
-            (json!({"originator": "codex_cli_rs", "source": "cli"}), Some("cli")),
+            (
+                json!({"originator": "codex_cli_rs", "source": "cli"}),
+                Some("cli"),
+            ),
             (json!({"originator": null, "source": "cli"}), Some("cli")),
-            (json!({"originator": null, "source": {"custom": "atlas"}}), None),
+            (
+                json!({"originator": null, "source": {"custom": "atlas"}}),
+                None,
+            ),
         ] {
             let m = index_lines(&t, ID1, &[meta_line(ID1, extra), user("hola")]);
             assert_eq!(m.entrypoint.as_deref(), want);
@@ -823,8 +1069,16 @@ mod tests {
     #[test]
     fn prompts_are_human_only() {
         let t = Tmp::new("prompts");
-        let image_only = line("2026-07-16T13:17:51.000Z", "event_msg", json!({"type": "item_completed", "item": {"type": "UserMessage", "content": [{"type": "image", "image_url": "data:x"}]}}));
-        let legacy = line("2026-07-16T13:17:52.000Z", "event_msg", json!({"type": "user_message", "message": "variante   antigua"}));
+        let image_only = line(
+            "2026-07-16T13:17:51.000Z",
+            "event_msg",
+            json!({"type": "item_completed", "item": {"type": "UserMessage", "content": [{"type": "image", "image_url": "data:x"}]}}),
+        );
+        let legacy = line(
+            "2026-07-16T13:17:52.000Z",
+            "event_msg",
+            json!({"type": "user_message", "message": "variante   antigua"}),
+        );
         let m = index_lines(
             &t,
             ID1,
@@ -834,25 +1088,46 @@ mod tests {
                 user("# Context from my IDE setup:\n## Active file: a.rs"),
                 user("   "),
                 agent("no cuenta"),
-                line("2026-07-16T13:17:50.000Z", "response_item", json!({"type": "message", "role": "user", "content": [{"type": "input_text", "text": "contexto inyectado"}]})),
+                line(
+                    "2026-07-16T13:17:50.000Z",
+                    "response_item",
+                    json!({"type": "message", "role": "user", "content": [{"type": "input_text", "text": "contexto inyectado"}]}),
+                ),
                 user("primero"),
                 image_only,
                 legacy,
-                user("# Files mentioned by the user:\n## a.rs\n\n## My request for Codex:\nfinal\n\ncon saltos"),
+                user(
+                    "# Files mentioned by the user:\n## a.rs\n\n## My request for Codex:\nfinal\n\ncon saltos",
+                ),
             ],
         );
         assert_eq!(m.prompts, 4);
         assert_eq!(m.first_prompt.as_deref(), Some("primero"));
         assert_eq!(m.last_prompt.as_deref(), Some("final con saltos"));
         let only_images = index_lines(&t, ID2, &[meta_line(ID2, json!({})), image_only_line()]);
-        assert_eq!((only_images.prompts, only_images.first_prompt.as_deref()), (1, Some("[imagen]")));
+        assert_eq!(
+            (only_images.prompts, only_images.first_prompt.as_deref()),
+            (1, Some("[imagen]"))
+        );
         // Sin ningún mensaje humano no se lista.
-        let empty = index_lines(&t, ID3, &[meta_line(ID3, json!({})), event("task_started"), agent("hola")]);
+        let empty = index_lines(
+            &t,
+            ID3,
+            &[
+                meta_line(ID3, json!({})),
+                event("task_started"),
+                agent("hola"),
+            ],
+        );
         assert!(!empty.has_messages && empty.prompts == 0);
     }
 
     fn image_only_line() -> String {
-        line("2026-07-16T13:17:51.000Z", "event_msg", json!({"type": "item_completed", "item": {"type": "UserMessage", "content": [{"type": "image"}]}}))
+        line(
+            "2026-07-16T13:17:51.000Z",
+            "event_msg",
+            json!({"type": "item_completed", "item": {"type": "UserMessage", "content": [{"type": "image"}]}}),
+        )
     }
 
     #[test]
@@ -874,13 +1149,33 @@ mod tests {
     #[test]
     fn model_is_the_last_one_seen() {
         let t = Tmp::new("model");
-        let settings = line("2026-07-20T14:30:06.815Z", "event_msg", json!({"type": "thread_settings_applied", "thread_settings": {"model": "gpt-5.6-sol", "cwd": "x"}}));
-        let m = index_lines(&t, ID1, &[meta_line(ID1, json!({})), turn_context("gpt-5.5"), user("a"), settings.clone()]);
+        let settings = line(
+            "2026-07-20T14:30:06.815Z",
+            "event_msg",
+            json!({"type": "thread_settings_applied", "thread_settings": {"model": "gpt-5.6-sol", "cwd": "x"}}),
+        );
+        let m = index_lines(
+            &t,
+            ID1,
+            &[
+                meta_line(ID1, json!({})),
+                turn_context("gpt-5.5"),
+                user("a"),
+                settings.clone(),
+            ],
+        );
         assert_eq!(m.model.as_deref(), Some("gpt-5.6-sol"));
-        let m = index_lines(&t, ID1, &[meta_line(ID1, json!({})), settings, turn_context("gpt-5.4")]);
+        let m = index_lines(
+            &t,
+            ID1,
+            &[meta_line(ID1, json!({})), settings, turn_context("gpt-5.4")],
+        );
         assert_eq!(m.model.as_deref(), Some("gpt-5.4"));
         // Sin modelo no se inventa.
-        assert_eq!(index_lines(&t, ID1, &[meta_line(ID1, json!({})), user("a")]).model, None);
+        assert_eq!(
+            index_lines(&t, ID1, &[meta_line(ID1, json!({})), user("a")]).model,
+            None
+        );
     }
 
     #[test]
@@ -889,16 +1184,39 @@ mod tests {
         assert_eq!(strip_verbatim(r"\\?\UNC\srv\share\x"), r"\\srv\share\x");
         assert_eq!(strip_verbatim("/home/demo/app"), "/home/demo/app");
         let t = Tmp::new("cwd");
-        let m = index_lines(&t, ID1, &[meta_line(ID1, json!({"cwd": r"\\?\C:\Users\demo\app"})), user("a")]);
+        let m = index_lines(
+            &t,
+            ID1,
+            &[
+                meta_line(ID1, json!({"cwd": r"\\?\C:\Users\demo\app"})),
+                user("a"),
+            ],
+        );
         assert_eq!(m.cwd.as_deref(), Some(r"C:\Users\demo\app"));
-        let m = index_lines(&t, ID1, &[meta_line(ID1, json!({"cwd": null})), turn_context("m"), user("a")]);
+        let m = index_lines(
+            &t,
+            ID1,
+            &[
+                meta_line(ID1, json!({"cwd": null})),
+                turn_context("m"),
+                user("a"),
+            ],
+        );
         assert_eq!(m.cwd.as_deref(), Some(r"C:\Users\demo\Desktop\proyecto-a"));
     }
 
     #[test]
     fn id_falls_back_to_the_file_name() {
         let t = Tmp::new("id");
-        let m = index_lines(&t, ID4, &[meta_line(ID4, json!({"id": null})).replace(r#""type":"session_meta""#, r#""type":"otra""#), user("hola")]);
+        let m = index_lines(
+            &t,
+            ID4,
+            &[
+                meta_line(ID4, json!({"id": null}))
+                    .replace(r#""type":"session_meta""#, r#""type":"otra""#),
+                user("hola"),
+            ],
+        );
         assert_eq!(m.id, ID4);
         let m = index_lines(&t, ID4, &[meta_line(ID4, json!({})), user("hola")]);
         assert_eq!(m.id, ID4);
@@ -909,14 +1227,28 @@ mod tests {
     #[test]
     fn incremental_equals_full_when_lines_are_appended() {
         let t = Tmp::new("inc");
-        let first = [meta_line(ID1, json!({})), event("task_started"), user("uno"), agent("a")];
-        let p = t.write(&format!("sessions/2026/07/16/{}", rollout_name(ID1)), &(first.join("\n") + "\n"));
+        let first = [
+            meta_line(ID1, json!({})),
+            event("task_started"),
+            user("uno"),
+            agent("a"),
+        ];
+        let p = t.write(
+            &format!("sessions/2026/07/16/{}", rollout_name(ID1)),
+            &(first.join("\n") + "\n"),
+        );
         let m1 = index_one(&p, None);
         assert!(m1.busy && m1.prompts == 1);
         // Sin cambios: lo mismo.
         assert_eq!(index_one(&p, Some(&m1)), m1);
 
-        let more = [event("task_complete"), turn_context("gpt-5.5"), user("dos"), user("tres"), event("task_started")];
+        let more = [
+            event("task_complete"),
+            turn_context("gpt-5.5"),
+            user("dos"),
+            user("tres"),
+            event("task_started"),
+        ];
         let mut f = std::fs::OpenOptions::new().append(true).open(&p).unwrap();
         // La última línea queda a medias y se completa después.
         let tail = more.join("\n");
@@ -937,14 +1269,21 @@ mod tests {
         let inc = index_one(&p, Some(&stale));
         let full = index_one(&p, None);
         assert_eq!(inc, full);
-        assert_eq!((full.prompts, full.last_prompt.as_deref(), full.busy), (3, Some("tres"), true));
+        assert_eq!(
+            (full.prompts, full.last_prompt.as_deref(), full.busy),
+            (3, Some("tres"), true)
+        );
         assert_eq!(full.model.as_deref(), Some("gpt-5.5"));
     }
 
     #[test]
     fn malformed_truncated_and_huge_lines_are_skipped() {
         let t = Tmp::new("bad");
-        let huge = line("2026-07-16T13:17:55.000Z", "response_item", json!({"type": "custom_tool_call_output", "output": "x".repeat(MAX_LINE + 1000)}));
+        let huge = line(
+            "2026-07-16T13:17:55.000Z",
+            "response_item",
+            json!({"type": "custom_tool_call_output", "output": "x".repeat(MAX_LINE + 1000)}),
+        );
         let huge_user = user(&"y".repeat(MAX_LINE + 10));
         let lines = [
             "no es json".to_string(),
@@ -959,7 +1298,10 @@ mod tests {
             user("sobrevive"),
         ];
         let m = index_lines(&t, ID1, &lines);
-        assert_eq!((m.prompts, m.first_prompt.as_deref(), m.id.as_str()), (1, Some("sobrevive"), ID1));
+        assert_eq!(
+            (m.prompts, m.first_prompt.as_deref(), m.id.as_str()),
+            (1, Some("sobrevive"), ID1)
+        );
         assert_eq!(m.model, None);
         assert!(!m.hidden);
 
@@ -973,7 +1315,10 @@ mod tests {
     #[test]
     fn unreadable_file_keeps_the_previous_entry() {
         let t = Tmp::new("gone");
-        let p = t.write(&format!("sessions/2026/07/16/{}", rollout_name(ID1)), &format!("{}\n{}\n", meta_line(ID1, json!({})), user("hola")));
+        let p = t.write(
+            &format!("sessions/2026/07/16/{}", rollout_name(ID1)),
+            &format!("{}\n{}\n", meta_line(ID1, json!({})), user("hola")),
+        );
         let m = index_one(&p, None);
         std::fs::remove_file(&p).unwrap();
         assert_eq!(index_one(&p, Some(&m)), m);
@@ -983,7 +1328,12 @@ mod tests {
     // ---- títulos
 
     fn meta_with(id: &str) -> SessionMeta {
-        SessionMeta { harness: Harness::Codex, id: id.to_string(), has_messages: true, ..Default::default() }
+        SessionMeta {
+            harness: Harness::Codex,
+            id: id.to_string(),
+            has_messages: true,
+            ..Default::default()
+        }
     }
 
     #[test]
@@ -1026,7 +1376,10 @@ mod tests {
         // Sin archivo no pasa nada.
         finish(&t.0, &mut metas);
         assert_eq!(metas[Path::new(ID1)].ai_title, None);
-        let idx = t.write("session_index.jsonl", &json!({"id": ID1, "thread_name": "uno"}).to_string());
+        let idx = t.write(
+            "session_index.jsonl",
+            &json!({"id": ID1, "thread_name": "uno"}).to_string(),
+        );
         finish(&t.0, &mut metas);
         assert_eq!(metas[Path::new(ID1)].ai_title.as_deref(), Some("uno"));
         // Cambia el tamaño: se relee.
@@ -1043,13 +1396,37 @@ mod tests {
     fn header_with_odd_types_is_still_read_and_classified() {
         let t = Tmp::new("odd");
         // Tipos raros en campos que no interesan no pierden el encabezado.
-        let m = index_lines(&t, ID1, &[meta_line(ID1, json!({"git": "roto", "agent_path": 5, "dynamic_tools": [1, {"a": null}], "cli_version": 7})), user("hola")]);
+        let m = index_lines(
+            &t,
+            ID1,
+            &[
+                meta_line(
+                    ID1,
+                    json!({"git": "roto", "agent_path": 5, "dynamic_tools": [1, {"a": null}], "cli_version": 7}),
+                ),
+                user("hola"),
+            ],
+        );
         assert!(!m.hidden && m.cwd.is_some() && m.started_ms.is_some() && m.git_branch.is_none());
         // Un subagente con tipos raros sigue oculto.
-        let m = index_lines(&t, ID2, &[meta_line(ID2, json!({"source": {"subagent": 3}, "git": 1})), user("hola")]);
+        let m = index_lines(
+            &t,
+            ID2,
+            &[
+                meta_line(ID2, json!({"source": {"subagent": 3}, "git": 1})),
+                user("hola"),
+            ],
+        );
         assert!(m.hidden);
         // `source` de un tipo imposible = no interactiva.
-        assert!(index_lines(&t, ID3, &[meta_line(ID3, json!({"source": 7})), user("hola")]).hidden);
+        assert!(
+            index_lines(
+                &t,
+                ID3,
+                &[meta_line(ID3, json!({"source": 7})), user("hola")]
+            )
+            .hidden
+        );
     }
 
     #[test]
@@ -1059,7 +1436,10 @@ mod tests {
         let first = meta_line(ID1, json!({"id": null, "timestamp": null, "cwd": "/a"}));
         let parent = meta_line(ID2, json!({"cwd": "/b", "source": "exec"}));
         let m = index_lines(&t, ID1, &[first, parent, user("hola")]);
-        assert_eq!((m.id.as_str(), m.cwd.as_deref(), m.hidden), (ID1, Some("/a"), false));
+        assert_eq!(
+            (m.id.as_str(), m.cwd.as_deref(), m.hidden),
+            (ID1, Some("/a"), false)
+        );
     }
 
     #[test]
@@ -1067,7 +1447,10 @@ mod tests {
         let t = Tmp::new("cwds");
         for (raw, want) in [
             (r"\\?\UNC\srv\share\proyecto", r"\\srv\share\proyecto"),
-            (r"C:\Users\demo\Mis proyectos\año ñandú", r"C:\Users\demo\Mis proyectos\año ñandú"),
+            (
+                r"C:\Users\demo\Mis proyectos\año ñandú",
+                r"C:\Users\demo\Mis proyectos\año ñandú",
+            ),
             ("/home/demo/proyecto/", "/home/demo/proyecto/"),
             ("  /home/demo/x  ", "/home/demo/x"),
         ] {
@@ -1083,7 +1466,13 @@ mod tests {
     #[test]
     fn user_message_content_variants() {
         let t = Tmp::new("content");
-        let raw = |content: Value| line("2026-07-16T13:17:50.200Z", "event_msg", json!({"type": "item_completed", "item": {"type": "UserMessage", "content": content}}));
+        let raw = |content: Value| {
+            line(
+                "2026-07-16T13:17:50.200Z",
+                "event_msg",
+                json!({"type": "item_completed", "item": {"type": "UserMessage", "content": content}}),
+            )
+        };
         let m = index_lines(
             &t,
             ID1,
@@ -1092,25 +1481,56 @@ mod tests {
                 raw(json!("texto suelto")),
                 raw(json!(null)),
                 raw(json!(12)),
-                raw(json!([{"type": 3, "text": "x"}, {"text": "sin tipo"}, "cadena", {"type": "text", "text": 9}])),
-                raw(json!([{"type": "input_text", "text": "parte "}, {"type": "text", "text": "dos"}])),
+                raw(
+                    json!([{"type": 3, "text": "x"}, {"text": "sin tipo"}, "cadena", {"type": "text", "text": 9}]),
+                ),
+                raw(
+                    json!([{"type": "input_text", "text": "parte "}, {"type": "text", "text": "dos"}]),
+                ),
             ],
         );
-        assert_eq!((m.prompts, m.first_prompt.as_deref(), m.last_prompt.as_deref()), (2, Some("texto suelto"), Some("parte dos")));
+        assert_eq!(
+            (
+                m.prompts,
+                m.first_prompt.as_deref(),
+                m.last_prompt.as_deref()
+            ),
+            (2, Some("texto suelto"), Some("parte dos"))
+        );
     }
 
     #[test]
     fn pasted_markup_is_a_human_prompt() {
         let t = Tmp::new("markup");
         // Observado con datos reales: HTML pegado por la persona (empieza por `<`) es un prompt.
-        let m = index_lines(&t, ID1, &[meta_line(ID1, json!({})), user("<header class=\"a\">hola</header> arréglalo"), user("[Request interrupted] sigue"), user("<turn_aborted>x</turn_aborted>")]);
-        assert_eq!((m.prompts, m.first_prompt.as_deref()), (2, Some("<header class=\"a\">hola</header> arréglalo")));
+        let m = index_lines(
+            &t,
+            ID1,
+            &[
+                meta_line(ID1, json!({})),
+                user("<header class=\"a\">hola</header> arréglalo"),
+                user("[Request interrupted] sigue"),
+                user("<turn_aborted>x</turn_aborted>"),
+            ],
+        );
+        assert_eq!(
+            (m.prompts, m.first_prompt.as_deref()),
+            (2, Some("<header class=\"a\">hola</header> arréglalo"))
+        );
     }
 
     #[test]
     fn crlf_and_blank_lines_are_tolerated() {
         let t = Tmp::new("crlf");
-        let text = [meta_line(ID1, json!({})), String::new(), user("hola"), "   ".into(), event("task_started")].join("\r\n") + "\r\n";
+        let text = [
+            meta_line(ID1, json!({})),
+            String::new(),
+            user("hola"),
+            "   ".into(),
+            event("task_started"),
+        ]
+        .join("\r\n")
+            + "\r\n";
         let p = t.write(&format!("sessions/2026/07/16/{}", rollout_name(ID1)), &text);
         let m = index_one(&p, None);
         assert_eq!((m.prompts, m.busy, m.id.as_str()), (1, true, ID1));
@@ -1164,8 +1584,14 @@ mod tests {
     #[test]
     fn second_pass_is_identical_and_titles_are_stable() {
         let t = Tmp::new("stable");
-        let p = t.write(&format!("sessions/2026/07/16/{}", rollout_name(ID1)), &([meta_line(ID1, json!({})), user("hola")].join("\n") + "\n"));
-        t.write("session_index.jsonl", &json!({"id": ID1, "thread_name": "Nombre"}).to_string());
+        let p = t.write(
+            &format!("sessions/2026/07/16/{}", rollout_name(ID1)),
+            &([meta_line(ID1, json!({})), user("hola")].join("\n") + "\n"),
+        );
+        t.write(
+            "session_index.jsonl",
+            &json!({"id": ID1, "thread_name": "Nombre"}).to_string(),
+        );
         let mut prev = Prev::new();
         let mut snapshots = Vec::new();
         for _ in 0..3 {
@@ -1188,8 +1614,14 @@ mod tests {
     fn duplicated_thread_ids_in_different_files_are_both_indexed() {
         let t = Tmp::new("dups");
         // Un rollout copiado a mano con otro nombre: el catálogo decide cuál gana por id.
-        let a = t.write(&format!("sessions/2026/07/16/{}", rollout_name(ID1)), &([meta_line(ID1, json!({})), user("a")].join("\n") + "\n"));
-        let b = t.write(&format!("sessions/2026/07/17/rollout-2026-07-17T09-17-40-{ID2}.jsonl"), &([meta_line(ID1, json!({})), user("b")].join("\n") + "\n"));
+        let a = t.write(
+            &format!("sessions/2026/07/16/{}", rollout_name(ID1)),
+            &([meta_line(ID1, json!({})), user("a")].join("\n") + "\n"),
+        );
+        let b = t.write(
+            &format!("sessions/2026/07/17/rollout-2026-07-17T09-17-40-{ID2}.jsonl"),
+            &([meta_line(ID1, json!({})), user("b")].join("\n") + "\n"),
+        );
         assert_eq!(units(&t.0).len(), 2);
         assert_eq!(index_one(&a, None).id, index_one(&b, None).id);
     }
@@ -1217,13 +1649,22 @@ mod tests {
         finish(&t.0, &mut metas);
         assert_eq!(metas[Path::new(ID1)].ai_title.as_deref(), Some("bueno"));
         assert_eq!(metas[Path::new(ID2)].ai_title, None);
-        assert!(metas[Path::new(ID3)].ai_title.as_deref().is_some_and(|n| n.chars().count() < 300));
+        assert!(
+            metas[Path::new(ID3)]
+                .ai_title
+                .as_deref()
+                .is_some_and(|n| n.chars().count() < 300)
+        );
     }
 
     // ---- argumentos
 
     fn opts(model: Option<&str>, perm: Option<&str>) -> LaunchOptions {
-        LaunchOptions { model: model.map(String::from), permission_mode: perm.map(String::from), ..Default::default() }
+        LaunchOptions {
+            model: model.map(String::from),
+            permission_mode: perm.map(String::from),
+            ..Default::default()
+        }
     }
 
     fn s(v: &[&str]) -> Vec<String> {
@@ -1233,18 +1674,56 @@ mod tests {
     #[test]
     fn args_for_new_resume_and_fork() {
         assert_eq!(args(&Mode::New, &opts(None, None)), (vec![], None));
-        assert_eq!(args(&Mode::New, &opts(Some("gpt-5.5"), Some("ask"))), (s(&["--model", "gpt-5.5", "-a", "on-request", "-s", "workspace-write"]), None));
-        assert_eq!(args(&Mode::Resume("abc".into()), &opts(None, None)), (s(&["resume", "abc"]), Some("abc".into())));
         assert_eq!(
-            args(&Mode::Resume("abc".into()), &opts(Some(" gpt-5.4 "), Some("read-only"))),
-            (s(&["resume", "abc", "--model", "gpt-5.4", "-s", "read-only"]), Some("abc".into()))
+            args(&Mode::New, &opts(Some("gpt-5.5"), Some("ask"))),
+            (
+                s(&[
+                    "--model",
+                    "gpt-5.5",
+                    "-a",
+                    "on-request",
+                    "-s",
+                    "workspace-write"
+                ]),
+                None
+            )
         );
-        assert_eq!(args(&Mode::Fork("abc".into()), &opts(Some("m"), Some("bypass"))), (s(&["fork", "abc", "--model", "m", "--dangerously-bypass-approvals-and-sandbox"]), None));
+        assert_eq!(
+            args(&Mode::Resume("abc".into()), &opts(None, None)),
+            (s(&["resume", "abc"]), Some("abc".into()))
+        );
+        assert_eq!(
+            args(
+                &Mode::Resume("abc".into()),
+                &opts(Some(" gpt-5.4 "), Some("read-only"))
+            ),
+            (
+                s(&["resume", "abc", "--model", "gpt-5.4", "-s", "read-only"]),
+                Some("abc".into())
+            )
+        );
+        assert_eq!(
+            args(&Mode::Fork("abc".into()), &opts(Some("m"), Some("bypass"))),
+            (
+                s(&[
+                    "fork",
+                    "abc",
+                    "--model",
+                    "m",
+                    "--dangerously-bypass-approvals-and-sandbox"
+                ]),
+                None
+            )
+        );
     }
 
     #[test]
     fn name_and_worktree_are_ignored() {
-        let o = LaunchOptions { name: Some("x".into()), worktree: Some("w".into()), ..Default::default() };
+        let o = LaunchOptions {
+            name: Some("x".into()),
+            worktree: Some("w".into()),
+            ..Default::default()
+        };
         assert_eq!(args(&Mode::New, &o).0, Vec::<String>::new());
     }
 
@@ -1253,16 +1732,36 @@ mod tests {
         for p in INFO.permissions {
             let (a, _) = args(&Mode::New, &opts(None, Some(p.value)));
             assert_eq!(a.is_empty(), p.value.is_empty(), "{}", p.value);
-            assert!(p.value.bytes().all(|b| b.is_ascii_lowercase() || b == b'-'), "{}", p.value);
+            assert!(
+                p.value.bytes().all(|b| b.is_ascii_lowercase() || b == b'-'),
+                "{}",
+                p.value
+            );
             assert!(p.value.is_empty() || !p.hint.is_empty());
         }
-        assert_eq!(args(&Mode::New, &opts(None, Some("acceptEdits"))).0, Vec::<String>::new());
-        assert_eq!(args(&Mode::New, &opts(Some(""), Some(""))).0, Vec::<String>::new());
-        assert_eq!(args(&Mode::New, &opts(None, Some("never-ask"))).0, s(&["-a", "never", "-s", "workspace-write"]));
+        assert_eq!(
+            args(&Mode::New, &opts(None, Some("acceptEdits"))).0,
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            args(&Mode::New, &opts(Some(""), Some(""))).0,
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            args(&Mode::New, &opts(None, Some("never-ask"))).0,
+            s(&["-a", "never", "-s", "workspace-write"])
+        );
         // `--approve-for-me` no sale en `--help` y los Codex anteriores a 0.170 lo rechazan: no se ofrece.
-        assert_eq!(args(&Mode::New, &opts(None, Some("auto-review"))).0, Vec::<String>::new());
+        assert_eq!(
+            args(&Mode::New, &opts(None, Some("auto-review"))).0,
+            Vec::<String>::new()
+        );
         // `--full-auto` ya no existe en Codex.
-        assert!(INFO.permissions.iter().all(|p| !permission_flags(p.value).contains(&"--full-auto")));
+        assert!(
+            INFO.permissions
+                .iter()
+                .all(|p| !permission_flags(p.value).contains(&"--full-auto"))
+        );
     }
 
     #[test]
@@ -1282,17 +1781,35 @@ mod tests {
         assert_eq!(locate_in(Some(&local), &user, &chome), None);
 
         // Extensión de VS Code (con una plataforma que no es la nuestra).
-        let plat = if cfg!(windows) { "windows-x86_64" } else { "linux-x86_64" };
-        let other = if cfg!(windows) { "linux-x86_64" } else { "windows-x86_64" };
-        let ext = t.write(&format!("user/.vscode/extensions/openai.chatgpt-26.1106/bin/{plat}/{EXE}"), "x");
-        t.write(&format!("user/.vscode/extensions/openai.chatgpt-26.1106/bin/{other}/{EXE}"), "x");
-        t.write(&format!("user/.vscode/extensions/otra.extension-1/bin/{plat}/{EXE}"), "x");
+        let plat = if cfg!(windows) {
+            "windows-x86_64"
+        } else {
+            "linux-x86_64"
+        };
+        let other = if cfg!(windows) {
+            "linux-x86_64"
+        } else {
+            "windows-x86_64"
+        };
+        let ext = t.write(
+            &format!("user/.vscode/extensions/openai.chatgpt-26.1106/bin/{plat}/{EXE}"),
+            "x",
+        );
+        t.write(
+            &format!("user/.vscode/extensions/openai.chatgpt-26.1106/bin/{other}/{EXE}"),
+            "x",
+        );
+        t.write(
+            &format!("user/.vscode/extensions/otra.extension-1/bin/{plat}/{EXE}"),
+            "x",
+        );
         assert_eq!(locate_in(Some(&local), &user, &chome), Some(ext.clone()));
 
         // Entre la app de escritorio y la extensión gana el ejecutable más reciente.
         let age = |p: &Path, secs: u64| {
             let f = std::fs::File::options().write(true).open(p).unwrap();
-            f.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs)).unwrap();
+            f.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs))
+                .unwrap();
         };
         let old = t.write(&format!("local/OpenAI/Codex/bin/aaaa/{EXE}"), "x");
         let new = t.write(&format!("local/OpenAI/Codex/bin/bbbb/{EXE}"), "x");
@@ -1307,7 +1824,13 @@ mod tests {
 
         // Instalación gestionada en CODEX_HOME.
         let t2 = Tmp::new("locate2");
-        let managed = t2.write(&format!("chome/packages/app-server-daemon/current/bin/{EXE}"), "x");
-        assert_eq!(locate_in(None, &t2.0.join("user"), &t2.0.join("chome")), Some(managed));
+        let managed = t2.write(
+            &format!("chome/packages/app-server-daemon/current/bin/{EXE}"),
+            "x",
+        );
+        assert_eq!(
+            locate_in(None, &t2.0.join("user"), &t2.0.join("chome")),
+            Some(managed)
+        );
     }
 }

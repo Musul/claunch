@@ -1,9 +1,12 @@
 //! Catálogo de repos y sesiones, y el hilo que lo mantiene al día.
 
+pub mod accounts;
+pub mod context_estimate;
 pub mod external;
 pub mod graph;
 pub mod limits;
 pub mod live;
+pub mod process_history;
 mod procs;
 pub mod prompt_index;
 pub mod repos;
@@ -12,9 +15,9 @@ pub mod usage;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use rayon::prelude::*;
@@ -42,6 +45,11 @@ pub struct Session {
     pub worktree: Option<String>,
     /// Origen y destinos de traspaso (ver `handoff::decorate`).
     pub handoff: crate::handoff::Marks,
+    /// Último inventario durable de procesos observados bajo esta sesión.
+    pub processes: Vec<live::TrackedProcess>,
+    pub process_set_name: Option<String>,
+    /// Transiciones durables consultables por los agentes vía CLI/MCP.
+    pub process_events: Vec<process_history::ProcessEvent>,
 }
 
 #[derive(Debug, Clone)]
@@ -67,7 +75,10 @@ pub struct Catalog {
 
 impl Catalog {
     pub fn build(metas: &[SessionMeta], scanned: &[PathBuf]) -> Catalog {
-        let mut metas: Vec<&SessionMeta> = metas.iter().filter(|m| m.has_messages && !m.hidden && m.cwd.is_some()).collect();
+        let mut metas: Vec<&SessionMeta> = metas
+            .iter()
+            .filter(|m| m.has_messages && !m.hidden && m.cwd.is_some())
+            .collect();
         metas.sort_by_key(|m| std::cmp::Reverse(m.mtime_ms));
 
         let cwds: Vec<String> = {
@@ -84,25 +95,36 @@ impl Catalog {
         let new_repo = |root: &Path, kind: RootKind| Repo {
             key: paths::key(root),
             root: paths::normalize(root),
-            name: root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| root.display().to_string()),
+            name: root
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| root.display().to_string()),
             kind,
             exists: root.is_dir(),
             last_activity_ms: 0,
             sessions: Vec::new(),
         };
         for root in scanned {
-            repo_map.entry(paths::key(root)).or_insert_with(|| new_repo(root, RootKind::Git));
+            repo_map
+                .entry(paths::key(root))
+                .or_insert_with(|| new_repo(root, RootKind::Git));
         }
 
         let mut sessions = Vec::with_capacity(metas.len());
         for m in metas {
             let cwd = m.cwd.as_deref().unwrap_or_default();
-            let Some(p) = placements.get(&paths::key(Path::new(cwd))) else { continue };
+            let Some(p) = placements.get(&paths::key(Path::new(cwd))) else {
+                continue;
+            };
             let repo_key = paths::key(&p.root);
-            let repo = repo_map.entry(repo_key.clone()).or_insert_with(|| new_repo(&p.root, p.kind.clone()));
+            let repo = repo_map
+                .entry(repo_key.clone())
+                .or_insert_with(|| new_repo(&p.root, p.kind.clone()));
             repo.sessions.push(sessions.len());
             repo.last_activity_ms = repo.last_activity_ms.max(m.mtime_ms);
             let launch_cwd = m.harness.launch_cwd(Path::new(cwd));
+            let (processes, process_set_name, process_events) =
+                process_history::load(m.harness, &m.id);
             sessions.push(Session {
                 cwd_exists: launch_cwd.is_dir(),
                 launch_cwd,
@@ -111,18 +133,25 @@ impl Catalog {
                 subpath: p.subpath.clone(),
                 worktree: p.worktree.clone(),
                 handoff: Default::default(),
+                processes,
+                process_set_name,
+                process_events,
             });
         }
 
         let mut repo_list: Vec<Repo> = repo_map.into_values().collect();
         repo_list.par_iter_mut().for_each(|r| {
             if r.kind == RootKind::Git
-                && let Some(t) = repos::git_activity_ms(&r.root) {
-                    r.last_activity_ms = r.last_activity_ms.max(t);
-                }
+                && let Some(t) = repos::git_activity_ms(&r.root)
+            {
+                r.last_activity_ms = r.last_activity_ms.max(t);
+            }
         });
         repo_list.sort_by(|a, b| {
-            b.exists.cmp(&a.exists).then(b.last_activity_ms.cmp(&a.last_activity_ms)).then(a.name.cmp(&b.name))
+            b.exists
+                .cmp(&a.exists)
+                .then(b.last_activity_ms.cmp(&a.last_activity_ms))
+                .then(a.name.cmp(&b.name))
         });
 
         // Ante un id repetido gana la sesión más reciente (van de nueva a vieja).
@@ -130,8 +159,17 @@ impl Catalog {
         for (i, s) in sessions.iter().enumerate() {
             by_id.entry(s.meta.id.clone()).or_insert(i);
         }
-        let repo_by_key = repo_list.iter().enumerate().map(|(i, r)| (r.key.clone(), i)).collect();
-        Catalog { sessions, by_id, repos: repo_list, repo_by_key }
+        let repo_by_key = repo_list
+            .iter()
+            .enumerate()
+            .map(|(i, r)| (r.key.clone(), i))
+            .collect();
+        Catalog {
+            sessions,
+            by_id,
+            repos: repo_list,
+            repo_by_key,
+        }
     }
 
     pub fn session(&self, id: &str) -> Option<&Session> {
@@ -177,13 +215,18 @@ fn index_path() -> PathBuf {
 /// cual: sus sesiones se leen igual (sin `harness` son de Claude) y conserva
 /// los alias aprendidos, que no se pueden volver a deducir de sesiones cerradas.
 fn load_index() -> IndexFile {
-    let Ok(bytes) = std::fs::read(index_path()) else { return IndexFile::default() };
+    let Ok(bytes) = std::fs::read(index_path()) else {
+        return IndexFile::default();
+    };
     parse_index(&bytes)
 }
 
 fn parse_index(bytes: &[u8]) -> IndexFile {
     match serde_json::from_slice::<IndexFile>(bytes) {
-        Ok(i) if i.version == INDEX_VERSION || i.version == 2 => IndexFile { version: INDEX_VERSION, ..i },
+        Ok(i) if i.version == INDEX_VERSION || i.version == 2 => IndexFile {
+            version: INDEX_VERSION,
+            ..i
+        },
         Ok(_) => IndexFile::default(),
         Err(e) => {
             crate::warn_log!("índice ilegible, se reconstruye: {e}");
@@ -193,9 +236,16 @@ fn parse_index(bytes: &[u8]) -> IndexFile {
 }
 
 fn save_index(sessions: &[SessionMeta], roots: &[PathBuf], aliases: &Aliases) {
-    let file = IndexFile { version: INDEX_VERSION, sessions: sessions.to_vec(), roots: roots.to_vec(), aliases: aliases.clone() };
+    let file = IndexFile {
+        version: INDEX_VERSION,
+        sessions: sessions.to_vec(),
+        roots: roots.to_vec(),
+        aliases: aliases.clone(),
+    };
     // Privado (0600 en Unix): lleva el primer y el último prompt de cada sesión.
-    let result = serde_json::to_vec(&file).map_err(anyhow::Error::from).and_then(|b| crate::util::write_private(&index_path(), &b));
+    let result = serde_json::to_vec(&file)
+        .map_err(anyhow::Error::from)
+        .and_then(|b| crate::util::write_private(&index_path(), &b));
     if let Err(e) = result {
         crate::warn_log!("no se pudo guardar el índice: {e}");
     }
@@ -227,12 +277,18 @@ pub struct ScanConfig {
 impl ScanConfig {
     /// Carpeta de datos del harness, si está activo.
     pub fn home(&self, h: Harness) -> Option<&Path> {
-        self.sources.iter().find(|(x, _)| *x == h).map(|(_, home)| home.as_path())
+        self.sources
+            .iter()
+            .find(|(x, _)| *x == h)
+            .map(|(_, home)| home.as_path())
     }
 }
 
 pub enum WorkerMsg {
-    Progress { done: usize, total: usize },
+    Progress {
+        done: usize,
+        total: usize,
+    },
     Catalog(Arc<Catalog>),
     Live(Arc<HashMap<String, LiveSession>>),
     Aliases(Arc<Aliases>),
@@ -286,14 +342,28 @@ impl State {
         let mut metas: HashMap<Harness, Prev> = HashMap::new();
         for m in cached.sessions {
             if cfg.home(m.harness).is_some() {
-                metas.entry(m.harness).or_default().insert(m.harness.index_key(&m), m);
+                metas
+                    .entry(m.harness)
+                    .or_default()
+                    .insert(m.harness.index_key(&m), m);
             }
         }
-        State { cfg, metas, roots: cached.roots, aliases: cached.aliases, saved_at: None, external: external::Tracker::default(), prompts: None }
+        State {
+            cfg,
+            metas,
+            roots: cached.roots,
+            aliases: cached.aliases,
+            saved_at: None,
+            external: external::Tracker::default(),
+            prompts: None,
+        }
     }
 
     fn all_metas(&self) -> Vec<SessionMeta> {
-        self.metas.values().flat_map(|m| m.values().cloned()).collect()
+        self.metas
+            .values()
+            .flat_map(|m| m.values().cloned())
+            .collect()
     }
 
     /// Reindexa lo que cambió en todos los harness; devuelve `true` si algo cambió.
@@ -302,7 +372,11 @@ impl State {
             .cfg
             .sources
             .iter()
-            .flat_map(|(h, home)| h.units(home).into_iter().map(move |u| (*h, home.as_path(), u)))
+            .flat_map(|(h, home)| {
+                h.units(home)
+                    .into_iter()
+                    .map(move |u| (*h, home.as_path(), u))
+            })
             .collect();
         let total = units.len();
         // Sin sesiones (instalación nueva) el bucle no avisa nunca: quien espera
@@ -320,10 +394,11 @@ impl State {
                 let n = done.fetch_add(1, Ordering::Relaxed) + 1;
                 if report
                     && let Ok(mut t) = last_report.lock()
-                        && (t.elapsed() > Duration::from_millis(60) || n == total) {
-                            *t = Instant::now();
-                            let _ = tx.send(WorkerMsg::Progress { done: n, total });
-                        }
+                    && (t.elapsed() > Duration::from_millis(60) || n == total)
+                {
+                    *t = Instant::now();
+                    let _ = tx.send(WorkerMsg::Progress { done: n, total });
+                }
                 (*h, found)
             })
             .collect();
@@ -362,26 +437,52 @@ impl State {
     /// Sesiones vivas: las que publica Claude (con sus subagentes activos; de
     /// ellas se aprenden alias nuevos) y las que claunch abrió con otro harness.
     fn scan_live(&mut self) -> (HashMap<String, LiveSession>, bool) {
-        let mut live = self.cfg.home(Harness::Claude).map(live::scan).unwrap_or_default();
+        let mut live = self
+            .cfg
+            .home(Harness::Claude)
+            .map(live::scan)
+            .unwrap_or_default();
         let mut learned = false;
         let claude = self.metas.get(&Harness::Claude);
         for l in live.values_mut() {
-            for alias in [l.socket.as_ref().map(|s| format!("uds:{s}")), l.bridge_id.as_ref().map(|b| format!("bridge:{b}"))]
-                .into_iter()
-                .flatten()
+            for alias in [
+                l.socket.as_ref().map(|s| format!("uds:{s}")),
+                l.bridge_id.as_ref().map(|b| format!("bridge:{b}")),
+            ]
+            .into_iter()
+            .flatten()
             {
                 if self.aliases.get(&alias) != Some(&l.session_id) {
                     self.aliases.insert(alias, l.session_id.clone());
                     learned = true;
                 }
             }
-            let file = claude.and_then(|metas| metas.values().find(|m| m.id == l.session_id)).map(|m| m.file.clone());
+            let file = claude
+                .and_then(|metas| metas.values().find(|m| m.id == l.session_id))
+                .map(|m| m.file.clone());
             l.subagents = file.map(|f| active_subagents(&f)).unwrap_or(0);
         }
-        let markers: Vec<live::Marker> =
-            live::scan_markers(&self.cfg.markers).into_iter().filter(|m| self.cfg.home(m.harness).is_some()).collect();
+        let mut markers: Vec<live::Marker> = live::scan_markers(&self.cfg.markers)
+            .into_iter()
+            .filter(|m| self.cfg.home(m.harness).is_some())
+            .collect();
+        // El supervisor persistente actualiza los árboles aunque esta TUI no
+        // esté abierta. Conservamos el sondeo en el cliente como fallback si
+        // el supervisor no está disponible (Windows o error de IPC).
+        if !crate::runtime::client::monitoring_active() {
+            let process_snapshot = procs::list();
+            let now = crate::util::now_ms();
+            for marker in &mut markers {
+                if refresh_process_inventory(marker, &process_snapshot, now) {
+                    live::save(&self.cfg.markers, marker);
+                }
+            }
+        }
         // Procesos que abrió claunch: ni ellos ni sus descendientes son externos.
-        let own: Vec<(u32, Option<String>)> = markers.iter().map(|m| (m.pid, m.proc_start.clone())).collect();
+        let own: Vec<(u32, Option<String>)> = markers
+            .iter()
+            .map(|m| (m.pid, m.proc_start.clone()))
+            .collect();
         self.add_markers(&mut live, markers);
         self.external.scan(&self.cfg, &self.metas, &own, &mut live);
         (live, learned)
@@ -391,7 +492,8 @@ impl State {
     /// publica las suyas: primero los avisos que conocen su sesión y luego los
     /// de sesiones nuevas sin id.
     fn add_markers(&self, live: &mut HashMap<String, LiveSession>, markers: Vec<live::Marker>) {
-        let (known, unknown): (Vec<_>, Vec<_>) = markers.into_iter().partition(|m| m.session_id.is_some());
+        let (known, unknown): (Vec<_>, Vec<_>) =
+            markers.into_iter().partition(|m| m.session_id.is_some());
         for m in known {
             let id = m.session_id.clone();
             self.add_marker(live, m, id);
@@ -404,6 +506,9 @@ impl State {
                 m.session_id = guess.session;
                 m.not_mine.extend(guess.not_mine);
                 live::save(&self.cfg.markers, &m);
+                if let Err(err) = process_history::archive(&m) {
+                    crate::warn_log!("process-history: no se pudo vincular el marcador: {err:#}");
+                }
             }
             let id = m.session_id.clone();
             self.add_marker(live, m, id);
@@ -412,7 +517,12 @@ impl State {
 
     /// Añade a `live` la sesión de un aviso. Sin sesión conocida cuenta como
     /// abierta con un id provisional.
-    fn add_marker(&self, live: &mut HashMap<String, LiveSession>, m: live::Marker, session: Option<String>) {
+    fn add_marker(
+        &self,
+        live: &mut HashMap<String, LiveSession>,
+        m: live::Marker,
+        session: Option<String>,
+    ) {
         // El proceso vive: lo último que guardó el harness dice si trabaja,
         // pero solo si lo guardó este proceso. Un «trabajando» anterior a su
         // arranque es de un proceso que murió a medias. Sin sesión en el
@@ -420,10 +530,16 @@ impl State {
         let status = session
             .as_ref()
             .and_then(|id| self.metas.get(&m.harness)?.values().find(|s| &s.id == id))
-            .map(|s| if s.busy && s.mtime_ms >= m.started_ms - MARKER_SLACK_MS { "busy" } else { "idle" })
+            .map(|s| {
+                if s.busy && s.mtime_ms >= m.started_ms - MARKER_SLACK_MS {
+                    "busy"
+                } else {
+                    "idle"
+                }
+            })
             .unwrap_or_default();
         let id = session.unwrap_or_else(|| format!("claunch:{}", m.pid));
-        live.entry(id.clone()).or_insert(LiveSession {
+        let session = live.entry(id.clone()).or_insert(LiveSession {
             harness: m.harness,
             pid: m.pid,
             session_id: id,
@@ -432,8 +548,19 @@ impl State {
             status: status.into(),
             name: Some(m.title).filter(|t| !t.is_empty()),
             started_ms: m.started_ms,
+            processes: m.processes,
+            set_name: m.set_name.clone(),
             ..Default::default()
         });
+        if session.set_name.is_none() {
+            session.set_name = m.set_name;
+        }
+        if session.coordination_run_id.is_none() {
+            session.coordination_run_id = m.coordination_run_id;
+        }
+        if session.coordination_member_id.is_none() {
+            session.coordination_member_id = m.coordination_member_id;
+        }
     }
 
     /// Sesión de cada aviso sin id (sesiones nuevas de un harness que no deja
@@ -446,9 +573,15 @@ impl State {
     /// cuando nació ([`Harness::first_session_window_ms`]). Si no, no se
     /// adivina: se descarta para todos y esos procesos siguen abiertos con id
     /// provisional, que es preferible a atribuir a una pestaña la sesión de otra.
-    fn guess_sessions(&self, markers: &[live::Marker], taken: &HashMap<String, LiveSession>) -> Vec<Guess> {
+    fn guess_sessions(
+        &self,
+        markers: &[live::Marker],
+        taken: &HashMap<String, LiveSession>,
+    ) -> Vec<Guess> {
         let mut out: Vec<Guess> = markers.iter().map(|_| Guess::default()).collect();
-        let Some(earliest) = markers.iter().map(|m| m.started_ms).min() else { return out };
+        let Some(earliest) = markers.iter().map(|m| m.started_ms).min() else {
+            return out;
+        };
         let harnesses: HashSet<Harness> = markers.iter().map(|m| m.harness).collect();
         let mut sessions: Vec<(i64, &SessionMeta)> = harnesses
             .iter()
@@ -474,7 +607,11 @@ impl State {
                 })
                 .collect();
             let window = s.harness.first_session_window_ms();
-            let recent: Vec<usize> = could.iter().copied().filter(|&i| started <= markers[i].started_ms + window).collect();
+            let recent: Vec<usize> = could
+                .iter()
+                .copied()
+                .filter(|&i| started <= markers[i].started_ms + window)
+                .collect();
             let owner = match (&recent[..], &could[..]) {
                 ([i], _) | ([], [i]) => Some(*i),
                 _ => None,
@@ -491,13 +628,135 @@ impl State {
     }
 }
 
+/// Actualiza el inventario persistente de procesos que pertenecen al árbol de
+/// un arnés. Solo guarda nombre, pid e identidad del proceso; nunca argv.
+fn refresh_process_inventory(
+    marker: &mut live::Marker,
+    snapshot: &[procs::RawProc],
+    now: i64,
+) -> bool {
+    use live::TrackedProcess;
+
+    let before = marker.processes.clone();
+    let by_pid: HashMap<u32, &procs::RawProc> = snapshot.iter().map(|p| (p.pid, p)).collect();
+    let root = by_pid.get(&marker.pid).copied().filter(|p| {
+        marker
+            .proc_start
+            .as_deref()
+            .is_none_or(|s| s == p.proc_start)
+    });
+    // Una consulta vacía, un sistema no compatible o un fallo de lectura no
+    // demuestra que los procesos hayan terminado. El marcador ya comprobó por
+    // separado que su proceso principal sigue vivo.
+    let Some(root) = root else { return false };
+    let mut current = Vec::new();
+    for proc in snapshot {
+        let mut ancestor = proc;
+        let mut linked = false;
+        for _ in 0..128 {
+            if ancestor.pid == root.pid {
+                linked = ancestor.proc_start == root.proc_start;
+                break;
+            }
+            let Some(parent) = by_pid.get(&ancestor.ppid).copied() else {
+                break;
+            };
+            if parent.started_ms > ancestor.started_ms || parent.pid == ancestor.pid {
+                break;
+            }
+            ancestor = parent;
+        }
+        if linked {
+            current.push(proc);
+        }
+    }
+    let mut prior: HashMap<(u32, String), TrackedProcess> = marker
+        .processes
+        .drain(..)
+        .map(|p| ((p.pid, p.proc_start.clone()), p))
+        .collect();
+    for proc in current {
+        let key = (proc.pid, proc.proc_start.clone());
+        let mut item = prior.remove(&key).unwrap_or_else(|| TrackedProcess {
+            pid: proc.pid,
+            parent_pid: proc.ppid,
+            name: proc.name.clone(),
+            started_ms: proc.started_ms,
+            proc_start: proc.proc_start.clone(),
+            first_seen_ms: now,
+            last_seen_ms: now,
+            state: "running".into(),
+            ended_ms: None,
+            exit_code: None,
+            set_name: marker.set_name.clone(),
+            coordination_run_id: marker.coordination_run_id.clone(),
+            coordination_member_id: marker.coordination_member_id.clone(),
+            output_log_id: marker.output_log_id.clone(),
+        });
+        item.parent_pid = proc.ppid;
+        item.name.clone_from(&proc.name);
+        item.last_seen_ms = now;
+        item.state = "running".into();
+        item.ended_ms = None;
+        item.set_name.clone_from(&marker.set_name);
+        item.coordination_run_id
+            .clone_from(&marker.coordination_run_id);
+        item.coordination_member_id
+            .clone_from(&marker.coordination_member_id);
+        marker.processes.push(item);
+    }
+    for ((pid, proc_start), mut item) in prior {
+        if item.state == "ended" {
+            marker.processes.push(item);
+            continue;
+        }
+        let still_alive = live::process_alive(pid, Some(&proc_start));
+        item.state = if still_alive { "detached" } else { "ended" }.into();
+        item.ended_ms = (!still_alive).then_some(now);
+        marker.processes.push(item);
+    }
+    marker.processes.sort_by_key(|p| (p.started_ms, p.pid));
+    if marker.processes.len() > 500 {
+        let drop = marker.processes.len() - 500;
+        marker.processes.drain(..drop);
+    }
+    let changed = marker.processes != before;
+    if changed && let Err(err) = crate::data::process_history::archive(marker) {
+        crate::warn_log!("process-history: no se pudo guardar el inventario: {err:#}");
+    }
+    changed
+}
+
+/// Una pasada de supervisión, ejecutada por el daemon Unix en segundo plano.
+/// El inventario contiene identidad y nombre; nunca lee ni guarda argv.
+pub(crate) fn monitor_processes_once() {
+    let dir = live::markers_dir();
+    let mut markers = live::scan_markers(&dir);
+    if markers.is_empty() {
+        return;
+    }
+    let snapshot = procs::list();
+    if snapshot.is_empty() {
+        // Un fallo o una plataforma sin inventario no demuestra terminación.
+        return;
+    }
+    let now = crate::util::now_ms();
+    for marker in &mut markers {
+        if refresh_process_inventory(marker, &snapshot, now) {
+            live::save(&dir, marker);
+        }
+    }
+}
+
 /// Subagente activo: su `.jsonl` cambió hace menos de esto.
 const SUBAGENT_ACTIVE: Duration = Duration::from_secs(120);
 
 /// Cuenta `<sesión>/subagents/*.jsonl` modificados hace poco.
 fn active_subagents(session_file: &Path) -> usize {
     let dir = session_file.with_extension("").join("subagents");
-    let Ok(entries) = std::fs::read_dir(&dir) else { return 0 };
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return 0;
+    };
     let now = std::time::SystemTime::now();
     entries
         .flatten()
@@ -517,7 +776,10 @@ pub fn spawn_worker(cfg: ScanConfig) -> (Receiver<WorkerMsg>, Sender<WorkerCmd>)
     let (cmd_tx, cmd_rx) = mpsc::channel();
     let (index_tx, index_rx) = mpsc::channel();
     let limits = limits::spawn(&cfg, &tx);
-    let prompts = cfg.prompts.clone().map(|path| prompt_index::spawn(path, tx.clone()));
+    let prompts = cfg
+        .prompts
+        .clone()
+        .map(|path| prompt_index::spawn(path, tx.clone()));
     std::thread::Builder::new()
         .name("claunch-index".into())
         .spawn(move || worker(cfg, tx, index_rx, prompts))
@@ -533,7 +795,11 @@ pub fn spawn_worker(cfg: ScanConfig) -> (Receiver<WorkerMsg>, Sender<WorkerCmd>)
 /// en el primer índice de un historial grande) sin mirar su canal: si las de
 /// límites pasaran por él, la `r` del panel esperaría a que terminara. Cuando
 /// la interfaz suelta su emisor, se acaba y el índice se entera.
-fn route(cmds: Receiver<WorkerCmd>, index: Sender<WorkerCmd>, limits: Option<Sender<limits::LimitsCmd>>) {
+fn route(
+    cmds: Receiver<WorkerCmd>,
+    index: Sender<WorkerCmd>,
+    limits: Option<Sender<limits::LimitsCmd>>,
+) {
     for cmd in cmds {
         match cmd {
             WorkerCmd::Refresh => {
@@ -550,7 +816,12 @@ fn route(cmds: Receiver<WorkerCmd>, index: Sender<WorkerCmd>, limits: Option<Sen
     }
 }
 
-fn worker(cfg: ScanConfig, tx: Sender<WorkerMsg>, cmds: Receiver<WorkerCmd>, prompts: Option<Sender<Vec<SessionMeta>>>) {
+fn worker(
+    cfg: ScanConfig,
+    tx: Sender<WorkerMsg>,
+    cmds: Receiver<WorkerCmd>,
+    prompts: Option<Sender<Vec<SessionMeta>>>,
+) {
     let mut st = State::new(cfg, load_index());
     // Solo desde las publicaciones tras reindexar: el índice de disco puede
     // traer huellas viejas, y leer con ellas sería trabajo perdido.
@@ -589,7 +860,11 @@ fn worker(cfg: ScanConfig, tx: Sender<WorkerMsg>, cmds: Receiver<WorkerCmd>, pro
         }
         tick = tick.wrapping_add(1);
         let (live, learned) = st.scan_live();
-        if learned && tx.send(WorkerMsg::Aliases(Arc::new(st.aliases.clone()))).is_err() {
+        if learned
+            && tx
+                .send(WorkerMsg::Aliases(Arc::new(st.aliases.clone())))
+                .is_err()
+        {
             return;
         }
         if live != last_live {
@@ -614,7 +889,11 @@ mod tests {
         let base = std::env::temp_dir().join("claunch-tests").join(name);
         let _ = std::fs::remove_dir_all(&base);
         let sources = harnesses.iter().map(|h| (*h, base.join(h.id()))).collect();
-        ScanConfig { sources, markers: base.join("live"), ..Default::default() }
+        ScanConfig {
+            sources,
+            markers: base.join("live"),
+            ..Default::default()
+        }
     }
 
     fn meta(h: Harness, id: &str, cwd: &str, started_ms: i64) -> SessionMeta {
@@ -641,31 +920,50 @@ mod tests {
             Harness::Pi => std::env::var_os("PI_CODING_AGENT_SESSION_DIR").is_some(),
             _ => false,
         };
-        let all: Vec<Harness> = Harness::ALL.into_iter().filter(|h| !redirected(h)).collect();
+        let all: Vec<Harness> = Harness::ALL
+            .into_iter()
+            .filter(|h| !redirected(h))
+            .collect();
         let cfg = scan_config("empty-home", &all);
         std::fs::create_dir_all(cfg.home(Harness::Claude).unwrap().join("projects")).unwrap();
         let mut st = State::new(cfg, IndexFile::default());
         let (tx, rx) = mpsc::channel();
         assert!(!st.reindex(&tx, true));
-        assert!(matches!(rx.try_recv(), Ok(WorkerMsg::Progress { done: 0, total: 0 })));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(WorkerMsg::Progress { done: 0, total: 0 })
+        ));
     }
 
     #[test]
     fn reindex_reads_claude_sessions_and_notices_changes() {
         let cfg = scan_config("reindex", &[Harness::Claude]);
-        let proj = cfg.home(Harness::Claude).unwrap().join("projects").join("c--r-app");
+        let proj = cfg
+            .home(Harness::Claude)
+            .unwrap()
+            .join("projects")
+            .join("c--r-app");
         std::fs::create_dir_all(&proj).unwrap();
         let line = r#"{"type":"user","timestamp":"2026-11-02T14:44:11.943Z","cwd":"/r/app","message":{"role":"user","content":"hola"}}"#;
         std::fs::write(proj.join("s1.jsonl"), format!("{line}\n")).unwrap();
         let mut st = State::new(cfg, IndexFile::default());
         let (tx, _rx) = mpsc::channel();
         assert!(st.reindex(&tx, false));
-        assert!(!st.reindex(&tx, false), "sin cambios no hay nada que publicar");
+        assert!(
+            !st.reindex(&tx, false),
+            "sin cambios no hay nada que publicar"
+        );
         let metas = st.all_metas();
         assert_eq!(metas.len(), 1);
-        assert_eq!((metas[0].harness, metas[0].id.as_str(), metas[0].prompts), (Harness::Claude, "s1", 1));
+        assert_eq!(
+            (metas[0].harness, metas[0].id.as_str(), metas[0].prompts),
+            (Harness::Claude, "s1", 1)
+        );
         std::fs::remove_file(proj.join("s1.jsonl")).unwrap();
-        assert!(st.reindex(&tx, false), "una sesión borrada también es un cambio");
+        assert!(
+            st.reindex(&tx, false),
+            "una sesión borrada también es un cambio"
+        );
         assert!(st.all_metas().is_empty());
     }
 
@@ -673,7 +971,10 @@ mod tests {
     fn cached_sessions_of_disabled_harness_are_dropped() {
         let cached = IndexFile {
             version: INDEX_VERSION,
-            sessions: vec![meta(Harness::Claude, "c1", "/r/app", 1), meta(Harness::Codex, "x1", "/r/app", 2)],
+            sessions: vec![
+                meta(Harness::Claude, "c1", "/r/app", 1),
+                meta(Harness::Codex, "x1", "/r/app", 2),
+            ],
             ..Default::default()
         };
         let st = State::new(scan_config("disabled", &[Harness::Claude]), cached);
@@ -686,8 +987,19 @@ mod tests {
         let dir = std::env::temp_dir().join("claunch-tests").join("mixto");
         std::fs::create_dir_all(&dir).unwrap();
         let cwd = dir.to_string_lossy().into_owned();
-        let c = Catalog::build(&[meta(Harness::Claude, "c1", &cwd, 10), meta(Harness::Pi, "p1", &format!("{cwd}{}", paths::SEP), 20)], &[]);
-        let harnesses = |c: &Catalog| c.sessions.iter().map(|s| s.meta.harness).collect::<Vec<_>>();
+        let c = Catalog::build(
+            &[
+                meta(Harness::Claude, "c1", &cwd, 10),
+                meta(Harness::Pi, "p1", &format!("{cwd}{}", paths::SEP), 20),
+            ],
+            &[],
+        );
+        let harnesses = |c: &Catalog| {
+            c.sessions
+                .iter()
+                .map(|s| s.meta.harness)
+                .collect::<Vec<_>>()
+        };
         assert_eq!(harnesses(&c), [Harness::Pi, Harness::Claude]);
         // Las dos caen en el mismo repo, la más reciente primero.
         assert_eq!(c.repos.len(), 1);
@@ -696,7 +1008,10 @@ mod tests {
         assert_eq!(c.session("c1").unwrap().launch_cwd, paths::normalize(&dir));
         assert_eq!(c.session("p1").unwrap().launch_cwd, paths::natural(&dir));
         // Las ocultas (subagentes, archivadas) siguen en el índice pero no se listan.
-        let hidden = SessionMeta { hidden: true, ..meta(Harness::Codex, "hija", &cwd, 30) };
+        let hidden = SessionMeta {
+            hidden: true,
+            ..meta(Harness::Codex, "hija", &cwd, 30)
+        };
         let c = Catalog::build(&[meta(Harness::Claude, "c1", &cwd, 10), hidden], &[]);
         assert_eq!(harnesses(&c), [Harness::Claude]);
     }
@@ -715,7 +1030,11 @@ mod tests {
             started_ms: 100_000,
             ..Default::default()
         };
-        std::fs::write(cfg.markers.join(format!("{me}.json")), serde_json::to_vec(&marker).unwrap()).unwrap();
+        std::fs::write(
+            cfg.markers.join(format!("{me}.json")),
+            serde_json::to_vec(&marker).unwrap(),
+        )
+        .unwrap();
         let cached = IndexFile {
             version: INDEX_VERSION,
             sessions: vec![
@@ -732,23 +1051,53 @@ mod tests {
         // Aún no existe la sesión: abierta con id provisional.
         let (live, _) = st.scan_live();
         let l = &live[&format!("claunch:{me}")];
-        assert_eq!((l.harness, l.pid, l.status.as_str(), l.name.as_deref()), (Harness::Codex, me, "", Some("App · nueva")));
+        assert_eq!(
+            (l.harness, l.pid, l.status.as_str(), l.name.as_deref()),
+            (Harness::Codex, me, "", Some("App · nueva"))
+        );
         assert!(!l.is_busy() && !l.is_waiting());
 
         // Aparece la sesión creada tras el arranque: el aviso pasa a ser suyo,
         // con el estado que dejó guardado el harness.
-        let nueva = SessionMeta { busy: true, ..meta(Harness::Codex, "nueva", "/r/app", 99_000) };
-        st.metas.entry(Harness::Codex).or_default().insert(Harness::Codex.index_key(&nueva), nueva);
+        let nueva = SessionMeta {
+            busy: true,
+            ..meta(Harness::Codex, "nueva", "/r/app", 99_000)
+        };
+        st.metas
+            .entry(Harness::Codex)
+            .or_default()
+            .insert(Harness::Codex.index_key(&nueva), nueva);
         let (live, _) = st.scan_live();
         assert_eq!(live.keys().collect::<Vec<_>>(), ["nueva"]);
         assert!(live["nueva"].is_busy());
         // Queda apuntado en el aviso: ya no depende de qué más haya abierto.
-        let saved: live::Marker = serde_json::from_slice(&std::fs::read(st.cfg.markers.join(format!("{me}.json"))).unwrap()).unwrap();
-        assert_eq!(saved, live::Marker { session_id: Some("nueva".into()), ..marker.clone() });
+        let saved: live::Marker = serde_json::from_slice(
+            &std::fs::read(st.cfg.markers.join(format!("{me}.json"))).unwrap(),
+        )
+        .unwrap();
+        let mut expected = live::Marker {
+            session_id: Some("nueva".into()),
+            ..marker.clone()
+        };
+        expected.processes.clone_from(&saved.processes);
+        assert_eq!(saved, expected);
+        assert!(
+            saved
+                .processes
+                .iter()
+                .any(|p| p.pid == me && p.state == "running")
+        );
 
         // Con id conocido no hay nada que adivinar.
-        let known = live::Marker { session_id: Some("vieja".into()), ..marker };
-        std::fs::write(st.cfg.markers.join(format!("{me}.json")), serde_json::to_vec(&known).unwrap()).unwrap();
+        let known = live::Marker {
+            session_id: Some("vieja".into()),
+            ..marker
+        };
+        std::fs::write(
+            st.cfg.markers.join(format!("{me}.json")),
+            serde_json::to_vec(&known).unwrap(),
+        )
+        .unwrap();
         let (live, _) = st.scan_live();
         assert_eq!(live.keys().collect::<Vec<_>>(), ["vieja"]);
         assert_eq!(live["vieja"].status, "idle");
@@ -761,11 +1110,20 @@ mod tests {
 
     fn add_session(st: &mut State, id: &str, cwd: &str, started: i64) {
         let m = meta(Harness::Codex, id, cwd, started);
-        st.metas.entry(Harness::Codex).or_default().insert(Harness::Codex.index_key(&m), m);
+        st.metas
+            .entry(Harness::Codex)
+            .or_default()
+            .insert(Harness::Codex.index_key(&m), m);
     }
 
     fn codex_marker(pid: u32, cwd: &str, started_ms: i64) -> live::Marker {
-        live::Marker { harness: Harness::Codex, pid, cwd: cwd.into(), started_ms, ..Default::default() }
+        live::Marker {
+            harness: Harness::Codex,
+            pid,
+            cwd: cwd.into(),
+            started_ms,
+            ..Default::default()
+        }
     }
 
     const MIN: i64 = 60_000;
@@ -773,24 +1131,45 @@ mod tests {
     #[test]
     fn markers_in_the_same_folder_are_matched_only_without_doubt() {
         let free = HashMap::new();
-        let is = |id: &str| Guess { session: Some(id.into()), not_mine: Vec::new() };
-        let not = |id: &str| Guess { session: None, not_mine: vec![id.into()] };
-        let (a, b) = (codex_marker(1, "/r/app", 100_000), codex_marker(2, "/r/app", 105_000));
+        let is = |id: &str| Guess {
+            session: Some(id.into()),
+            not_mine: Vec::new(),
+        };
+        let not = |id: &str| Guess {
+            session: None,
+            not_mine: vec![id.into()],
+        };
+        let (a, b) = (
+            codex_marker(1, "/r/app", 100_000),
+            codex_marker(2, "/r/app", 105_000),
+        );
         let late = codex_marker(4, "/r/app", 100_000 + 60 * MIN);
 
         // Dos procesos abiertos casi a la vez en la misma carpeta: la sesión
         // que aparezca puede ser de cualquiera, así que no es de ninguno.
         let mut st = codex_state("markers-grupo");
         add_session(&mut st, "s1", "/r/app", 120_000);
-        assert_eq!(st.guess_sessions(&[a.clone(), b.clone()], &free), [not("s1"), not("s1")]);
+        assert_eq!(
+            st.guess_sessions(&[a.clone(), b.clone()], &free),
+            [not("s1"), not("s1")]
+        );
         // Otra carpeta no se ve afectada.
         add_session(&mut st, "s-api", "/r/api", 110_000);
         let c = codex_marker(3, "/r/api", 104_000);
-        assert_eq!(st.guess_sessions(&[a.clone(), c, b.clone()], &free), [not("s1"), is("s-api"), not("s1")]);
+        assert_eq!(
+            st.guess_sessions(&[a.clone(), c, b.clone()], &free),
+            [not("s1"), is("s-api"), not("s1")]
+        );
         // Con el descarte apuntado, la sesión dudosa no pasa al que queda cuando
         // el otro se cierra; la siguiente, que ya solo puede ser suya, sí.
-        let a_noted = live::Marker { not_mine: vec!["s1".into()], ..a.clone() };
-        assert_eq!(st.guess_sessions(std::slice::from_ref(&a_noted), &free), [Guess::default()]);
+        let a_noted = live::Marker {
+            not_mine: vec!["s1".into()],
+            ..a.clone()
+        };
+        assert_eq!(
+            st.guess_sessions(std::slice::from_ref(&a_noted), &free),
+            [Guess::default()]
+        );
         add_session(&mut st, "s3", "/r/app", 130_000);
         assert_eq!(st.guess_sessions(&[a_noted], &free), [is("s3")]);
 
@@ -799,49 +1178,99 @@ mod tests {
         let mut st = codex_state("markers-orden");
         add_session(&mut st, "s1", "/r/app", 120_000);
         add_session(&mut st, "s2", "/r/app", 100_000 + 61 * MIN);
-        assert_eq!(st.guess_sessions(&[a.clone(), late.clone()], &free), [is("s1"), is("s2")]);
-        assert_eq!(st.guess_sessions(&[late.clone(), a.clone()], &free), [is("s2"), is("s1")]);
+        assert_eq!(
+            st.guess_sessions(&[a.clone(), late.clone()], &free),
+            [is("s1"), is("s2")]
+        );
+        assert_eq!(
+            st.guess_sessions(&[late.clone(), a.clone()], &free),
+            [is("s2"), is("s1")]
+        );
         // Una sesión que ya tiene proceso no se reparte otra vez.
-        let taken: HashMap<String, LiveSession> = [("s2".to_string(), LiveSession::default())].into();
-        assert_eq!(st.guess_sessions(std::slice::from_ref(&late), &taken), [Guess::default()]);
+        let taken: HashMap<String, LiveSession> =
+            [("s2".to_string(), LiveSession::default())].into();
+        assert_eq!(
+            st.guess_sessions(std::slice::from_ref(&late), &taken),
+            [Guess::default()]
+        );
 
         // El primero lleva rato sin usar: lo que nace justo al arrancar el
         // segundo es del segundo, y el primero lo descarta para no heredarlo.
         let birth = Harness::Codex.first_session_window_ms();
         let mut st = codex_state("markers-sin-usar");
         add_session(&mut st, "s2", "/r/app", 100_000 + 60 * MIN + birth);
-        assert_eq!(st.guess_sessions(&[a.clone(), late.clone()], &free), [not("s2"), is("s2")]);
+        assert_eq!(
+            st.guess_sessions(&[a.clone(), late.clone()], &free),
+            [not("s2"), is("s2")]
+        );
         // Cuando por fin se usa el primero, su sesión es suya.
-        let a_noted = live::Marker { not_mine: vec!["s2".into()], ..a.clone() };
+        let a_noted = live::Marker {
+            not_mine: vec!["s2".into()],
+            ..a.clone()
+        };
         add_session(&mut st, "s4", "/r/app", 100_000 + 70 * MIN);
         assert_eq!(st.guess_sessions(&[a_noted], &taken), [is("s4")]);
         // Pasado ese momento ya no se sabe en cuál de las dos se escribió: la
         // sesión que nace después no es de nadie.
         let mut st = codex_state("markers-rato");
         add_session(&mut st, "s5", "/r/app", 100_000 + 60 * MIN + birth + 1);
-        assert_eq!(st.guess_sessions(&[a.clone(), late.clone()], &free), [not("s5"), not("s5")]);
+        assert_eq!(
+            st.guess_sessions(&[a.clone(), late.clone()], &free),
+            [not("s5"), not("s5")]
+        );
 
         // Un harness que crea la sesión con el primer prompt da más margen a
         // la pestaña recién abierta: lo normal es abrirla para usarla.
-        let opencode = |m: &live::Marker| live::Marker { harness: Harness::Opencode, ..m.clone() };
-        let mut st = State::new(scan_config("markers-primer-prompt", &[Harness::Opencode]), IndexFile::default());
+        let opencode = |m: &live::Marker| live::Marker {
+            harness: Harness::Opencode,
+            ..m.clone()
+        };
+        let mut st = State::new(
+            scan_config("markers-primer-prompt", &[Harness::Opencode]),
+            IndexFile::default(),
+        );
         let mut add = |id: &str, started: i64| {
             let m = meta(Harness::Opencode, id, "/r/app", started);
-            st.metas.entry(Harness::Opencode).or_default().insert(Harness::Opencode.index_key(&m), m);
+            st.metas
+                .entry(Harness::Opencode)
+                .or_default()
+                .insert(Harness::Opencode.index_key(&m), m);
         };
         add("o1", 100_000 + 60 * MIN + 5 * MIN);
-        add("o2", 100_000 + 60 * MIN + Harness::Opencode.first_session_window_ms() + 1);
+        add(
+            "o2",
+            100_000 + 60 * MIN + Harness::Opencode.first_session_window_ms() + 1,
+        );
         assert!(Harness::Opencode.first_session_window_ms() > 5 * MIN && birth < MIN);
         let both = st.guess_sessions(&[opencode(&a), opencode(&late)], &free);
-        assert_eq!(both, [Guess { session: Some("o2".into()), not_mine: vec!["o1".into()] }, is("o1")]);
+        assert_eq!(
+            both,
+            [
+                Guess {
+                    session: Some("o2".into()),
+                    not_mine: vec!["o1".into()]
+                },
+                is("o1")
+            ]
+        );
     }
 
     #[test]
     fn a_lone_marker_takes_the_first_session_created_after_it() {
         let free = HashMap::new();
         let a = codex_marker(1, "/r/app", 100_000);
-        let guess = |st: &State| st.guess_sessions(std::slice::from_ref(&a), &free).remove(0).session;
-        let each = |st: &mut State, f: fn(&mut SessionMeta)| st.metas.get_mut(&Harness::Codex).unwrap().values_mut().for_each(f);
+        let guess = |st: &State| {
+            st.guess_sessions(std::slice::from_ref(&a), &free)
+                .remove(0)
+                .session
+        };
+        let each = |st: &mut State, f: fn(&mut SessionMeta)| {
+            st.metas
+                .get_mut(&Harness::Codex)
+                .unwrap()
+                .values_mut()
+                .for_each(f)
+        };
         let mut st = codex_state("markers-solo");
         assert_eq!(st.guess_sessions(&[], &free), []);
         // Las anteriores a su arranque no son suyas.
@@ -853,14 +1282,18 @@ mod tests {
         // No cuentan las creadas desde un IDE, las ocultas ni las que no tienen fecha.
         each(&mut st, |m| m.entrypoint = Some("vscode".into()));
         assert_eq!(guess(&st), None);
-        each(&mut st, |m| (m.entrypoint, m.hidden) = (Some("cli".into()), true));
+        each(&mut st, |m| {
+            (m.entrypoint, m.hidden) = (Some("cli".into()), true)
+        });
         assert_eq!(guess(&st), None);
         each(&mut st, |m| (m.hidden, m.started_ms) = (false, None));
         assert_eq!(guess(&st), None);
         // El margen del reloj cuenta y, de dos candidatas, gana la más antigua.
         each(&mut st, |m| m.started_ms = Some(100_000 - MARKER_SLACK_MS));
         assert_eq!(guess(&st).as_deref(), Some("antes"));
-        each(&mut st, |m| m.started_ms = Some(100_000 - MARKER_SLACK_MS - 1));
+        each(&mut st, |m| {
+            m.started_ms = Some(100_000 - MARKER_SLACK_MS - 1)
+        });
         assert_eq!(guess(&st), None);
     }
 
@@ -870,8 +1303,13 @@ mod tests {
         let dir = st.cfg.markers.clone();
         std::fs::create_dir_all(&dir).unwrap();
         let path = |pid: u32| dir.join(format!("{pid}.json"));
-        let read = |pid: u32| serde_json::from_slice::<live::Marker>(&std::fs::read(path(pid)).unwrap()).unwrap();
-        let (a, b) = (codex_marker(1, "/r/app", 100_000), codex_marker(2, "/r/app", 100_000 + 60 * MIN));
+        let read = |pid: u32| {
+            serde_json::from_slice::<live::Marker>(&std::fs::read(path(pid)).unwrap()).unwrap()
+        };
+        let (a, b) = (
+            codex_marker(1, "/r/app", 100_000),
+            codex_marker(2, "/r/app", 100_000 + 60 * MIN),
+        );
         for m in [&a, &b] {
             std::fs::write(path(m.pid), serde_json::to_vec(m).unwrap()).unwrap();
         }
@@ -893,8 +1331,20 @@ mod tests {
         st.add_markers(&mut live, vec![read(1), read(2)]);
         assert_eq!(keys(&live), ["claunch:1", "s2"]);
         assert_eq!((live["s2"].pid, live["s2"].status.as_str()), (2, "idle"));
-        assert_eq!(read(2), live::Marker { session_id: Some("s2".into()), ..b.clone() });
-        assert_eq!(read(1), live::Marker { not_mine: vec!["s2".into()], ..a.clone() });
+        assert_eq!(
+            read(2),
+            live::Marker {
+                session_id: Some("s2".into()),
+                ..b.clone()
+            }
+        );
+        assert_eq!(
+            read(1),
+            live::Marker {
+                not_mine: vec!["s2".into()],
+                ..a.clone()
+            }
+        );
 
         // Otra pasada no cambia nada, y al cerrarse la segunda su sesión no
         // pasa a la primera: deja de estar abierta.
@@ -910,16 +1360,32 @@ mod tests {
 
     #[test]
     fn stale_busy_is_not_inherited_by_a_resumed_session() {
-        let mut st = State::new(scan_config("busy-viejo", &[Harness::Codex]), IndexFile::default());
+        let mut st = State::new(
+            scan_config("busy-viejo", &[Harness::Codex]),
+            IndexFile::default(),
+        );
         // La sesión quedó «trabajando» cuando su proceso murió, mucho antes de reanudarla.
-        let dead = SessionMeta { busy: true, ..meta(Harness::Codex, "s", "/r/app", 1_000) };
-        st.metas.entry(Harness::Codex).or_default().insert(Harness::Codex.index_key(&dead), dead);
-        let marker = |started_ms: i64| live::Marker { session_id: Some("s".into()), ..codex_marker(9, "/r/app", started_ms) };
+        let dead = SessionMeta {
+            busy: true,
+            ..meta(Harness::Codex, "s", "/r/app", 1_000)
+        };
+        st.metas
+            .entry(Harness::Codex)
+            .or_default()
+            .insert(Harness::Codex.index_key(&dead), dead);
+        let marker = |started_ms: i64| live::Marker {
+            session_id: Some("s".into()),
+            ..codex_marker(9, "/r/app", started_ms)
+        };
         let mut live = HashMap::new();
         st.add_marker(&mut live, marker(500_000), Some("s".into()));
         assert_eq!(live["s"].status, "idle");
         // En cuanto el proceso nuevo escribe, su estado vuelve a contar.
-        st.metas.get_mut(&Harness::Codex).unwrap().values_mut().for_each(|m| m.mtime_ms = 600_000);
+        st.metas
+            .get_mut(&Harness::Codex)
+            .unwrap()
+            .values_mut()
+            .for_each(|m| m.mtime_ms = 600_000);
         let mut live = HashMap::new();
         st.add_marker(&mut live, marker(500_000), Some("s".into()));
         assert!(live["s"].is_busy());
@@ -931,13 +1397,24 @@ mod tests {
             "cwd":"/r","custom_title":null,"ai_title":null,"agent_name":null,"first_prompt":null,"last_prompt":null,"git_branch":null,
             "entrypoint":null,"started_ms":null,"pr_number":null,"prompts":1,"has_messages":true}],"roots":["/r"],"aliases":{"uds:x":"s"}}"#;
         let i = parse_index(v2.as_bytes());
-        assert_eq!((i.version, i.sessions.len(), i.roots.len()), (INDEX_VERSION, 1, 1));
+        assert_eq!(
+            (i.version, i.sessions.len(), i.roots.len()),
+            (INDEX_VERSION, 1, 1)
+        );
         assert_eq!(i.sessions[0].harness, Harness::Claude);
         // Los alias solo se aprenden de sesiones vivas: perderlos no tiene arreglo.
         assert_eq!(i.aliases.get("uds:x").map(String::as_str), Some("s"));
         // Otras versiones, o basura: se reindexa desde cero.
-        assert!(parse_index(br#"{"version":1,"sessions":[],"roots":["/r"]}"#).roots.is_empty());
-        assert!(parse_index(br#"{"version":99,"sessions":[],"roots":["/r"]}"#).roots.is_empty());
+        assert!(
+            parse_index(br#"{"version":1,"sessions":[],"roots":["/r"]}"#)
+                .roots
+                .is_empty()
+        );
+        assert!(
+            parse_index(br#"{"version":99,"sessions":[],"roots":["/r"]}"#)
+                .roots
+                .is_empty()
+        );
         assert_eq!(parse_index(b"no es json").version, 0);
     }
 
@@ -949,15 +1426,24 @@ mod tests {
         let (limits_tx, limits_rx) = mpsc::channel();
         let router = std::thread::spawn(move || route(cmds, index, Some(limits_tx)));
         ui.send(WorkerCmd::Refresh).unwrap();
-        ui.send(WorkerCmd::Limits(limits::LimitsCmd::Refresh { antigravity: true })).unwrap();
+        ui.send(WorkerCmd::Limits(limits::LimitsCmd::Refresh {
+            antigravity: true,
+        }))
+        .unwrap();
         let got = limits_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-        assert!(matches!(got, limits::LimitsCmd::Refresh { antigravity: true }));
+        assert!(matches!(
+            got,
+            limits::LimitsCmd::Refresh { antigravity: true }
+        ));
         // Sin hilo de límites (`show_usage = false`) se descartan; al soltar la interfaz, acaba.
         drop(ui);
         router.join().unwrap();
         let (ui, cmds) = mpsc::channel();
         let (index, index_rx) = mpsc::channel();
-        ui.send(WorkerCmd::Limits(limits::LimitsCmd::Refresh { antigravity: false })).unwrap();
+        ui.send(WorkerCmd::Limits(limits::LimitsCmd::Refresh {
+            antigravity: false,
+        }))
+        .unwrap();
         ui.send(WorkerCmd::Refresh).unwrap();
         drop(ui);
         route(cmds, index, None);

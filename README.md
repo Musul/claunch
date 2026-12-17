@@ -74,6 +74,11 @@ El emulador se elige solo: `general.terminal` si lo configuras, luego
 Terminal) y después `x-terminal-emulator`, kitty, Alacritty, WezTerm, Ghostty,
 foot, Terminator o xterm. En Linux no hay opción de shell: la sesión arranca con
 `/bin/sh` y, si `keep_shell_open = true`, al salir del agente queda tu `$SHELL`.
+Para Kitty con tmux, configura `terminal = ["kitty", "tmux"]`: fuera de tmux
+abre Kitty conectada a una sesión tmux de claunch; dentro de tmux reutiliza la
+sesión actual. En el editor de sets, los paneles admiten cuadrícula, columnas,
+filas, panel principal a la izquierda o arriba; puedes ajustar su tamaño y
+reordenar las sesiones para elegir cuál ocupa el panel principal.
 
 ### Opciones del instalador
 
@@ -84,6 +89,38 @@ preguntas; no elige agente por ti: si no tienes ninguno, solo te los lista),
 `sh`: `curl -fsSL … | CLAUNCH_YES=1 sh`.
 
 ## Agentes compatibles
+
+### Coordinar un set entre varios repositorios
+
+`claunch setup` registra automáticamente el MCP local y la skill de
+coordinación en los arneses del usuario. También puedes repetir la instalación
+o consultar su estado:
+
+```sh
+claunch integrations install
+claunch integrations status
+```
+
+Reinicia los arneses abiertos. Al abrir un set, claunch entrega a cada miembro
+una credencial limitada a ese set. El primer miembro actúa como principal y
+puede asignar tareas a los demás repositorios ya incluidos. claunch activa la
+entrega abriendo sub sesiones ligadas al miembro destino; si está trabajando,
+la solicitud queda en cola hasta que su MCP marque el turno terminado. Los
+sets pueden consultarse entre sí sin compartir historiales privados.
+`coordination_delegate` puede abrir una sub sesión de Claude Code, Codex,
+OpenCode o Antigravity, pero la skill exige una instrucción explícita del
+usuario, una rama local elegida de la lista y un repo ya incluido en el set.
+El principal puede proponer un set nuevo con `coordination_set_propose`; claunch
+no lo guarda hasta que la persona revise la propuesta y apruebe su id. El primer
+miembro queda como principal al abrir el set guardado.
+El MCP también puede listar y entregar como contexto las skills disponibles
+para cada miembro (incluida `mac-build` cuando está instalada en sus carpetas
+de skills); claunch no las instala ni ejecuta por el agente.
+Pi queda excluido de la coordinación automática.
+Los contratos que afecten a varios repositorios se envían como propuestas y
+requieren aprobación humana con `claunch coordination proposals` y
+`claunch coordination approve <id>` (o `reject <id>`). La skill portable vive
+en `skills/claunch-coordination/SKILL.md`.
 
 claunch trabaja con los agentes que encuentre instalados; no hace falta tenerlos
 todos. `claunch agents` dice cuáles ve, con qué ejecutable los lanza y cuántas
@@ -140,6 +177,20 @@ de Claude Code; las sesiones de otros agentes aparecen cuando están abiertas.
 
 ![Editor de sets con vista previa de paneles](docs/img/sets.png)
 
+Al editar un set, claunch muestra una estimación del contexto por sesión y del
+total acumulado: archivos de instrucciones (`CLAUDE.md` y equivalentes), metadatos
+del catálogo de skills y servidores MCP configurados. Las skills completas se
+cuentan aparte como contenido bajo demanda. MCP usa una reserva aproximada por
+servidor; claunch no inicia los servidores para leer sus herramientas. Es una
+estimación local (≈1 token por 3,5 caracteres), no incluye prompt base ni
+historial y puede variar según el agente/modelo.
+
+Cada entrada del set puede anclarse a una rama local: selecciona la entrada y
+pulsa `b`. El selector consulta las ramas del repo y permite buscarlas con `/`;
+al abrir el set, claunch usa o prepara un worktree para esa rama sin cambiar el
+checkout principal. Las conversaciones existentes conservan su rama detectada y
+el selector evita reanudarlas si la conversación indica otra rama.
+
 ### Abrir con opciones
 
 Destino, shell, agente, reanudar o fork, modelo y permisos, con el comando
@@ -180,6 +231,12 @@ claude`. Detalles en [docs/traspaso.md](docs/traspaso.md).
 claunch                      # la interfaz
 claunch open "Mi proyecto"   # abre un set sin interfaz
 claunch agents               # agentes detectados: ejecutable, datos y sesiones (--json para scripts)
+claunch sessions --json      # sesiones, repo, rama y estado (--harness / --repo / --limit)
+claunch sets --json          # sets configurados; solo lectura
+claunch mcp serve --stdio    # herramientas MCP de consulta y coordinación
+claunch supervisor status   # estado del supervisor local
+claunch supervisor start    # lo inicia en segundo plano
+claunch supervisor stop     # lo cierra sin borrar sus eventos
 claunch usage                # límites y consumo de hoy de todos los agentes (--agy pregunta también a Antigravity)
 claunch usage --json         # lo mismo en JSON, un objeto por agente (formato nuevo de la 0.5: docs/limites.md)
 claunch demo                 # la interfaz con datos de ejemplo (para mostrarla)
@@ -189,6 +246,12 @@ claunch bypass off
 claunch setup                # reinstala el ejecutable (y en Windows, los perfiles de Windows Terminal)
 claunch setup --uninstall    # borra los perfiles de Windows Terminal
 ```
+
+`claunch sessions --json`, `claunch sets --json` y `claunch mcp serve --stdio`
+permiten consultar sesiones, sets, arneses y límites; en sets activos, el MCP
+también enruta tareas y consultas. Ver [docs/mcp.md](docs/mcp.md).
+El supervisor Unix conserva eventos de proceso aunque cierres la interfaz;
+consulta el alcance actual en [docs/supervisor.md](docs/supervisor.md).
 
 ### Pantallas
 
@@ -337,7 +400,7 @@ keep_shell_open = true          # al salir del agente queda la shell en la carpe
 exit_after_launch = false
 show_usage = true               # fila de límites de todos los agentes; false = no se consulta nada
 wt_profile = ""                 # Windows: GUID de perfil WT (setup pone «claunch · Git Bash»)
-terminal = []                   # Linux: ["tmux"], ["kitty"], ["gnome-terminal", "--"]…; vacío = autodetectar
+terminal = ["kitty", "tmux"]   # Linux: Kitty + tmux; también ["kitty"], ["tmux"] o [] para autodetectar
 tab_color = ""                  # vacío: cada agente usa su color; "#RRGGBB": el mismo para todas
 
 [harness.codex]                 # opcional, igual para claude, opencode, antigravity y pi
@@ -394,8 +457,19 @@ demás agentes.
   de datos. Título: nombre puesto por el usuario > título automático > primer prompt.
 - **Repos**: escanea `general.scan_roots` (por defecto Desktop, Documents,
   Downloads, source, Projects, dev, code, repos y, en Linux, también projects,
-  src, git, work y workspace; profundidad 5) y une las carpetas con sesiones.
-  Subcarpetas y worktrees se agrupan bajo su repo.
+  src, git, work y workspace; profundidad 5). La lista principal muestra solo
+  repositorios con un directorio `.git` dentro de esas raíces; también aparecen
+  aunque todavía no tengan sesiones. Subcarpetas y worktrees se agrupan bajo su
+  repo. Para limitar la búsqueda a una carpeta, configura por ejemplo:
+
+  ```toml
+  [general]
+  scan_roots = ["~/Documentos/repos"]
+  scan_depth = 5
+  ```
+
+  Las sesiones de otros directorios se siguen indexando para Recientes, pero no
+  añaden carpetas ajenas a la lista de repos.
 - **Mapa**: cada mensaje entre sesiones de Claude queda en el historial del emisor
   (`SendMessage`) y del receptor (`origin.kind = "peer"`); claunch los cruza, los
   cuenta sin duplicar y reconoce las sesiones por su tubería de mensajería, su id
@@ -485,4 +559,4 @@ Para ensayar sin publicar (p. ej. tras tocar `release.yml`): Actions → release
 - `install.ps1` / `install.sh`: instaladores de un comando (Windows / Linux).
 - `assets/`: icono del ejecutable (`claunch.ico`, `claunch.res`) y el script que los genera; `build.rs` lo enlaza en Windows.
 - `legacy/cc.sh`: la función `cc` de Git Bash anterior.
-- `docs/`: capturas (`img/`), agentes compatibles (`agentes.md`), límites (`limites.md`), traspaso (`traspaso.md`), sesiones abiertas fuera (`sesiones-externas.md`), diagnóstico del problema de `/resume` y memoria asociada.
+- `docs/`: capturas (`img/`), agentes compatibles (`agentes.md`), límites (`limites.md`), traspaso (`traspaso.md`), sesiones abiertas fuera (`sesiones-externas.md`), supervisor (`supervisor.md`), diagnóstico del problema de `/resume` y memoria asociada.
