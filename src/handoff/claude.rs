@@ -104,7 +104,15 @@ struct Block<'a> {
 
 impl Block<'_> {
     fn text(text: String) -> Self {
-        Block { kind: Some("text".into()), text: Some(text), id: None, name: None, input: None, tool_use_id: None, content: None }
+        Block {
+            kind: Some("text".into()),
+            text: Some(text),
+            id: None,
+            name: None,
+            input: None,
+            tool_use_id: None,
+            content: None,
+        }
     }
 }
 
@@ -127,10 +135,20 @@ struct Queued {
 enum Piece {
     User(String),
     Mark(String),
-    Answer { id: Option<String>, answers: Vec<String> },
+    Answer {
+        id: Option<String>,
+        answers: Vec<String>,
+    },
     Rejected(Option<String>),
-    Text { msg: Option<String>, text: String },
-    Tool { id: Option<String>, name: String, arg: String },
+    Text {
+        msg: Option<String>,
+        text: String,
+    },
+    Tool {
+        id: Option<String>,
+        name: String,
+        arg: String,
+    },
 }
 
 struct Node {
@@ -153,15 +171,30 @@ pub fn read(path: &Path) -> anyhow::Result<Transcript> {
         // Tipos que nunca están en la cadena ni aportan nada: sin parsear.
         if let Some(rest) = raw.strip_prefix(b"{\"type\":\"") {
             let end = memchr::memchr(b'"', rest).unwrap_or(0);
-            if matches!(&rest[..end], b"file-history-snapshot" | b"api-request-blob" | b"api-request" | b"atis-latch" | b"session-owner") {
+            if matches!(
+                &rest[..end],
+                b"file-history-snapshot"
+                    | b"api-request-blob"
+                    | b"api-request"
+                    | b"atis-latch"
+                    | b"session-owner"
+            ) {
                 return;
             }
         }
-        let Ok(l) = serde_json::from_slice::<Line>(raw) else { return };
-        let Some(uuid) = l.uuid.clone().filter(|u| !u.is_empty()) else { return };
+        let Ok(l) = serde_json::from_slice::<Line>(raw) else {
+            return;
+        };
+        let Some(uuid) = l.uuid.clone().filter(|u| !u.is_empty()) else {
+            return;
+        };
         let kind = l.kind.as_deref().unwrap_or("");
         let side = l.sidechain == Some(true);
-        let pieces = if side { Vec::new() } else { pieces_of(&l, kind) };
+        let pieces = if side {
+            Vec::new()
+        } else {
+            pieces_of(&l, kind)
+        };
         let i = nodes.len();
         nodes.push(Node {
             parent: l.parent.clone().filter(|p| !p.is_empty()),
@@ -197,9 +230,20 @@ fn walk(nodes: &[Node], by_uuid: &HashMap<String, usize>, ua: &[usize]) -> Vec<u
             continue;
         }
         if x.boundary {
-            let target = x.logical.as_ref().and_then(|l| by_uuid.get(l)).copied().filter(|&t| nodes[t].line < x.line && !seen.contains(&t));
+            let target = x
+                .logical
+                .as_ref()
+                .and_then(|l| by_uuid.get(l))
+                .copied()
+                .filter(|&t| nodes[t].line < x.line && !seen.contains(&t));
             // Respaldo: la última user/assistant anterior a la frontera.
-            u = target.or_else(|| ua.iter().rev().copied().find(|&j| nodes[j].line < x.line).filter(|j| !seen.contains(j)));
+            u = target.or_else(|| {
+                ua.iter()
+                    .rev()
+                    .copied()
+                    .find(|&j| nodes[j].line < x.line)
+                    .filter(|j| !seen.contains(j))
+            });
             continue;
         }
         break;
@@ -231,7 +275,10 @@ fn emit(nodes: &[Node], chain: &[usize]) -> Transcript {
                 // Un mensaje de la API se reparte en varias líneas con el mismo
                 // `message.id`: cada bloque cuenta una vez.
                 Piece::Text { msg, text } => {
-                    if msg.as_ref().is_none_or(|m| texts_seen.insert((m.clone(), text.clone()))) {
+                    if msg
+                        .as_ref()
+                        .is_none_or(|m| texts_seen.insert((m.clone(), text.clone())))
+                    {
                         t.text(text);
                     }
                 }
@@ -260,35 +307,61 @@ fn pieces_of(l: &Line, kind: &str) -> Vec<Piece> {
 fn queued_prompt(l: &Line) -> Option<String> {
     let q: Queued = serde_json::from_str(l.attachment?.get()).ok()?;
     let human = q.origin.as_ref().and_then(|o| export::str_of(o, "kind")) == Some("human");
-    if q.kind.as_deref() != Some("queued_command") || !human || q.mode.as_deref() != Some("prompt") {
+    if q.kind.as_deref() != Some("queued_command") || !human || q.mode.as_deref() != Some("prompt")
+    {
         return None;
     }
     let text = match q.prompt? {
         Value::String(s) => s,
-        Value::Array(blocks) => blocks.iter().filter_map(|b| export::str_of(b, "text")).collect::<Vec<_>>().join("\n"),
+        Value::Array(blocks) => blocks
+            .iter()
+            .filter_map(|b| export::str_of(b, "text"))
+            .collect::<Vec<_>>()
+            .join("\n"),
         _ => return None,
     };
     Some(text).filter(|t| !t.trim().is_empty())
 }
 
 fn user_pieces(l: &Line) -> Vec<Piece> {
-    if l.is_meta == Some(true) || l.compact_summary == Some(true) || l.transcript_only == Some(true) {
+    if l.is_meta == Some(true) || l.compact_summary == Some(true) || l.transcript_only == Some(true)
+    {
         return Vec::new();
     }
-    let Some(msg) = l.message.and_then(|m| serde_json::from_str::<Msg>(m.get()).ok()) else { return Vec::new() };
-    let Some(blocks) = msg.blocks() else { return Vec::new() };
+    let Some(msg) = l
+        .message
+        .and_then(|m| serde_json::from_str::<Msg>(m.get()).ok())
+    else {
+        return Vec::new();
+    };
+    let Some(blocks) = msg.blocks() else {
+        return Vec::new();
+    };
     let mut out = Vec::new();
     // Resultados de herramientas: solo interesan las decisiones del usuario.
-    if l.tool_use_result.is_some() || blocks.iter().any(|b| b.kind.as_deref() == Some("tool_result")) {
-        let answers = l.tool_use_result.and_then(|r| serde_json::from_str::<Answers>(r.get()).ok()).and_then(|a| a.answers);
-        for b in blocks.iter().filter(|b| b.kind.as_deref() == Some("tool_result")) {
+    if l.tool_use_result.is_some()
+        || blocks
+            .iter()
+            .any(|b| b.kind.as_deref() == Some("tool_result"))
+    {
+        let answers = l
+            .tool_use_result
+            .and_then(|r| serde_json::from_str::<Answers>(r.get()).ok())
+            .and_then(|a| a.answers);
+        for b in blocks
+            .iter()
+            .filter(|b| b.kind.as_deref() == Some("tool_result"))
+        {
             if let Some(feedback) = b.content.and_then(rejection) {
                 out.push(Piece::Rejected(feedback));
             }
         }
         if let Some(a) = answers {
             let id = blocks.iter().find_map(|b| b.tool_use_id.clone());
-            out.push(Piece::Answer { id, answers: export::strings(&a) });
+            out.push(Piece::Answer {
+                id,
+                answers: export::strings(&a),
+            });
         }
         return out;
     }
@@ -310,7 +383,11 @@ fn user_pieces(l: &Line) -> Vec<Piece> {
                 Some(Kind::Mark(m)) => out.push(Piece::Mark(m)),
                 None => {}
             },
-            (Some("image"), _) => text.push_str(if text.is_empty() { "[imagen]" } else { " [imagen]" }),
+            (Some("image"), _) => text.push_str(if text.is_empty() {
+                "[imagen]"
+            } else {
+                " [imagen]"
+            }),
             _ => {}
         }
     }
@@ -339,7 +416,10 @@ fn classify(text: &str) -> Option<Kind> {
         return clean_prompt(t).map(Kind::Mark);
     }
     if let Some(cmd) = inner(t, "bash-input") {
-        return Some(Kind::Mark(format!("— el usuario ejecutó `{}` —", export::one_line(cmd))));
+        return Some(Kind::Mark(format!(
+            "— el usuario ejecutó `{}` —",
+            export::one_line(cmd)
+        )));
     }
     if let Some(pasted) = inner(t, "pasted_content") {
         return Some(Kind::Text(pasted.trim().to_string()));
@@ -353,26 +433,37 @@ fn classify(text: &str) -> Option<Kind> {
 /// Texto entre `<tag>` y `</tag>` si el bloque empieza por esa etiqueta.
 fn inner<'a>(t: &'a str, tag: &str) -> Option<&'a str> {
     let rest = t.strip_prefix(&format!("<{tag}>"))?;
-    Some(rest.find(&format!("</{tag}>")).map_or(rest, |end| &rest[..end]))
+    Some(
+        rest.find(&format!("</{tag}>"))
+            .map_or(rest, |end| &rest[..end]),
+    )
 }
 
 /// `Some(feedback)` si el resultado es un rechazo del usuario («The user
 /// doesn't want to proceed…»), con lo que escribió si añadió algo.
 fn rejection(content: &RawValue) -> Option<Option<String>> {
     let raw = content.get();
-    if !raw.contains("doesn't want to proceed") && !raw.contains("doesn't want to take this action") {
+    if !raw.contains("doesn't want to proceed") && !raw.contains("doesn't want to take this action")
+    {
         return None;
     }
     let text = match serde_json::from_str::<Value>(raw).ok()? {
         Value::String(s) => s,
-        Value::Array(a) => a.iter().filter_map(|b| export::str_of(b, "text")).collect::<Vec<_>>().join("\n"),
+        Value::Array(a) => a
+            .iter()
+            .filter_map(|b| export::str_of(b, "text"))
+            .collect::<Vec<_>>()
+            .join("\n"),
         _ => String::new(),
     };
     // Minúsculas solo ASCII: conservan la longitud en bytes y el índice vale en
     // `text` (`to_lowercase` alarga algunos caracteres, como «İ», y el corte
     // caería fuera de rango o en mitad de un carácter).
     let lower = text.to_ascii_lowercase();
-    let feedback = lower.find("the user said:").map(|i| text[i + "the user said:".len()..].trim().to_string()).filter(|f| !f.is_empty());
+    let feedback = lower
+        .find("the user said:")
+        .map(|i| text[i + "the user said:".len()..].trim().to_string())
+        .filter(|f| !f.is_empty());
     Some(feedback)
 }
 
@@ -380,17 +471,33 @@ fn assistant_pieces(l: &Line) -> Vec<Piece> {
     if l.api_error == Some(true) {
         return Vec::new();
     }
-    let Some(msg) = l.message.and_then(|m| serde_json::from_str::<Msg>(m.get()).ok()) else { return Vec::new() };
+    let Some(msg) = l
+        .message
+        .and_then(|m| serde_json::from_str::<Msg>(m.get()).ok())
+    else {
+        return Vec::new();
+    };
     let id = msg.id.clone();
     msg.blocks()
         .unwrap_or_default()
         .into_iter()
         .filter_map(|b| match b.kind.as_deref() {
-            Some("text") => b.text.map(|text| Piece::Text { msg: id.clone(), text }),
+            Some("text") => b.text.map(|text| Piece::Text {
+                msg: id.clone(),
+                text,
+            }),
             Some("tool_use") => {
                 let name = b.name.unwrap_or_default();
-                let arg = b.input.as_ref().map(|i| tool_arg(&name, i)).unwrap_or_default();
-                Some(Piece::Tool { id: b.id, name, arg })
+                let arg = b
+                    .input
+                    .as_ref()
+                    .map(|i| tool_arg(&name, i))
+                    .unwrap_or_default();
+                Some(Piece::Tool {
+                    id: b.id,
+                    name,
+                    arg,
+                })
             }
             // `thinking` y lo demás no se exporta.
             _ => None,
@@ -413,12 +520,19 @@ fn tool_arg(name: &str, input: &Value) -> String {
         "SendMessage" => "to",
         "TaskStop" => "task_id",
         "AskUserQuestion" => {
-            let qs = input.get("questions").and_then(Value::as_array).map(|qs| qs.iter().filter_map(|q| export::str_of(q, "question")).collect::<Vec<_>>());
+            let qs = input.get("questions").and_then(Value::as_array).map(|qs| {
+                qs.iter()
+                    .filter_map(|q| export::str_of(q, "question"))
+                    .collect::<Vec<_>>()
+            });
             return qs.map(|q| q.join(" · ")).unwrap_or_default();
         }
         _ => "",
     };
-    export::str_of(input, key).map(str::to_string).or_else(|| export::first_string(input)).unwrap_or_default()
+    export::str_of(input, key)
+        .map(str::to_string)
+        .or_else(|| export::first_string(input))
+        .unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -428,7 +542,9 @@ mod tests {
     use serde_json::json;
 
     fn write(name: &str, lines: &[Value]) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join("claunch-tests").join(format!("traspaso-claude-{}", std::process::id()));
+        let dir = std::env::temp_dir()
+            .join("claunch-tests")
+            .join(format!("traspaso-claude-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let p = dir.join(name);
         let text: String = lines.iter().map(|l| format!("{l}\n")).collect();
@@ -460,13 +576,23 @@ mod tests {
             "cadena.jsonl",
             &[
                 user("u1", None, "primer prompt inventado"),
-                assistant("a1", "u1", "m1", json!({"type": "text", "text": "respuesta uno"})),
+                assistant(
+                    "a1",
+                    "u1",
+                    "m1",
+                    json!({"type": "text", "text": "respuesta uno"}),
+                ),
                 // Rama abandonada (rewind): cuelga de u1 pero nadie sigue por ahí.
                 user("x1", Some("u1"), "rama descartada"),
                 boundary("b1", "a1"),
                 json!({"parentUuid": "b1", "type": "user", "uuid": "s1", "isCompactSummary": true, "message": {"role": "user", "content": "resumen"}}),
                 user("u2", Some("s1"), "segundo prompt"),
-                assistant("a2", "u2", "m2", json!({"type": "text", "text": "respuesta dos"})),
+                assistant(
+                    "a2",
+                    "u2",
+                    "m2",
+                    json!({"type": "text", "text": "respuesta dos"}),
+                ),
             ],
         );
         let t = read(&p).unwrap();
@@ -499,7 +625,10 @@ mod tests {
                 user("u1", Some("b1"), "tras el corte"),
             ],
         );
-        assert_eq!(prompts(&read(&cut).unwrap()), ["historia previa", "tras el corte"]);
+        assert_eq!(
+            prompts(&read(&cut).unwrap()),
+            ["historia previa", "tras el corte"]
+        );
     }
 
     #[test]
@@ -510,9 +639,24 @@ mod tests {
             &[
                 user("u1", None, "arregla el login inventado"),
                 // El mismo mensaje de la API repartido en dos líneas, con un bloque repetido.
-                assistant("a1", "u1", "m1", json!({"type": "text", "text": "Miro el código."})),
-                assistant("a2", "a1", "m1", json!({"type": "tool_use", "id": "t0", "name": "Read", "input": {"file_path": "src/login.rs"}})),
-                assistant("a3", "a2", "m1", json!({"type": "tool_use", "id": "t0", "name": "Read", "input": {"file_path": "src/login.rs"}})),
+                assistant(
+                    "a1",
+                    "u1",
+                    "m1",
+                    json!({"type": "text", "text": "Miro el código."}),
+                ),
+                assistant(
+                    "a2",
+                    "a1",
+                    "m1",
+                    json!({"type": "tool_use", "id": "t0", "name": "Read", "input": {"file_path": "src/login.rs"}}),
+                ),
+                assistant(
+                    "a3",
+                    "a2",
+                    "m1",
+                    json!({"type": "tool_use", "id": "t0", "name": "Read", "input": {"file_path": "src/login.rs"}}),
+                ),
                 assistant("a4", "a3", "m2", tool),
                 json!({"parentUuid": "a4", "type": "user", "uuid": "r1", "toolUseResult": {"questions": [], "answers": {"¿Arreglo también el test?": "Sí, los dos"}},
                        "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": "ok"}]}}),
@@ -523,7 +667,11 @@ mod tests {
                        "attachment": {"type": "queued_command", "prompt": "y de paso el README", "commandMode": "prompt", "origin": {"kind": "human"}}}),
                 json!({"parentUuid": "q1", "type": "attachment", "uuid": "q2",
                        "attachment": {"type": "queued_command", "prompt": "aviso de otra sesión", "commandMode": "prompt", "origin": {"kind": "peer"}}}),
-                user("u3", Some("q2"), "<command-name>/model</command-name>\n<command-args>opus</command-args>"),
+                user(
+                    "u3",
+                    Some("q2"),
+                    "<command-name>/model</command-name>\n<command-args>opus</command-args>",
+                ),
                 json!({"parentUuid": "u3", "type": "user", "uuid": "u4", "message": {"role": "user", "content": [{"type": "text", "text": "[Request interrupted by user]"}]}}),
                 json!({"parentUuid": "u4", "type": "user", "uuid": "u5", "isMeta": true, "message": {"role": "user", "content": "contexto"}}),
                 json!({"parentUuid": "u5", "type": "user", "uuid": "u6", "origin": {"kind": "peer"}, "message": {"role": "user", "content": "de otra sesión"}}),
@@ -532,13 +680,32 @@ mod tests {
             ],
         );
         let t = read(&p).unwrap();
-        assert_eq!(prompts(&t), ["arregla el login inventado", "y de paso el README", "último [imagen]"]);
+        assert_eq!(
+            prompts(&t),
+            [
+                "arregla el login inventado",
+                "y de paso el README",
+                "último [imagen]"
+            ]
+        );
         let first = &t.turns[0].items;
-        assert_eq!(first.iter().filter(|i| matches!(i, Item::Tool(x) if x.name == "Read")).count(), 1);
+        assert_eq!(
+            first
+                .iter()
+                .filter(|i| matches!(i, Item::Tool(x) if x.name == "Read"))
+                .count(),
+            1
+        );
         assert!(first.iter().any(|i| matches!(i, Item::Tool(x) if x.name == "AskUserQuestion" && x.arg == "¿Arreglo también el test?" && x.answers == ["Sí, los dos"])));
-        assert!(first.contains(&Item::Mark(REJECTED.into())) && first.contains(&Item::Answer("usa otra rama".into())));
+        assert!(
+            first.contains(&Item::Mark(REJECTED.into()))
+                && first.contains(&Item::Answer("usa otra rama".into()))
+        );
         let second = &t.turns[1].items;
-        assert!(second.contains(&Item::Mark("/model opus".into())) && second.contains(&Item::Mark(INTERRUPTED.into())));
+        assert!(
+            second.contains(&Item::Mark("/model opus".into()))
+                && second.contains(&Item::Mark(INTERRUPTED.into()))
+        );
         assert_eq!(t.tools(), 2);
     }
 
@@ -546,19 +713,31 @@ mod tests {
     fn rejection_feedback_after_non_ascii_text() {
         // «İ» ocupa 2 bytes y su minúscula 3: con `to_lowercase` el corte caía fuera de rango.
         let raw = |s: &str| serde_json::value::to_raw_value(&json!(s)).unwrap();
-        let text = "The user doesn't want to proceed with this tool use. İİ The User Said: usa otra rama";
+        let text =
+            "The user doesn't want to proceed with this tool use. İİ The User Said: usa otra rama";
         assert_eq!(rejection(&raw(text)), Some(Some("usa otra rama".into())));
-        assert_eq!(rejection(&raw("The user doesn't want to proceed with this tool use. İ")), Some(None));
+        assert_eq!(
+            rejection(&raw(
+                "The user doesn't want to proceed with this tool use. İ"
+            )),
+            Some(None)
+        );
         assert_eq!(rejection(&raw("İİ resultado normal")), None);
     }
 
     #[test]
     fn sidechains_and_empty_files() {
-        let p = write("vacio.jsonl", &[json!({"type": "file-history-snapshot", "messageId": "x"})]);
+        let p = write(
+            "vacio.jsonl",
+            &[json!({"type": "file-history-snapshot", "messageId": "x"})],
+        );
         assert_eq!(read(&p).unwrap(), Transcript::default());
         let side = write(
             "lateral.jsonl",
-            &[user("u1", None, "principal"), json!({"parentUuid": "u1", "isSidechain": true, "type": "user", "uuid": "s1", "message": {"role": "user", "content": "subagente"}})],
+            &[
+                user("u1", None, "principal"),
+                json!({"parentUuid": "u1", "isSidechain": true, "type": "user", "uuid": "s1", "message": {"role": "user", "content": "subagente"}}),
+            ],
         );
         assert_eq!(prompts(&read(&side).unwrap()), ["principal"]);
         assert!(read(Path::new("no-existe.jsonl")).is_err());
@@ -568,9 +747,16 @@ mod tests {
             &[
                 user("u1", None, "<div class=\"x\">hola</div> arréglalo"),
                 user("u2", Some("u1"), "<bash-stdout>salida</bash-stdout>"),
-                user("u3", Some("u2"), "<pasted_content>texto pegado</pasted_content>"),
+                user(
+                    "u3",
+                    Some("u2"),
+                    "<pasted_content>texto pegado</pasted_content>",
+                ),
             ],
         );
-        assert_eq!(prompts(&read(&html).unwrap()), ["<div class=\"x\">hola</div> arréglalo", "texto pegado"]);
+        assert_eq!(
+            prompts(&read(&html).unwrap()),
+            ["<div class=\"x\">hola</div> arréglalo", "texto pegado"]
+        );
     }
 }

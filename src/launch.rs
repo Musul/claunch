@@ -21,7 +21,7 @@ use std::process::{Command, ExitCode};
 use anyhow::{Context, bail};
 use serde::{Deserialize, Serialize};
 
-use crate::config::{Config, General, SetLayout, SetWindow, Shell};
+use crate::config::{Config, General, PaneArrangement, SetLayout, SetWindow, Shell};
 use crate::harness::Harness;
 use crate::paths;
 
@@ -39,6 +39,8 @@ pub struct LaunchItem {
     /// Argumentos del harness, sin el ejecutable (ver `Harness::args`).
     pub args: Vec<String>,
     pub title: String,
+    /// Set de origen, cuando forma parte de un lanzamiento agrupado.
+    pub set_name: Option<String>,
     /// Texto corto para el banner y los avisos (nombre del repo).
     pub label: String,
     /// Solo Windows: en Linux la sesión arranca con `/bin/sh`.
@@ -59,7 +61,7 @@ pub struct LaunchItem {
 pub enum Placement {
     NewTab,
     NewWindow,
-    Set(SetLayout, SetWindow),
+    Set(SetLayout, SetWindow, PaneArrangement, u8),
 }
 
 /// Lo que `claunch run` necesita para arrancar el harness.
@@ -72,6 +74,8 @@ pub struct RunSpec {
     pub program: PathBuf,
     pub args: Vec<String>,
     pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub set_name: Option<String>,
     pub label: String,
     pub session_id: Option<String>,
 }
@@ -90,6 +94,9 @@ pub enum Terminal {
     /// Linux con escritorio: emulador y argumentos previos al comando; una
     /// ventana por sesión.
     Emulator(Vec<String>),
+    /// Kitty conectado a un servidor tmux dedicado cuando claunch no corre
+    /// dentro de tmux; dentro de tmux usa la sesión actual.
+    KittyTmux(Vec<String>),
     /// Linux sin tmux ni escritorio (SSH): solo «Esta terminal».
     Unavailable,
 }
@@ -120,7 +127,8 @@ fn harness_command(cfg: &Config, h: Harness) -> anyhow::Result<Option<Vec<String
     let cmd = if !configured.is_empty() {
         configured
     } else if let Ok(json) = std::env::var(&var) {
-        let cmd: Vec<String> = serde_json::from_str(&json).with_context(|| format!("{var} debe ser un array JSON"))?;
+        let cmd: Vec<String> =
+            serde_json::from_str(&json).with_context(|| format!("{var} debe ser un array JSON"))?;
         anyhow::ensure!(!cmd.is_empty(), "{var} no puede ser un array vacío");
         cmd
     } else {
@@ -163,8 +171,10 @@ impl Env {
             }
         }
         #[cfg(windows)]
-        let (git_bash, terminal) =
-            (paths::find_git_bash(Some(&general.git_bash)), paths::find_wt().map_or(Terminal::Console, Terminal::Wt));
+        let (git_bash, terminal) = (
+            paths::find_git_bash(Some(&general.git_bash)),
+            paths::find_wt().map_or(Terminal::Console, Terminal::Wt),
+        );
         #[cfg(not(windows))]
         let (git_bash, terminal) = (None, crate::terminal::detect(&general.terminal));
         Ok(Env {
@@ -172,7 +182,8 @@ impl Env {
             problems,
             git_bash,
             terminal,
-            self_exe: std::env::current_exe().context("no se pudo ubicar el ejecutable de claunch")?,
+            self_exe: std::env::current_exe()
+                .context("no se pudo ubicar el ejecutable de claunch")?,
             general: general.clone(),
         })
     }
@@ -199,18 +210,31 @@ impl Env {
     fn spec_for(&self, item: &LaunchItem) -> anyhow::Result<RunSpec> {
         let cmd = self.command(item.harness)?;
         // Con primer prompt, el shim de npm se cambia por su programa real.
-        let (program, prefix) = match item.first_prompt.then(|| paths::resolve_npm_shim(Path::new(&cmd[0]))).flatten() {
+        let (program, prefix) = match item
+            .first_prompt
+            .then(|| paths::resolve_npm_shim(Path::new(&cmd[0])))
+            .flatten()
+        {
             Some(real) => (PathBuf::from(&real[0]), real[1..].to_vec()),
             None => (PathBuf::from(&cmd[0]), Vec::new()),
         };
         Ok(RunSpec {
             token: uuid::Uuid::new_v4().simple().to_string(),
             // Claude compara el `cwd` como texto: siempre con la unidad en minúscula.
-            cwd: if item.harness == Harness::Claude { paths::normalize(&item.cwd) } else { item.cwd.clone() },
+            cwd: if item.harness == Harness::Claude {
+                paths::normalize(&item.cwd)
+            } else {
+                item.cwd.clone()
+            },
             harness: item.harness,
             program,
-            args: prefix.into_iter().chain(cmd[1..].iter().cloned()).chain(item.args.iter().cloned()).collect(),
+            args: prefix
+                .into_iter()
+                .chain(cmd[1..].iter().cloned())
+                .chain(item.args.iter().cloned())
+                .collect(),
             title: item.title.clone(),
+            set_name: item.set_name.clone(),
             label: item.label.clone(),
             session_id: item.session_id.clone(),
         })
@@ -224,10 +248,15 @@ impl Env {
         let keep = self.general.keep_shell_open;
         Ok(match item.shell {
             Shell::GitBash => {
-                let bash = self.git_bash.as_ref().context("no encuentro Git Bash (configura general.git_bash)")?;
+                let bash = self
+                    .git_bash
+                    .as_ref()
+                    .context("no encuentro Git Bash (configura general.git_bash)")?;
                 let script = spec_path.with_extension("sh");
                 let q = |s: &str| crate::terminal::sh_quote(s);
-                let mut body = String::from("# claunch: arranque generado, se borra solo.\nexport CHERE_INVOKING=1\n");
+                let mut body = String::from(
+                    "# claunch: arranque generado, se borra solo.\nexport CHERE_INVOKING=1\n",
+                );
                 body += &format!("cd {} 2>/dev/null\n", q(&paths::to_msys(&item.cwd)));
                 body += &format!(
                     "MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*' {} run {}\n",
@@ -239,7 +268,11 @@ impl Env {
                     body += "exec bash --login -i\n";
                 }
                 crate::util::write_atomic(&script, body.as_bytes())?;
-                vec![bash.to_string_lossy().into_owned(), "--login".into(), script.to_string_lossy().replace('\\', "/")]
+                vec![
+                    bash.to_string_lossy().into_owned(),
+                    "--login".into(),
+                    script.to_string_lossy().replace('\\', "/"),
+                ]
             }
             Shell::Powershell => {
                 let sq = |s: &str| format!("'{}'", s.replace('\'', "''"));
@@ -247,11 +280,21 @@ impl Env {
                 if keep {
                     v.push("-NoExit".into());
                 }
-                v.extend(["-Command".to_string(), format!("& {} run {}", sq(&exe), sq(&spec))]);
+                v.extend([
+                    "-Command".to_string(),
+                    format!("& {} run {}", sq(&exe), sq(&spec)),
+                ]);
                 v
             }
             Shell::Cmd => {
-                vec!["cmd.exe".into(), if keep { "/k" } else { "/c" }.into(), "call".into(), exe, "run".into(), spec]
+                vec![
+                    "cmd.exe".into(),
+                    if keep { "/k" } else { "/c" }.into(),
+                    "call".into(),
+                    exe,
+                    "run".into(),
+                    spec,
+                ]
             }
         })
     }
@@ -268,17 +311,28 @@ impl Env {
         // lo heredan los hijos (vuelve al valor por defecto en exec).
         body += "trap : INT\n";
         body += &format!("cd {} 2>/dev/null\n", q(&item.cwd.to_string_lossy()));
-        body += &format!("{} run {}\n", q(&self.self_exe.to_string_lossy()), q(&spec_path.to_string_lossy()));
+        body += &format!(
+            "{} run {}\n",
+            q(&self.self_exe.to_string_lossy()),
+            q(&spec_path.to_string_lossy())
+        );
         body += "rm -f -- \"$0\"\n";
         if self.general.keep_shell_open {
             body += "exec \"${SHELL:-/bin/sh}\"\n";
         }
         crate::util::write_atomic(&script, body.as_bytes())?;
-        Ok(vec!["/bin/sh".into(), script.to_string_lossy().into_owned()])
+        Ok(vec![
+            "/bin/sh".into(),
+            script.to_string_lossy().into_owned(),
+        ])
     }
 
     /// Prepara specs y lanza. Devuelve los tokens a confirmar.
-    pub fn launch(&self, items: &[LaunchItem], placement: Placement) -> anyhow::Result<Vec<(String, String)>> {
+    pub fn launch(
+        &self,
+        items: &[LaunchItem],
+        placement: Placement,
+    ) -> anyhow::Result<Vec<(String, String)>> {
         if items.is_empty() {
             bail!("no hay sesiones que abrir");
         }
@@ -311,10 +365,14 @@ impl Env {
 
         match &self.terminal {
             Terminal::Wt(wt) => {
-                let profile = (!self.general.wt_profile.is_empty()).then_some(self.general.wt_profile.as_str());
+                let profile = (!self.general.wt_profile.is_empty())
+                    .then_some(self.general.wt_profile.as_str());
                 for args in wt_invocations(&prepared, placement, profile) {
                     crate::info_log!("wt {}", args.join(" "));
-                    Command::new(wt).args(&args).spawn().with_context(|| format!("no se pudo ejecutar {}", wt.display()))?;
+                    Command::new(wt)
+                        .args(&args)
+                        .spawn()
+                        .with_context(|| format!("no se pudo ejecutar {}", wt.display()))?;
                 }
             }
             Terminal::Console => {
@@ -325,7 +383,13 @@ impl Env {
             #[cfg(not(windows))]
             Terminal::Tmux => crate::terminal::run_tmux(&prepared, placement)?,
             #[cfg(not(windows))]
-            Terminal::Emulator(prefix) => crate::terminal::spawn_emulator(prefix, &prepared, placement)?,
+            Terminal::KittyTmux(prefix) => {
+                crate::terminal::run_kitty_tmux(prefix, &prepared, placement)?
+            }
+            #[cfg(not(windows))]
+            Terminal::Emulator(prefix) => {
+                crate::terminal::spawn_emulator(prefix, &prepared, placement)?
+            }
             other => bail!("{other:?} no está disponible en este sistema"),
         }
         Ok(tokens)
@@ -346,11 +410,18 @@ fn spawn_console(cmd: &[String], cwd: &Path) -> anyhow::Result<()> {
     {
         use std::os::windows::process::CommandExt;
         const CREATE_NEW_CONSOLE: u32 = 0x10;
-        Command::new(&cmd[0]).args(&cmd[1..]).current_dir(cwd).creation_flags(CREATE_NEW_CONSOLE).spawn()?;
+        Command::new(&cmd[0])
+            .args(&cmd[1..])
+            .current_dir(cwd)
+            .creation_flags(CREATE_NEW_CONSOLE)
+            .spawn()?;
     }
     #[cfg(not(windows))]
     {
-        Command::new(&cmd[0]).args(&cmd[1..]).current_dir(cwd).spawn()?;
+        Command::new(&cmd[0])
+            .args(&cmd[1..])
+            .current_dir(cwd)
+            .spawn()?;
     }
     Ok(())
 }
@@ -387,7 +458,9 @@ pub fn pane_grid(n: usize) -> Vec<usize> {
     let cols = (n as f64).sqrt().ceil() as usize;
     let base = n / cols;
     let extra = n % cols;
-    (0..cols).map(|c| if c >= cols - extra { base + 1 } else { base }).collect()
+    (0..cols)
+        .map(|c| if c >= cols - extra { base + 1 } else { base })
+        .collect()
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -397,7 +470,11 @@ fn frac(num: usize, den: usize) -> String {
 
 /// Argumentos de cada invocación de `wt.exe`.
 #[cfg_attr(not(windows), allow(dead_code))]
-pub fn wt_invocations(items: &[(&LaunchItem, Vec<String>)], placement: Placement, profile: Option<&str>) -> Vec<Vec<String>> {
+pub fn wt_invocations(
+    items: &[(&LaunchItem, Vec<String>)],
+    placement: Placement,
+    profile: Option<&str>,
+) -> Vec<Vec<String>> {
     let sep = || ";".to_string();
     let window = |w: SetWindow| match w {
         SetWindow::New => "new",
@@ -405,7 +482,11 @@ pub fn wt_invocations(items: &[(&LaunchItem, Vec<String>)], placement: Placement
     };
     match placement {
         Placement::NewTab | Placement::NewWindow => {
-            let w = if placement == Placement::NewTab { "0" } else { "new" };
+            let w = if placement == Placement::NewTab {
+                "0"
+            } else {
+                "new"
+            };
             items
                 .iter()
                 .map(|(it, cmd)| {
@@ -415,7 +496,7 @@ pub fn wt_invocations(items: &[(&LaunchItem, Vec<String>)], placement: Placement
                 })
                 .collect()
         }
-        Placement::Set(SetLayout::Windows, _) => items
+        Placement::Set(SetLayout::Windows, _, _, _) => items
             .iter()
             .map(|(it, cmd)| {
                 let mut a = vec!["-w".to_string(), "new".into(), "new-tab".into()];
@@ -423,7 +504,7 @@ pub fn wt_invocations(items: &[(&LaunchItem, Vec<String>)], placement: Placement
                 a
             })
             .collect(),
-        Placement::Set(SetLayout::Tabs, w) => {
+        Placement::Set(SetLayout::Tabs, w, _, _) => {
             let mut a = vec!["-w".to_string(), window(w).into()];
             for (i, (it, cmd)) in items.iter().enumerate() {
                 if i > 0 {
@@ -437,7 +518,7 @@ pub fn wt_invocations(items: &[(&LaunchItem, Vec<String>)], placement: Placement
             }
             vec![a]
         }
-        Placement::Set(SetLayout::Panes, w) => {
+        Placement::Set(SetLayout::Panes, w, _, _) => {
             let grid = pane_grid(items.len());
             let cols = grid.len();
             // Orden por columnas: los primeros `grid[0]` van en la columna 0, etc.
@@ -451,7 +532,13 @@ pub fn wt_invocations(items: &[(&LaunchItem, Vec<String>)], placement: Placement
             a.extend(pane_args(items[0].0, &items[0].1, profile));
             for c in 1..cols {
                 let (it, cmd) = &items[starts[c]];
-                a.extend([sep(), "split-pane".into(), "-V".into(), "-s".into(), frac(cols - c, cols - c + 1)]);
+                a.extend([
+                    sep(),
+                    "split-pane".into(),
+                    "-V".into(),
+                    "-s".into(),
+                    frac(cols - c, cols - c + 1),
+                ]);
                 a.extend(pane_args(it, cmd, profile));
             }
             for c in 0..cols {
@@ -462,7 +549,13 @@ pub fn wt_invocations(items: &[(&LaunchItem, Vec<String>)], placement: Placement
                 a.extend([sep(), "focus-pane".into(), "-t".into(), c.to_string()]);
                 for r in 1..rows {
                     let (it, cmd) = &items[starts[c] + r];
-                    a.extend([sep(), "split-pane".into(), "-H".into(), "-s".into(), frac(rows - r, rows - r + 1)]);
+                    a.extend([
+                        sep(),
+                        "split-pane".into(),
+                        "-H".into(),
+                        "-s".into(),
+                        frac(rows - r, rows - r + 1),
+                    ]);
                     a.extend(pane_args(it, cmd, profile));
                 }
             }
@@ -539,7 +632,10 @@ fn run_spec(spec: &RunSpec, set_title: bool, markers: &Path) -> anyhow::Result<i
     // puede tardar unos segundos: Ctrl+C aún corta). El aviso se repite al
     // salir, por si el harness limpia la pantalla.
     let mut args = spec.args.clone();
-    let note = spec.harness.preflight(&spec.program, &mut args).map(|n| format!("{ACCENT}claunch:{RESET} {n}"));
+    let note = spec
+        .harness
+        .preflight(&spec.program, &mut args)
+        .map(|n| format!("{ACCENT}claunch:{RESET} {n}"));
     if let Some(n) = &note {
         println!("{n}");
     }
@@ -553,17 +649,25 @@ fn run_spec(spec: &RunSpec, set_title: bool, markers: &Path) -> anyhow::Result<i
         .with_context(|| format!("no se pudo ejecutar {}", spec.program.display()))?;
     // Claude publica sus procesos; para el resto, claunch avisa de que la
     // sesión está abierta mientras dure el proceso.
-    let marker = (spec.harness != Harness::Claude).then(|| crate::data::live::publish(markers, spec, child.id(), started_ms)).flatten();
+    let marker = (spec.harness != Harness::Claude)
+        .then(|| crate::data::live::publish(markers, spec, child.id(), started_ms))
+        .flatten();
     let status = child.wait();
     if let Some(m) = marker {
         let _ = std::fs::remove_file(m);
     }
-    let code = status.with_context(|| format!("se perdió el proceso de {}", spec.program.display()))?.code().unwrap_or(1);
+    let code = status
+        .with_context(|| format!("se perdió el proceso de {}", spec.program.display()))?
+        .code()
+        .unwrap_or(1);
     if let Some(n) = &note {
         println!("\n{n}");
     }
     match &spec.session_id {
-        Some(id) => println!("\n{DIM}↩ Para retomar: {}   ·   claunch para elegir otra{RESET}", spec.harness.resume_command(id)),
+        Some(id) => println!(
+            "\n{DIM}↩ Para retomar: {}   ·   claunch para elegir otra{RESET}",
+            spec.harness.resume_command(id)
+        ),
         None => println!("\n{DIM}↩ claunch para elegir otra sesión{RESET}"),
     }
     Ok(code)
@@ -575,7 +679,10 @@ pub fn run_main(args: &[String]) -> ExitCode {
         eprintln!("uso: claunch run <spec.json>");
         return ExitCode::from(2);
     };
-    let spec: RunSpec = match std::fs::read(&spec_path).map_err(anyhow::Error::from).and_then(|b| Ok(serde_json::from_slice(&b)?)) {
+    let spec: RunSpec = match std::fs::read(&spec_path)
+        .map_err(anyhow::Error::from)
+        .and_then(|b| Ok(serde_json::from_slice(&b)?))
+    {
         Ok(s) => s,
         Err(e) => {
             eprintln!("claunch: no se pudo leer {}: {e}", spec_path.display());
@@ -588,7 +695,10 @@ pub fn run_main(args: &[String]) -> ExitCode {
     }
     let marker = spec_path.with_file_name(format!("{}.started", spec.token));
     if let Err(e) = std::fs::write(&marker, std::process::id().to_string()) {
-        crate::warn_log!("run: no se pudo escribir la marca {}: {e}", marker.display());
+        crate::warn_log!(
+            "run: no se pudo escribir la marca {}: {e}",
+            marker.display()
+        );
     }
     // El aviso de sesión abierta va junto al spec, en la carpeta de datos de la
     // TUI que lanzó: esta pestaña puede no heredar su `CLAUNCH_DATA_DIR`.
@@ -607,16 +717,28 @@ pub fn run_main(args: &[String]) -> ExitCode {
 /// → `<datos>/live`. Un spec suelto (de una prueba a mano, o con ruta
 /// relativa) no dice de qué carpeta de datos es: la de este proceso.
 fn markers_dir_for(spec_path: &Path) -> PathBuf {
-    let launch = spec_path.parent().filter(|dir| dir.is_absolute() && dir.file_name().is_some_and(|n| n == "launch"));
-    launch.and_then(Path::parent).map(|data| data.join("live")).unwrap_or_else(crate::data::live::markers_dir)
+    let launch = spec_path
+        .parent()
+        .filter(|dir| dir.is_absolute() && dir.file_name().is_some_and(|n| n == "launch"));
+    launch
+        .and_then(Path::parent)
+        .map(|data| data.join("live"))
+        .unwrap_or_else(crate::data::live::markers_dir)
 }
 
 /// Borra restos de arranques viejos (más de un día).
 pub fn cleanup_launch_dir() {
-    let Ok(entries) = std::fs::read_dir(paths::launch_dir()) else { return };
+    let Ok(entries) = std::fs::read_dir(paths::launch_dir()) else {
+        return;
+    };
     let day = std::time::Duration::from_secs(86_400);
     for e in entries.flatten() {
-        let old = e.metadata().ok().and_then(|m| m.modified().ok()).and_then(|t| t.elapsed().ok()).is_some_and(|age| age > day);
+        let old = e
+            .metadata()
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|age| age > day);
         if old {
             let _ = std::fs::remove_file(e.path());
         }
@@ -633,6 +755,7 @@ mod tests {
             harness: Harness::Claude,
             args: vec![],
             title: title.into(),
+            set_name: None,
             label: "app".into(),
             shell: Shell::GitBash,
             tab_color: Some("#D97757".into()),
@@ -655,7 +778,10 @@ mod tests {
 
     fn env(commands: &[(Harness, &[&str])]) -> Env {
         Env {
-            commands: commands.iter().map(|(h, c)| (*h, c.iter().map(|s| s.to_string()).collect())).collect(),
+            commands: commands
+                .iter()
+                .map(|(h, c)| (*h, c.iter().map(|s| s.to_string()).collect()))
+                .collect(),
             problems: BTreeMap::new(),
             git_bash: None,
             terminal: Terminal::Unavailable,
@@ -666,7 +792,10 @@ mod tests {
 
     #[test]
     fn spec_uses_the_command_of_each_harness() {
-        let e = env(&[(Harness::Claude, &["claude"]), (Harness::Codex, &["npx", "codex"])]);
+        let e = env(&[
+            (Harness::Claude, &["claude"]),
+            (Harness::Codex, &["npx", "codex"]),
+        ]);
         assert_eq!(e.installed(), [Harness::Claude, Harness::Codex]);
 
         let mut it = item("x");
@@ -682,7 +811,10 @@ mod tests {
 
         it.harness = Harness::Pi;
         let err = e.spec_for(&it).unwrap_err().to_string();
-        assert!(err.contains("`pi`") && err.contains("[harness.pi]"), "{err}");
+        assert!(
+            err.contains("`pi`") && err.contains("[harness.pi]"),
+            "{err}"
+        );
         // Sin dónde abrir, el fallo avisa antes de escribir nada.
         assert!(e.launch(&[it], Placement::NewTab).is_err());
     }
@@ -692,22 +824,42 @@ mod tests {
         // `codex` instalado con npm en Windows es `codex.cmd`: hay que dar la ruta completa.
         let which = |name: &str| (name == "codex").then(|| PathBuf::from("/npm/codex.cmd"));
         let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
-        assert_eq!(resolve_program(s(&["codex", "-m", "x"]), which), s(&["/npm/codex.cmd", "-m", "x"]));
+        assert_eq!(
+            resolve_program(s(&["codex", "-m", "x"]), which),
+            s(&["/npm/codex.cmd", "-m", "x"])
+        );
         // Con ruta o sin encontrar, se respeta lo escrito.
-        assert_eq!(resolve_program(s(&["./bin/codex"]), which), s(&["./bin/codex"]));
-        assert_eq!(resolve_program(s(&[r"C:\bin\codex.exe"]), which), s(&[r"C:\bin\codex.exe"]));
+        assert_eq!(
+            resolve_program(s(&["./bin/codex"]), which),
+            s(&["./bin/codex"])
+        );
+        assert_eq!(
+            resolve_program(s(&[r"C:\bin\codex.exe"]), which),
+            s(&[r"C:\bin\codex.exe"])
+        );
         assert_eq!(resolve_program(s(&["otro"]), which), s(&["otro"]));
         assert!(resolve_program(Vec::new(), which).is_empty());
     }
 
     #[test]
     fn a_first_prompt_skips_the_npm_shim() {
-        let dir = std::env::temp_dir().join("claunch-tests").join(format!("spec-shim-{}", std::process::id()));
-        let exe = dir.join("node_modules").join("@demo").join("cli").join("bin").join("demo.exe");
+        let dir = std::env::temp_dir()
+            .join("claunch-tests")
+            .join(format!("spec-shim-{}", std::process::id()));
+        let exe = dir
+            .join("node_modules")
+            .join("@demo")
+            .join("cli")
+            .join("bin")
+            .join("demo.exe");
         std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
         std::fs::write(&exe, "").unwrap();
         let shim = dir.join("demo.cmd");
-        std::fs::write(&shim, "@ECHO off\r\nSETLOCAL\r\n\"%dp0%\\node_modules\\@demo\\cli\\bin\\demo.exe\"   %*\r\n").unwrap();
+        std::fs::write(
+            &shim,
+            "@ECHO off\r\nSETLOCAL\r\n\"%dp0%\\node_modules\\@demo\\cli\\bin\\demo.exe\"   %*\r\n",
+        )
+        .unwrap();
         let e = env(&[(Harness::Opencode, &[shim.to_str().unwrap(), "--previo"])]);
         let mut it = item("x");
         it.harness = Harness::Opencode;
@@ -729,7 +881,10 @@ mod tests {
     #[test]
     fn markers_go_next_to_the_spec() {
         let data = std::env::temp_dir().join("claunch-tests").join("datos-tui");
-        assert_eq!(markers_dir_for(&data.join("launch").join("abc.json")), data.join("live"));
+        assert_eq!(
+            markers_dir_for(&data.join("launch").join("abc.json")),
+            data.join("live")
+        );
         // Un spec suelto o con ruta relativa no dice de qué carpeta de datos
         // es: la de este proceso.
         let own = crate::data::live::markers_dir();
@@ -742,10 +897,16 @@ mod tests {
     #[test]
     fn a_misconfigured_harness_does_not_block_the_rest() {
         let mut e = env(&[(Harness::Claude, &["claude"])]);
-        e.problems.insert(Harness::Pi, "CLAUNCH_PI_COMMAND debe ser un array JSON".into());
+        e.problems.insert(
+            Harness::Pi,
+            "CLAUNCH_PI_COMMAND debe ser un array JSON".into(),
+        );
         assert!(e.command(Harness::Claude).is_ok());
         let err = e.command(Harness::Pi).unwrap_err().to_string();
-        assert!(err.contains("Pi mal configurado") && err.contains("array JSON"), "{err}");
+        assert!(
+            err.contains("Pi mal configurado") && err.contains("array JSON"),
+            "{err}"
+        );
         assert_eq!(e.installed(), [Harness::Claude]);
     }
 
@@ -763,7 +924,10 @@ mod tests {
         let old = r#"{"token":"t","cwd":"/r","program":"claude","args":[],"title":"a","label":"b","session_id":null}"#;
         let spec: RunSpec = serde_json::from_str(old).unwrap();
         assert_eq!(spec.harness, Harness::Claude);
-        let new = RunSpec { harness: Harness::Opencode, ..spec };
+        let new = RunSpec {
+            harness: Harness::Opencode,
+            ..spec
+        };
         let back: RunSpec = serde_json::from_str(&serde_json::to_string(&new).unwrap()).unwrap();
         assert_eq!(back.harness, Harness::Opencode);
     }
@@ -773,11 +937,27 @@ mod tests {
         let old = r#"{"token":"t","cwd":"/r","program":"claude","args":[],"title":"app · claude · nueva","label":"app","session_id":null}"#;
         let spec: RunSpec = serde_json::from_str(old).unwrap();
         // Sin las secuencias ANSI (todas acaban en «m»).
-        let plain = |s: String| s.split('\x1b').map(|p| p.split_once('m').map_or(p, |(_, t)| t)).collect::<String>();
+        let plain = |s: String| {
+            s.split('\x1b')
+                .map(|p| p.split_once('m').map_or(p, |(_, t)| t))
+                .collect::<String>()
+        };
         let claude = banner(&spec);
-        assert!(!claude.contains("217;119;87"), "la marca ya no es coral: {claude:?}");
-        assert_eq!(plain(claude), "❯ claunch · app · app · claude · nueva · Claude Code");
-        assert_eq!(plain(banner(&RunSpec { harness: Harness::Pi, ..spec })), "❯ claunch · app · app · claude · nueva · Pi");
+        assert!(
+            !claude.contains("217;119;87"),
+            "la marca ya no es coral: {claude:?}"
+        );
+        assert_eq!(
+            plain(claude),
+            "❯ claunch · app · app · claude · nueva · Claude Code"
+        );
+        assert_eq!(
+            plain(banner(&RunSpec {
+                harness: Harness::Pi,
+                ..spec
+            })),
+            "❯ claunch · app · app · claude · nueva · Pi"
+        );
     }
 
     #[test]
@@ -786,7 +966,11 @@ mod tests {
         let b = item("VM");
         let cmd = vec!["bash.exe".to_string(), "--login".into(), "x.sh".into()];
         let items = vec![(&a, cmd.clone()), (&b, cmd)];
-        let inv = wt_invocations(&items, Placement::Set(SetLayout::Tabs, SetWindow::New), None);
+        let inv = wt_invocations(
+            &items,
+            Placement::Set(SetLayout::Tabs, SetWindow::New, PaneArrangement::Tiled, 60),
+            None,
+        );
         assert_eq!(inv.len(), 1);
         let v = &inv[0];
         assert_eq!(&v[..3], ["-w", "new", "new-tab"]);
@@ -797,13 +981,24 @@ mod tests {
     #[test]
     fn panes_set_layout() {
         let its: Vec<LaunchItem> = (0..3).map(|i| item(&format!("p{i}"))).collect();
-        let items: Vec<(&LaunchItem, Vec<String>)> = its.iter().map(|i| (i, vec!["cmd.exe".to_string()])).collect();
-        let inv = wt_invocations(&items, Placement::Set(SetLayout::Panes, SetWindow::Current), None);
+        let items: Vec<(&LaunchItem, Vec<String>)> = its
+            .iter()
+            .map(|i| (i, vec!["cmd.exe".to_string()]))
+            .collect();
+        let inv = wt_invocations(
+            &items,
+            Placement::Set(SetLayout::Panes, SetWindow::Current, PaneArrangement::Tiled, 60),
+            None,
+        );
         let s = inv[0].join(" ");
         assert!(s.starts_with("-w 0 new-tab"));
         assert!(s.contains("split-pane -V -s 0.500"));
         assert!(s.contains("focus-pane -t 1 ; split-pane -H -s 0.500"));
-        let windows = wt_invocations(&items, Placement::Set(SetLayout::Windows, SetWindow::New), None);
+        let windows = wt_invocations(
+            &items,
+            Placement::Set(SetLayout::Windows, SetWindow::New, PaneArrangement::Tiled, 60),
+            None,
+        );
         assert_eq!(windows.len(), 3);
     }
 }

@@ -73,17 +73,24 @@ mod sys {
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use windows_sys::Wdk::Storage::FileSystem::{FileProcessIdsUsingFileInformation, NtQueryInformationFile};
-    use windows_sys::Wdk::System::SystemInformation::{NtQuerySystemInformation, SystemProcessInformation};
-    use windows_sys::Wdk::System::Threading::{
-        NtQueryInformationProcess, ProcessBasicInformation, ProcessCommandLineInformation, ProcessWow64Information,
+    use windows_sys::Wdk::Storage::FileSystem::{
+        FileProcessIdsUsingFileInformation, NtQueryInformationFile,
     };
-    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION, FILETIME, HANDLE};
+    use windows_sys::Wdk::System::SystemInformation::{
+        NtQuerySystemInformation, SystemProcessInformation,
+    };
+    use windows_sys::Wdk::System::Threading::{
+        NtQueryInformationProcess, ProcessBasicInformation, ProcessCommandLineInformation,
+        ProcessWow64Information,
+    };
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION, FILETIME, HANDLE,
+    };
     use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
     use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
     use windows_sys::Win32::System::Threading::{
-        GetProcessTimes, OpenProcess, PROCESS_BASIC_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_VM_READ,
-        QueryFullProcessImageNameW,
+        GetProcessTimes, OpenProcess, PROCESS_BASIC_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION,
+        PROCESS_VM_READ, QueryFullProcessImageNameW,
     };
 
     use super::{ProcDetail, RawProc, le, parse_process_list, split_cmdline, utf16_in};
@@ -126,7 +133,10 @@ mod sys {
 
     /// Hora de creación (FILETIME) del proceso abierto.
     fn created(h: &Handle) -> Option<u64> {
-        let zero = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+        let zero = FILETIME {
+            dwLowDateTime: 0,
+            dwHighDateTime: 0,
+        };
         let (mut c, mut e, mut k, mut u) = (zero, zero, zero, zero);
         // SAFETY: las cuatro salidas son variables locales.
         let ok = unsafe { GetProcessTimes(h.0, &mut c, &mut e, &mut k, &mut u) } != 0;
@@ -150,7 +160,12 @@ mod sys {
             let mut need = 0u32;
             // SAFETY: ntdll escribe como mucho el tamaño indicado en un búfer nuestro.
             let status = unsafe {
-                NtQuerySystemInformation(SystemProcessInformation, buf.as_mut_ptr().cast(), (buf.len() * 8) as u32, &mut need)
+                NtQuerySystemInformation(
+                    SystemProcessInformation,
+                    buf.as_mut_ptr().cast(),
+                    (buf.len() * 8) as u32,
+                    &mut need,
+                )
             };
             if status >= 0 {
                 LIST_SIZE.store(size, Ordering::Relaxed);
@@ -178,8 +193,15 @@ mod sys {
         drop(h);
         // La carpeta está en la memoria del proceso: uno elevado no deja leerla
         // (el argv sí) y se queda sin ella.
-        let cwd = open(p.pid, PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ).filter(|h| same(h)).and_then(|h| current_dir(&h));
-        Some(ProcDetail { argv, cwd, exe, tty: None })
+        let cwd = open(p.pid, PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ)
+            .filter(|h| same(h))
+            .and_then(|h| current_dir(&h));
+        Some(ProcDetail {
+            argv,
+            cwd,
+            exe,
+            tty: None,
+        })
     }
 
     pub fn exe(p: &RawProc) -> Option<PathBuf> {
@@ -187,7 +209,8 @@ mod sys {
             return None;
         }
         let born: u64 = p.proc_start.parse().ok()?;
-        let h = open(p.pid, PROCESS_QUERY_LIMITED_INFORMATION).filter(|h| created(h) == Some(born))?;
+        let h =
+            open(p.pid, PROCESS_QUERY_LIMITED_INFORMATION).filter(|h| created(h) == Some(born))?;
         image_path(&h)
     }
 
@@ -199,13 +222,24 @@ mod sys {
             let mut need = 0u32;
             // SAFETY: ntdll escribe como mucho el tamaño indicado en un búfer nuestro.
             let status = unsafe {
-                NtQueryInformationProcess(h.0, ProcessCommandLineInformation, buf.as_mut_ptr().cast(), (buf.len() * 8) as u32, &mut need)
+                NtQueryInformationProcess(
+                    h.0,
+                    ProcessCommandLineInformation,
+                    buf.as_mut_ptr().cast(),
+                    (buf.len() * 8) as u32,
+                    &mut need,
+                )
             };
             if status >= 0 {
                 let b = bytes(&buf);
                 // UNICODE_STRING de 64 bits (Length@0, Buffer@8); el texto va en el mismo búfer.
                 let len = u16::from_le_bytes(le(b, 0)) as usize;
-                return utf16_in(b, b.as_ptr() as usize, u64::from_le_bytes(le(b, 8)) as usize, len);
+                return utf16_in(
+                    b,
+                    b.as_ptr() as usize,
+                    u64::from_le_bytes(le(b, 8)) as usize,
+                    len,
+                );
             }
             let need = need as usize;
             if !too_small(status) || need <= size || need > MAX_CMDLINE {
@@ -220,7 +254,11 @@ mod sys {
         let mut len = buf.len() as u32;
         // SAFETY: `len` es la capacidad del búfer en caracteres; no se escribe más.
         let ok = unsafe { QueryFullProcessImageNameW(h.0, 0, buf.as_mut_ptr(), &mut len) } != 0;
-        ok.then(|| PathBuf::from(String::from_utf16_lossy(&buf[..(len as usize).min(buf.len())])))
+        ok.then(|| {
+            PathBuf::from(String::from_utf16_lossy(
+                &buf[..(len as usize).min(buf.len())],
+            ))
+        })
     }
 
     /// Carpeta de trabajo, tal como la ve el proceso (también tras un `chdir`).
@@ -275,7 +313,15 @@ mod sys {
         // SAFETY: solo se escribe en `out`, de `out.len()` bytes. La dirección
         // es del otro proceso y la valida el sistema (falla si no es legible).
         addr != 0
-            && unsafe { ReadProcessMemory(h.0, addr as *const c_void, out.as_mut_ptr().cast(), out.len(), &mut got) } != 0
+            && unsafe {
+                ReadProcessMemory(
+                    h.0,
+                    addr as *const c_void,
+                    out.as_mut_ptr().cast(),
+                    out.len(),
+                    &mut got,
+                )
+            } != 0
             && got == out.len()
     }
 
@@ -300,16 +346,24 @@ mod sys {
             return None;
         }
         let mut b = vec![0u8; len];
-        remote(h, addr, &mut b).then(|| utf16_in(&b, b.as_ptr() as usize, b.as_ptr() as usize, len)).flatten()
+        remote(h, addr, &mut b)
+            .then(|| utf16_in(&b, b.as_ptr() as usize, b.as_ptr() as usize, len))
+            .flatten()
     }
 
     pub fn locked(file: &Path) -> Option<bool> {
         use std::io::Read;
         use std::os::windows::fs::OpenOptionsExt;
-        let mut f = match std::fs::OpenOptions::new().read(true).share_mode(SHARE_ALL).open(file) {
+        let mut f = match std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(SHARE_ALL)
+            .open(file)
+        {
             Ok(f) => f,
             // Abierto por otro sin compartir: también está retenido.
-            Err(e) if e.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32) => return Some(true),
+            Err(e) if e.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32) => {
+                return Some(true);
+            }
             Err(_) => return None,
         };
         // Un lock de rango (`LockFileEx`, el de `File::try_lock`) que cubre el
@@ -325,7 +379,11 @@ mod sys {
     pub fn holders(file: &Path) -> Vec<u32> {
         use std::os::windows::fs::OpenOptionsExt;
         use std::os::windows::io::AsRawHandle;
-        let Ok(f) = std::fs::OpenOptions::new().access_mode(FILE_READ_ATTRIBUTES).share_mode(SHARE_ALL).open(file) else {
+        let Ok(f) = std::fs::OpenOptions::new()
+            .access_mode(FILE_READ_ATTRIBUTES)
+            .share_mode(SHARE_ALL)
+            .open(file)
+        else {
             return Vec::new();
         };
         let mut words = 64usize;
@@ -362,7 +420,9 @@ mod sys {
 /// dato corrupto).
 #[cfg(any(windows, test))]
 fn le<const N: usize>(b: &[u8], at: usize) -> [u8; N] {
-    b.get(at..at.saturating_add(N)).and_then(|s| s.try_into().ok()).unwrap_or([0; N])
+    b.get(at..at.saturating_add(N))
+        .and_then(|s| s.try_into().ok())
+        .unwrap_or([0; N])
 }
 
 /// Texto UTF-16 de `len` bytes que empieza en la dirección `ptr`, si cae
@@ -374,7 +434,10 @@ fn utf16_in(buf: &[u8], base: usize, ptr: usize, len: usize) -> Option<String> {
     }
     let start = ptr.checked_sub(base)?;
     let bytes = buf.get(start..start.checked_add(len)?)?;
-    let units: Vec<u16> = bytes.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+    let units: Vec<u16> = bytes
+        .chunks_exact(2)
+        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .collect();
     Some(String::from_utf16_lossy(&units))
 }
 
@@ -401,7 +464,13 @@ fn parse_process_list(buf: &[u8], base: usize) -> Vec<RawProc> {
         // El proceso inactivo (pid 0) no tiene nombre ni hora.
         if pid != 0 && created != 0 {
             let name_len = u16::from_le_bytes(le(e, 0x38)) as usize;
-            let name = utf16_in(buf, base, u64::from_le_bytes(le(e, 0x40)) as usize, name_len).unwrap_or_default();
+            let name = utf16_in(
+                buf,
+                base,
+                u64::from_le_bytes(le(e, 0x40)) as usize,
+                name_len,
+            )
+            .unwrap_or_default();
             out.push(RawProc {
                 pid,
                 ppid: u64::from_le_bytes(le(e, 0x58)) as u32,
@@ -492,14 +561,24 @@ mod sys {
 
     pub fn list() -> Vec<RawProc> {
         // Sin la hora de arranque del sistema no hay hora de los procesos.
-        let (Some(btime), Some(hz)) = (live::boot_time_secs(), live::clock_ticks()) else { return Vec::new() };
-        let Ok(entries) = std::fs::read_dir("/proc") else { return Vec::new() };
+        let (Some(btime), Some(hz)) = (live::boot_time_secs(), live::clock_ticks()) else {
+            return Vec::new();
+        };
+        let Ok(entries) = std::fs::read_dir("/proc") else {
+            return Vec::new();
+        };
         let mut out = Vec::new();
         for e in entries.flatten() {
-            let Some(pid) = e.file_name().to_str().and_then(|n| n.parse::<u32>().ok()) else { continue };
+            let Some(pid) = e.file_name().to_str().and_then(|n| n.parse::<u32>().ok()) else {
+                continue;
+            };
             // Pudo salir entre el listado y la lectura.
-            let Ok(text) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else { continue };
-            let Some(st) = parse_stat(&text) else { continue };
+            let Ok(text) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+                continue;
+            };
+            let Some(st) = parse_stat(&text) else {
+                continue;
+            };
             if matches!(st.state, 'Z' | 'X' | 'x') {
                 continue;
             }
@@ -524,11 +603,19 @@ mod sys {
         // `exe`, `cwd` y `fd` solo los ve el mismo usuario.
         let exe = std::fs::read_link(dir.join("exe")).ok();
         let cwd = std::fs::read_link(dir.join("cwd")).ok();
-        let tty = match (is_tty(&dir.join("fd").join("0")), is_tty(&dir.join("fd").join("1"))) {
+        let tty = match (
+            is_tty(&dir.join("fd").join("0")),
+            is_tty(&dir.join("fd").join("1")),
+        ) {
             (Some(input), Some(output)) => Some(input && output),
             _ => None,
         };
-        Some(ProcDetail { argv, cwd, exe, tty })
+        Some(ProcDetail {
+            argv,
+            cwd,
+            exe,
+            tty,
+        })
     }
 
     pub fn exe(p: &RawProc) -> Option<PathBuf> {
@@ -558,8 +645,12 @@ mod sys {
     }
 
     pub fn holders(file: &Path) -> Vec<u32> {
-        let Some(key) = lock_key(file) else { return Vec::new() };
-        std::fs::read_to_string("/proc/locks").map(|l| lock_holders(&l, key).1).unwrap_or_default()
+        let Some(key) = lock_key(file) else {
+            return Vec::new();
+        };
+        std::fs::read_to_string("/proc/locks")
+            .map(|l| lock_holders(&l, key).1)
+            .unwrap_or_default()
     }
 }
 
@@ -586,13 +677,21 @@ fn parse_stat(text: &str) -> Option<Stat> {
     let ppid = fields.next()?.parse().ok()?;
     // `starttime` es el campo 22; el siguiente por leer es el 5.
     let start_ticks = fields.nth(22 - 5)?.parse().ok()?;
-    Some(Stat { comm, state, ppid, start_ticks })
+    Some(Stat {
+        comm,
+        state,
+        ppid,
+        start_ticks,
+    })
 }
 
 /// argv de `/proc/<pid>/cmdline`, separado por NUL.
 #[cfg(any(target_os = "linux", test))]
 fn split_nul(raw: &[u8]) -> Vec<String> {
-    let mut argv: Vec<String> = raw.split(|b| *b == 0).map(|a| String::from_utf8_lossy(a).into_owned()).collect();
+    let mut argv: Vec<String> = raw
+        .split(|b| *b == 0)
+        .map(|a| String::from_utf8_lossy(a).into_owned())
+        .collect();
     // Acaba en NUL, y quien reescribe su título (Pi) deja el resto relleno de NUL.
     while argv.last().is_some_and(String::is_empty) {
         argv.pop();
@@ -622,9 +721,13 @@ fn lock_holders(text: &str, (major, minor, inode): (u64, u64, u64)) -> (bool, Ve
             continue;
         }
         // `… pid mayor:menor:inodo …`: mayor y menor en hexadecimal, el inodo en decimal.
-        let Some(at) = fields.iter().position(|f| f.matches(':').count() == 2) else { continue };
+        let Some(at) = fields.iter().position(|f| f.matches(':').count() == 2) else {
+            continue;
+        };
         let mut id = fields[at].split(':');
-        let (Some(maj), Some(min), Some(ino)) = (id.next(), id.next(), id.next()) else { continue };
+        let (Some(maj), Some(min), Some(ino)) = (id.next(), id.next(), id.next()) else {
+            continue;
+        };
         let same = u64::from_str_radix(maj, 16).ok() == Some(major)
             && u64::from_str_radix(min, 16).ok() == Some(minor)
             && ino.parse::<u64>().ok() == Some(inode);
@@ -633,7 +736,11 @@ fn lock_holders(text: &str, (major, minor, inode): (u64, u64, u64)) -> (bool, Ve
         }
         any = true;
         // Los locks de descripción abierta (OFD) no tienen pid: valen -1.
-        let pid = at.checked_sub(1).and_then(|i| fields[i].parse::<i64>().ok()).and_then(|p| u32::try_from(p).ok()).filter(|p| *p > 0);
+        let pid = at
+            .checked_sub(1)
+            .and_then(|i| fields[i].parse::<i64>().ok())
+            .and_then(|p| u32::try_from(p).ok())
+            .filter(|p| *p > 0);
         if let Some(pid) = pid
             && !pids.contains(&pid)
         {
@@ -683,9 +790,17 @@ mod tests {
         // El shim de npm: el programa entre comillas y la ruta con `\\` (es literal).
         assert_eq!(
             s(r#""node"  "C:\npm\\node_modules\@x\pi-coding-agent\dist\cli.js" --session-id abc"#),
-            ["node", r"C:\npm\\node_modules\@x\pi-coding-agent\dist\cli.js", "--session-id", "abc"]
+            [
+                "node",
+                r"C:\npm\\node_modules\@x\pi-coding-agent\dist\cli.js",
+                "--session-id",
+                "abc"
+            ]
         );
-        assert_eq!(s(r#""C:\Program Files\codex\codex.exe" resume 019f"#), [r"C:\Program Files\codex\codex.exe", "resume", "019f"]);
+        assert_eq!(
+            s(r#""C:\Program Files\codex\codex.exe" resume 019f"#),
+            [r"C:\Program Files\codex\codex.exe", "resume", "019f"]
+        );
         assert_eq!(s("codex.exe"), ["codex.exe"]);
         // Barras ante comillas: se reducen a la mitad y una impar escapa la comilla.
         assert_eq!(s(r#"p a\\\"b "c\\" d\e"#), ["p", r#"a\"b"#, r"c\", r"d\e"]);
@@ -704,21 +819,32 @@ mod tests {
     fn reads_the_process_list_by_offsets() {
         let mut buf = vec![0u8; 0x200];
         let base = buf.as_ptr() as usize;
-        let name: Vec<u8> = "codex.exe".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let name: Vec<u8> = "codex.exe"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
         put(&mut buf, 0x140, &name);
         // Proceso inactivo (pid 0): se salta.
         put(&mut buf, 0, &0x60u32.to_le_bytes());
         // Un proceso con nombre.
         let e = 0x60;
         put(&mut buf, e, &0x60u32.to_le_bytes());
-        put(&mut buf, e + 0x20, &133_000_000_000_000_000u64.to_le_bytes());
+        put(
+            &mut buf,
+            e + 0x20,
+            &133_000_000_000_000_000u64.to_le_bytes(),
+        );
         put(&mut buf, e + 0x38, &(name.len() as u16).to_le_bytes());
         put(&mut buf, e + 0x40, &((base + 0x140) as u64).to_le_bytes());
         put(&mut buf, e + 0x50, &1234u64.to_le_bytes());
         put(&mut buf, e + 0x58, &4u64.to_le_bytes());
         // El último, con el nombre fuera del búfer: sin nombre, pero no se cae.
         let e = 0xC0;
-        put(&mut buf, e + 0x20, &133_000_000_000_000_001u64.to_le_bytes());
+        put(
+            &mut buf,
+            e + 0x20,
+            &133_000_000_000_000_001u64.to_le_bytes(),
+        );
         put(&mut buf, e + 0x38, &8u16.to_le_bytes());
         put(&mut buf, e + 0x40, &(base as u64 + 0x10_000).to_le_bytes());
         put(&mut buf, e + 0x50, &99u64.to_le_bytes());
@@ -726,7 +852,13 @@ mod tests {
         assert_eq!(procs.len(), 2);
         assert_eq!(
             procs[0],
-            RawProc { pid: 1234, ppid: 4, name: "codex.exe".into(), started_ms: 1_655_526_400_000, proc_start: "133000000000000000".into() }
+            RawProc {
+                pid: 1234,
+                ppid: 4,
+                name: "codex.exe".into(),
+                started_ms: 1_655_526_400_000,
+                proc_start: "133000000000000000".into()
+            }
         );
         assert_eq!((procs[1].pid, procs[1].name.as_str()), (99, ""));
         // Un búfer corto o vacío no da nada (ni se cae).
@@ -738,14 +870,20 @@ mod tests {
     fn parses_proc_stat_with_odd_names() {
         let stat = "4242 (node (pi) x) S 17 4242 4242 34816 4242 4194304 1 0 0 0 5 2 0 0 20 0 11 0 987654 0 0";
         let st = parse_stat(stat).unwrap();
-        assert_eq!((st.comm.as_str(), st.state, st.ppid, st.start_ticks), ("node (pi) x", 'S', 17, 987654));
+        assert_eq!(
+            (st.comm.as_str(), st.state, st.ppid, st.start_ticks),
+            ("node (pi) x", 'S', 17, 987654)
+        );
         assert_eq!(parse_stat("1 (x) Z 0"), None);
         assert_eq!(parse_stat("basura"), None);
     }
 
     #[test]
     fn argv_from_proc_cmdline() {
-        assert_eq!(split_nul(b"codex\0resume\0abc\0"), ["codex", "resume", "abc"]);
+        assert_eq!(
+            split_nul(b"codex\0resume\0abc\0"),
+            ["codex", "resume", "abc"]
+        );
         // Pi reescribe su título: queda «pi» y el resto en NUL.
         let mut pi = b"pi".to_vec();
         pi.extend([0u8; 100]);
@@ -758,7 +896,10 @@ mod tests {
         // `stat -c %D` = 52 ↔ `00:52`; sda1 = 8:1; un menor grande (> 255).
         assert_eq!(dev_numbers(0x52), (0, 0x52));
         assert_eq!(dev_numbers(0x801), (8, 1));
-        assert_eq!(dev_numbers((259 << 8) | (0x12345 & 0xff) | ((0x12345 & !0xff) << 12)), (259, 0x12345));
+        assert_eq!(
+            dev_numbers((259 << 8) | (0x12345 & 0xff) | ((0x12345 & !0xff) << 12)),
+            (259, 0x12345)
+        );
     }
 
     #[test]
@@ -786,11 +927,24 @@ mod tests {
     fn sees_its_own_process() {
         let me = std::process::id();
         let procs = list();
-        let own = procs.iter().find(|p| p.pid == me).expect("el propio proceso está en la lista");
-        assert_eq!(Some(own.proc_start.clone()), crate::data::live::process_started(me));
-        assert!((crate::util::now_ms() - own.started_ms).abs() < 24 * 3_600_000, "{}", own.started_ms);
+        let own = procs
+            .iter()
+            .find(|p| p.pid == me)
+            .expect("el propio proceso está en la lista");
+        assert_eq!(
+            Some(own.proc_start.clone()),
+            crate::data::live::process_started(me)
+        );
+        assert!(
+            (crate::util::now_ms() - own.started_ms).abs() < 24 * 3_600_000,
+            "{}",
+            own.started_ms
+        );
         // Su padre (cargo) también, y de otro proceso se leen argv y carpeta.
-        let parent = procs.iter().find(|p| p.pid == own.ppid).expect("el padre está en la lista");
+        let parent = procs
+            .iter()
+            .find(|p| p.pid == own.ppid)
+            .expect("el padre está en la lista");
         assert!(parent.started_ms <= own.started_ms);
         let pd = inspect(parent).expect("detalle del padre");
         assert!(!pd.argv.is_empty() && pd.cwd.is_some());
@@ -798,17 +952,31 @@ mod tests {
         // El argv no se imprime: basta con que exista.
         assert!(!d.argv.is_empty());
         let key = |p: &Path| crate::paths::key(p);
-        assert_eq!(d.cwd.as_deref().map(key), Some(key(&std::env::current_dir().unwrap())));
-        assert_eq!(d.exe.as_deref().map(key), Some(key(&std::env::current_exe().unwrap())));
+        assert_eq!(
+            d.cwd.as_deref().map(key),
+            Some(key(&std::env::current_dir().unwrap()))
+        );
+        assert_eq!(
+            d.exe.as_deref().map(key),
+            Some(key(&std::env::current_exe().unwrap()))
+        );
         assert_eq!(exe(own).as_deref().map(key), d.exe.as_deref().map(key));
         // Con otra hora de creación es otro proceso (pid reciclado).
-        assert_eq!(inspect(&RawProc { proc_start: "1".into(), ..own.clone() }), None);
+        assert_eq!(
+            inspect(&RawProc {
+                proc_start: "1".into(),
+                ..own.clone()
+            }),
+            None
+        );
     }
 
     #[cfg(any(windows, target_os = "linux"))]
     #[test]
     fn knows_who_locks_a_file() {
-        let dir = std::env::temp_dir().join("claunch-tests").join(format!("procs-lock-{}", std::process::id()));
+        let dir = std::env::temp_dir()
+            .join("claunch-tests")
+            .join(format!("procs-lock-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("hilo.lock");

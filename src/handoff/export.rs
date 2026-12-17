@@ -73,7 +73,11 @@ impl Transcript {
     pub fn user(&mut self, text: &str, ts_ms: Option<i64>) {
         let text = text.trim();
         if !text.is_empty() {
-            self.turns.push(Turn { user: Some(text.to_string()), ts_ms, items: Vec::new() });
+            self.turns.push(Turn {
+                user: Some(text.to_string()),
+                ts_ms,
+                items: Vec::new(),
+            });
         }
     }
 
@@ -85,22 +89,36 @@ impl Transcript {
     }
 
     pub fn tool(&mut self, name: &str, arg: &str, id: Option<&str>) {
-        let tool = Tool { name: one_line(name), arg: one_line(arg), id: id.map(str::to_string), answers: Vec::new() };
+        let tool = Tool {
+            name: one_line(name),
+            arg: one_line(arg),
+            id: id.map(str::to_string),
+            answers: Vec::new(),
+        };
         self.current().items.push(Item::Tool(tool));
     }
 
     /// Respuestas del usuario a la herramienta `id` (la más reciente con ese
     /// id). Si no aparece, quedan sueltas: son decisiones y no se pierden.
     pub fn answer(&mut self, id: Option<&str>, answers: Vec<String>) {
-        let answers: Vec<String> = answers.into_iter().map(|a| a.trim().to_string()).filter(|a| !a.is_empty()).collect();
+        let answers: Vec<String> = answers
+            .into_iter()
+            .map(|a| a.trim().to_string())
+            .filter(|a| !a.is_empty())
+            .collect();
         if answers.is_empty() {
             return;
         }
         if let Some(id) = id {
-            let found = self.turns.iter_mut().rev().flat_map(|t| t.items.iter_mut().rev()).find_map(|it| match it {
-                Item::Tool(t) if t.id.as_deref() == Some(id) => Some(t),
-                _ => None,
-            });
+            let found = self
+                .turns
+                .iter_mut()
+                .rev()
+                .flat_map(|t| t.items.iter_mut().rev())
+                .find_map(|it| match it {
+                    Item::Tool(t) if t.id.as_deref() == Some(id) => Some(t),
+                    _ => None,
+                });
             if let Some(t) = found {
                 t.answers.extend(answers);
                 return;
@@ -128,7 +146,11 @@ impl Transcript {
     }
 
     pub fn tools(&self) -> usize {
-        self.turns.iter().flat_map(|t| &t.items).filter(|i| matches!(i, Item::Tool(_))).count()
+        self.turns
+            .iter()
+            .flat_map(|t| &t.items)
+            .filter(|i| matches!(i, Item::Tool(_)))
+            .count()
     }
 
     /// Prompts humanos en orden, sin recortar.
@@ -196,7 +218,11 @@ pub fn clip(s: &str, max: usize) -> String {
 pub fn first_string(v: &Value) -> Option<String> {
     match v {
         Value::String(s) if !s.trim().is_empty() => Some(s.clone()),
-        Value::Object(o) => o.values().find_map(|x| x.as_str().filter(|s| !s.trim().is_empty()).map(str::to_string)),
+        Value::Object(o) => o.values().find_map(|x| {
+            x.as_str()
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_string)
+        }),
         Value::Array(a) => a.iter().find_map(first_string),
         _ => None,
     }
@@ -204,7 +230,10 @@ pub fn first_string(v: &Value) -> Option<String> {
 
 /// Cadena de `key` en un objeto.
 pub fn str_of<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
-    v.get(key).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())
+    v.get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
 }
 
 /// Todas las cadenas de un valor, en orden (las respuestas a herramientas de
@@ -236,15 +265,27 @@ pub fn json_or_value(v: &Value) -> Value {
 
 /// Milisegundos de una fecha ISO 8601.
 pub fn iso_ms(s: &str) -> Option<i64> {
-    s.trim().parse::<jiff::Timestamp>().ok().map(|t| t.as_millisecond())
+    s.trim()
+        .parse::<jiff::Timestamp>()
+        .ok()
+        .map(|t| t.as_millisecond())
 }
 
 /// Rutas de un parche (`*** Add File: a.rs`…), unidas por comas.
 pub fn patch_paths(patch: &str) -> String {
-    const HEADS: [&str; 4] = ["*** Add File:", "*** Update File:", "*** Delete File:", "*** Move to:"];
+    const HEADS: [&str; 4] = [
+        "*** Add File:",
+        "*** Update File:",
+        "*** Delete File:",
+        "*** Move to:",
+    ];
     let mut out: Vec<&str> = Vec::new();
     for line in patch.lines() {
-        if let Some(p) = HEADS.iter().find_map(|h| line.trim_start().strip_prefix(h)).map(str::trim).filter(|p| !p.is_empty())
+        if let Some(p) = HEADS
+            .iter()
+            .find_map(|h| line.trim_start().strip_prefix(h))
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
             && !out.contains(&p)
         {
             out.push(p);
@@ -276,7 +317,15 @@ mod tests {
         assert_eq!(t.tools(), 2);
         assert_eq!(t.user_prompts(), ["hola"]);
         let items = &t.turns[1].items;
-        assert_eq!(items[0], Item::Tool(Tool { name: "Read".into(), arg: "src/a.rs".into(), id: Some("t1".into()), answers: vec![] }));
+        assert_eq!(
+            items[0],
+            Item::Tool(Tool {
+                name: "Read".into(),
+                arg: "src/a.rs".into(),
+                id: Some("t1".into()),
+                answers: vec![]
+            })
+        );
         assert!(matches!(&items[1], Item::Tool(x) if x.answers == ["Sí"]));
         assert_eq!(items[2], Item::Answer("suelta".into()));
         assert_eq!(items[3..], [Item::Mark(INTERRUPTED.into())]);
@@ -287,20 +336,36 @@ mod tests {
         assert_eq!(clip("abcdef", 4), "abc…");
         assert_eq!(clip("abc", 4), "abc");
         assert_eq!(one_line(" a\n b\t c "), "a b c");
-        assert_eq!(first_string(&json!({"n": 1, "q": "x"})).as_deref(), Some("x"));
-        assert_eq!(strings(&json!({"¿a?": "uno", "b": ["dos", {"c": "tres"}]})), ["uno", "dos", "tres"]);
+        assert_eq!(
+            first_string(&json!({"n": 1, "q": "x"})).as_deref(),
+            Some("x")
+        );
+        assert_eq!(
+            strings(&json!({"¿a?": "uno", "b": ["dos", {"c": "tres"}]})),
+            ["uno", "dos", "tres"]
+        );
         assert_eq!(json_or_value(&json!("{\"a\":1}")), json!({"a": 1}));
-        assert_eq!(patch_paths("*** Begin Patch\n*** Update File: a.rs\n@@\n*** Add File: b.rs\n*** Update File: a.rs\n"), "a.rs, b.rs");
+        assert_eq!(
+            patch_paths(
+                "*** Begin Patch\n*** Update File: a.rs\n@@\n*** Add File: b.rs\n*** Update File: a.rs\n"
+            ),
+            "a.rs, b.rs"
+        );
         assert!(iso_ms("2026-11-19T09:50:00Z").is_some());
     }
 
     #[test]
     fn lines_skip_the_unfinished_and_the_huge() {
-        let p = std::env::temp_dir().join("claunch-tests").join(format!("lineas-{}.jsonl", std::process::id()));
+        let p = std::env::temp_dir()
+            .join("claunch-tests")
+            .join(format!("lineas-{}.jsonl", std::process::id()));
         std::fs::create_dir_all(p.parent().unwrap()).unwrap();
         std::fs::write(&p, "{\"a\":1}\r\n\n{\"b\":22222222}\n{\"c\":3}\n{\"sin\":").unwrap();
         let mut seen = Vec::new();
-        for_each_line(&p, 9, |l| seen.push(String::from_utf8_lossy(l).into_owned())).unwrap();
+        for_each_line(&p, 9, |l| {
+            seen.push(String::from_utf8_lossy(l).into_owned())
+        })
+        .unwrap();
         assert_eq!(seen, ["{\"a\":1}", "{\"c\":3}"]);
         let _ = std::fs::remove_file(&p);
     }

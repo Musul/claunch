@@ -9,7 +9,7 @@ use ratatui::widgets::{Block, BorderType, Paragraph, Wrap};
 use super::app::*;
 use super::theme::{self, *};
 use super::widgets::{self, ListState, clip, split_line};
-use crate::config::{SessionRef, SetLayout};
+use crate::config::{PaneArrangement, SessionRef, SetLayout};
 use crate::data::graph::{Graph, Status};
 use crate::data::{RootKind, Session};
 use crate::harness::Harness;
@@ -24,13 +24,24 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     if area.width < 64 || area.height < 18 {
         let p = Paragraph::new(vec![
             Line::from(Span::styled("❯ claunch", bold(ACCENT))),
-            Line::from(Span::styled(format!("Agranda la terminal (mín. 64×18, ahora {}×{})", area.width, area.height), dim())),
+            Line::from(Span::styled(
+                format!(
+                    "Agranda la terminal (mín. 64×18, ahora {}×{})",
+                    area.width, area.height
+                ),
+                dim(),
+            )),
         ]);
         f.render_widget(p, widgets::centered(area, 50, 3));
         return;
     }
-    let [header, crumb, body, footer] =
-        Layout::vertical([Constraint::Length(4), Constraint::Length(1), Constraint::Fill(1), Constraint::Length(1)]).areas(area);
+    let [header, crumb, body, footer] = Layout::vertical([
+        Constraint::Length(4),
+        Constraint::Length(1),
+        Constraint::Fill(1),
+        Constraint::Length(1),
+    ])
+    .areas(area);
     draw_header(f, app, header);
     draw_crumb(f, app, crumb);
     let body = body.inner(Margin::new(1, 0));
@@ -38,7 +49,12 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     let mut stack = std::mem::take(&mut app.stack);
     match stack.last_mut() {
         None => draw_home(f, app, body),
-        Some(Screen::Repo { key, list, filter, pick }) => draw_repo(f, app, body, key, list, filter, pick.is_some()),
+        Some(Screen::Repo {
+            key,
+            list,
+            filter,
+            pick,
+        }) => draw_repo(f, app, body, key, list, filter, pick.is_some()),
         Some(Screen::PickRepo { list, filter, .. }) => draw_pick(f, app, body, list, filter),
         Some(Screen::SetEditor { set, row, name }) => draw_editor(f, app, body, *set, *row, name),
         Some(Screen::Map { sel, window }) => draw_map(f, app, body, sel, *window),
@@ -62,7 +78,12 @@ pub fn draw(f: &mut Frame, app: &mut App) {
 
 fn draw_header(f: &mut Frame, app: &mut App, area: Rect) {
     let shimmer = app.fx.shimmer_phase();
-    let logo_area = Rect::new(area.x + 2, area.y, widgets::LOGO_WIDTH.min(area.width.saturating_sub(2)), 3);
+    let logo_area = Rect::new(
+        area.x + 2,
+        area.y,
+        widgets::LOGO_WIDTH.min(area.width.saturating_sub(2)),
+        3,
+    );
     widgets::logo(f.buffer_mut(), logo_area, shimmer);
 
     let w = area.width.saturating_sub(widgets::LOGO_WIDTH + 4) as usize;
@@ -80,19 +101,28 @@ fn draw_header(f: &mut Frame, app: &mut App, area: Rect) {
     let mut l0: Vec<Span<'static>> = Vec::new();
     let bypass_on = matches!(&app.bypass, Ok(b) if b.enabled);
     if bypass_on {
-        l0.push(Span::styled(" ⚠ bypass global ", Style::new().fg(BG).bg(AMBER).add_modifier(Modifier::BOLD)));
+        l0.push(Span::styled(
+            " ⚠ bypass global ",
+            Style::new().fg(BG).bg(AMBER).add_modifier(Modifier::BOLD),
+        ));
     }
     if bypass_on && used(&l0) + 18 <= w {
         l0.push(Span::styled("  B para cambiar", faint()));
     }
     let status: Vec<Span<'static>> = match app.progress {
         Some((d, t)) if d < t => {
-            let mut v = vec![Span::styled(format!("  {} indexando ", widgets::spinner(ms)), accent())];
+            let mut v = vec![Span::styled(
+                format!("  {} indexando ", widgets::spinner(ms)),
+                accent(),
+            )];
             v.extend(widgets::progress(d, t, 14));
             v.push(Span::styled(format!(" {d}/{t}"), faint()));
             v
         }
-        _ if !app.loaded => vec![Span::styled(format!("  {} cargando…", widgets::spinner(ms)), accent())],
+        _ if !app.loaded => vec![Span::styled(
+            format!("  {} cargando…", widgets::spinner(ms)),
+            accent(),
+        )],
         _ => match (&app.env, &app.cfg_error) {
             (Err(_), _) => vec![Span::styled("  ⚠ entorno de arranque inválido", bold(RED))],
             (_, Some(_)) => vec![Span::styled("  ⚠ config.toml inválido", bold(AMBER))],
@@ -136,24 +166,40 @@ fn count_spans(app: &mut App, w: usize, ms: u128) -> Vec<Span<'static>> {
     let waiting = app.live.values().filter(|l| l.is_waiting()).count();
     let sep = || Span::styled("  ·  ", faint());
     let mut live_part = vec![
-        Span::styled("● ", Style::new().fg(if live > 0 { GREEN } else { TEXT_FAINT })),
+        Span::styled(
+            "● ",
+            Style::new().fg(if live > 0 { GREEN } else { TEXT_FAINT }),
+        ),
         Span::styled(live.to_string(), bold(TEXT)),
         Span::styled(if live == 1 { " activa" } else { " activas" }, faint()),
         sep(),
     ];
     if busy > 0 {
         app.needs_tick = true;
-        live_part.push(Span::styled(format!("{} ", widgets::spinner(ms)), bold(AMBER)));
+        live_part.push(Span::styled(
+            format!("{} ", widgets::spinner(ms)),
+            bold(AMBER),
+        ));
         live_part.push(Span::styled(busy.to_string(), bold(AMBER)));
         live_part.push(Span::styled(" trabajando", Style::new().fg(AMBER)));
     } else {
-        live_part.push(Span::styled(format!("{} 0 trabajando", widgets::spinner_icon()), faint()));
+        live_part.push(Span::styled(
+            format!("{} 0 trabajando", widgets::spinner_icon()),
+            faint(),
+        ));
     }
     if waiting > 0 {
         live_part.push(sep());
         live_part.push(Span::styled("◐ ", bold(AMBER)));
         live_part.push(Span::styled(waiting.to_string(), bold(TEXT)));
-        live_part.push(Span::styled(if waiting == 1 { " espera respuesta" } else { " esperan respuesta" }, faint()));
+        live_part.push(Span::styled(
+            if waiting == 1 {
+                " espera respuesta"
+            } else {
+                " esperan respuesta"
+            },
+            faint(),
+        ));
     }
     let mut full = vec![
         Span::styled(c.repos.len().to_string(), bold(TEXT)),
@@ -176,11 +222,16 @@ fn draw_crumb(f: &mut Frame, app: &App, area: Rect) {
             spans.push(Span::styled("  ›  ", faint()));
         }
         let last = i == parts.len() - 1;
-        spans.push(Span::styled(p.clone(), if last { bold(TEXT) } else { dim() }));
+        spans.push(Span::styled(
+            p.clone(),
+            if last { bold(TEXT) } else { dim() },
+        ));
     }
     let now = jiff::Zoned::now();
     const DAYS: [&str; 7] = ["lun", "mar", "mié", "jue", "vie", "sáb", "dom"];
-    const MONTHS: [&str; 12] = ["ene", "feb", "mar", "abr", "may", "jun", "jul", "ago", "sep", "oct", "nov", "dic"];
+    const MONTHS: [&str; 12] = [
+        "ene", "feb", "mar", "abr", "may", "jun", "jul", "ago", "sep", "oct", "nov", "dic",
+    ];
     let clock = format!(
         "{} {} {} · {:02}:{:02}  ",
         DAYS[now.weekday().to_monday_zero_offset() as usize],
@@ -189,7 +240,11 @@ fn draw_crumb(f: &mut Frame, app: &App, area: Rect) {
         now.hour(),
         now.minute()
     );
-    let line = split_line(spans, vec![Span::styled(clock, faint())], area.width as usize);
+    let line = split_line(
+        spans,
+        vec![Span::styled(clock, faint())],
+        area.width as usize,
+    );
     f.render_widget(Paragraph::new(line), area);
 }
 
@@ -207,27 +262,50 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
             v
         }
         (Some(Modal::Guard(g)), _) => {
-            let mut v = if g.can_fork { vec![("f", "fork"), ("a", "abrir igual")] } else { vec![("a", "abrir igual")] };
+            let mut v = if g.can_fork {
+                vec![("f", "fork"), ("a", "abrir igual")]
+            } else {
+                vec![("a", "abrir igual")]
+            };
             if g.choices().contains(&GuardChoice::Continue) {
                 v.push(("c", "continuar en…"));
             }
             v.push(("esc", "cancelar"));
             v
         }
-        (Some(Modal::Confirm(_)), _) => vec![("s", "sí"), ("n", "no"), ("←→", "elegir"), ("⏎", "confirmar")],
+        (Some(Modal::Confirm(_)), _) => vec![
+            ("s", "sí"),
+            ("n", "no"),
+            ("←→", "elegir"),
+            ("⏎", "confirmar"),
+        ],
         (Some(Modal::Help), _) => vec![("cualquier tecla", "cerrar")],
         (None, None) => match app.home.focus {
             Panel::Sets => vec![
-                ("↑↓", "mover"), ("⏎", "abrir set"), ("e", "editar"), ("n", "nuevo"), ("d", "borrar"), ("⇥", "panel"),
-                ("/", "filtrar"), ("?", "ayuda"), ("q", "salir"),
+                ("↑↓", "mover"),
+                ("⏎", "abrir set"),
+                ("e", "editar"),
+                ("n", "nuevo"),
+                ("d", "borrar"),
+                ("⇥", "panel"),
+                ("/", "filtrar"),
+                ("?", "ayuda"),
+                ("q", "salir"),
             ],
             _ => {
                 let mut v = vec![
-                    ("↑↓", "mover"), ("⏎", "abrir"), ("o", "opciones"), ("⇥", "panel"), ("/", "filtrar"), ("m", "mapa"),
+                    ("↑↓", "mover"),
+                    ("⏎", "abrir"),
+                    ("o", "opciones"),
+                    ("⇥", "panel"),
+                    ("/", "filtrar"),
+                    ("m", "mapa"),
                     ("n", "nuevo set"),
                 ];
                 // El bypass global es de Claude Code: sin él solo se ofrece para apagarlo.
-                if app.installed().contains(&Harness::Claude) || app.bypass.as_ref().is_ok_and(|b| b.enabled) {
+                if app.installed().contains(&Harness::Claude)
+                    || app.bypass.as_ref().is_ok_and(|b| b.enabled)
+                {
                     v.push(("B", "bypass"));
                 }
                 v.extend([("?", "ayuda"), ("q", "salir")]);
@@ -236,9 +314,21 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
         },
         (None, Some(Screen::Repo { pick, .. })) => {
             let mut v = if pick.is_some() {
-                vec![("↑↓", "mover"), ("⏎", "elegir"), ("/", "filtrar"), ("esc", "volver")]
+                vec![
+                    ("↑↓", "mover"),
+                    ("⏎", "elegir"),
+                    ("/", "filtrar"),
+                    ("esc", "volver"),
+                ]
             } else {
-                vec![("↑↓", "mover"), ("⏎", "abrir"), ("o", "opciones"), ("/", "filtrar"), ("r", "refrescar"), ("esc", "volver")]
+                vec![
+                    ("↑↓", "mover"),
+                    ("⏎", "abrir"),
+                    ("o", "opciones"),
+                    ("/", "filtrar"),
+                    ("r", "refrescar"),
+                    ("esc", "volver"),
+                ]
             };
             // Con varios agentes, ⇥ elige el de «Nueva sesión».
             if app.installed().len() > 1 {
@@ -247,12 +337,28 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
             }
             v
         }
-        (None, Some(Screen::PickRepo { .. })) => vec![("↑↓", "mover"), ("⏎", "elegir repo"), ("/", "filtrar"), ("esc", "volver")],
+        (None, Some(Screen::PickRepo { .. })) => vec![
+            ("↑↓", "mover"),
+            ("⏎", "elegir repo"),
+            ("/", "filtrar"),
+            ("esc", "volver"),
+        ],
         (None, Some(Screen::Map { .. })) => {
-            vec![("↑↓", "elegir sesión"), ("⏎", "ir al repo"), ("t", "ventana de tiempo"), ("r", "refrescar"), ("esc", "volver")]
+            vec![
+                ("↑↓", "elegir sesión"),
+                ("⏎", "ir al repo"),
+                ("t", "ventana de tiempo"),
+                ("r", "refrescar"),
+                ("esc", "volver"),
+            ]
         }
         (None, Some(Screen::SetEditor { .. })) => vec![
-            ("↑↓", "mover"), ("←→", "cambiar"), ("⏎", "editar/abrir"), ("a", "añadir"), ("⇧↑↓", "reordenar"), ("d", "quitar"),
+            ("↑↓", "mover"),
+            ("←→", "cambiar"),
+            ("⏎", "editar/abrir"),
+            ("a", "añadir"),
+            ("⇧↑↓", "reordenar"),
+            ("d", "quitar"),
             ("esc", "volver"),
         ],
     };
@@ -261,10 +367,23 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
     // derecha y ahí no se verían a 100 columnas.
     if app.modal.is_none() {
         let home = app.stack.is_empty();
-        for extra in [super::limits_view::footer_hint(app), super::handoff_view::footer_hint(app)].into_iter().flatten() {
+        for extra in [
+            super::limits_view::footer_hint(app),
+            super::handoff_view::footer_hint(app),
+        ]
+        .into_iter()
+        .flatten()
+        {
             let before = |key: &str| hints.iter().position(|(k, _)| *k == key);
-            let first = if home { before("m").or_else(|| before("n")) } else { None };
-            let at = first.or_else(|| before("?")).or_else(|| before("esc")).unwrap_or(hints.len());
+            let first = if home {
+                before("m").or_else(|| before("n"))
+            } else {
+                None
+            };
+            let at = first
+                .or_else(|| before("?"))
+                .or_else(|| before("esc"))
+                .unwrap_or(hints.len());
             hints.insert(at, extra);
         }
     }
@@ -288,7 +407,10 @@ fn live_icon(app: &mut App, id: &str) -> Option<Span<'static>> {
     let l = app.live.get(id)?;
     if l.is_busy() {
         app.needs_tick = true;
-        Some(Span::styled(format!("{} ", widgets::spinner(app.started.elapsed().as_millis())), bold(AMBER)))
+        Some(Span::styled(
+            format!("{} ", widgets::spinner(app.started.elapsed().as_millis())),
+            bold(AMBER),
+        ))
     } else if l.is_waiting() {
         Some(Span::styled("◐ ", bold(AMBER)))
     } else {
@@ -302,7 +424,14 @@ const HIT_MIN: usize = 24;
 
 /// Las dos líneas de una fila de sesión. `filter` es el de la lista (para
 /// enseñar el prompt por el que casó).
-fn session_lines(app: &mut App, s: &Session, selected: bool, width: u16, show_repo: bool, filter: &str) -> Vec<Line<'static>> {
+fn session_lines(
+    app: &mut App,
+    s: &Session,
+    selected: bool,
+    width: u16,
+    show_repo: bool,
+    filter: &str,
+) -> Vec<Line<'static>> {
     let w = width as usize;
     let now = app.now_ms();
     let mut left = Vec::new();
@@ -312,10 +441,16 @@ fn session_lines(app: &mut App, s: &Session, selected: bool, width: u16, show_re
     left.extend(external_badge(app, &s.meta.id));
     let title_style = if selected { bold(TEXT) } else { text() };
     left.push(Span::styled(s.meta.title().to_string(), title_style));
-    let time = Span::styled(util::relative_time(s.meta.mtime_ms, now), if selected { dim() } else { faint() });
+    let time = Span::styled(
+        util::relative_time(s.meta.mtime_ms, now),
+        if selected { dim() } else { faint() },
+    );
     // Cada fila dice de qué agente es, aunque todas sean del mismo.
     let right = vec![
-        Span::styled(s.meta.harness.tag(), Style::new().fg(theme::harness_color(s.meta.harness))),
+        Span::styled(
+            s.meta.harness.tag(),
+            Style::new().fg(theme::harness_color(s.meta.harness)),
+        ),
         Span::raw("  "),
         time,
     ];
@@ -337,10 +472,12 @@ fn session_lines(app: &mut App, s: &Session, selected: bool, width: u16, show_re
         }
         meta.extend(group);
     }
-    if show_repo
-        && let Some(r) = app.catalog.repo(&s.repo_key) {
-            push(&mut meta, Span::styled(r.name.clone(), Style::new().fg(ACCENT_SOFT)));
-        }
+    if show_repo && let Some(r) = app.catalog.repo(&s.repo_key) {
+        push(
+            &mut meta,
+            Span::styled(r.name.clone(), Style::new().fg(ACCENT_SOFT)),
+        );
+    }
     if !s.cwd_exists {
         push(&mut meta, Span::styled("⚠ carpeta no existe", bold(RED)));
     }
@@ -350,7 +487,10 @@ fn session_lines(app: &mut App, s: &Session, selected: bool, width: u16, show_re
         extra.push(Span::styled(format!("⎇ {b}"), dim()));
     }
     if let Some(wt) = &s.worktree {
-        extra.push(Span::styled(format!("worktree {wt}"), Style::new().fg(ACCENT_SOFT)));
+        extra.push(Span::styled(
+            format!("worktree {wt}"),
+            Style::new().fg(ACCENT_SOFT),
+        ));
     }
     if let Some(sub) = &s.subpath {
         extra.push(Span::styled(format!("▸ {sub}"), dim()));
@@ -376,7 +516,11 @@ fn session_lines(app: &mut App, s: &Session, selected: bool, width: u16, show_re
     // Una fila que casa con el filtro solo por un prompt tiene que enseñar ese
     // trozo, que dice por qué está en la lista: se le guarda sitio y los
     // metadatos que no quepan con él se quedan fuera.
-    let reserve = if app.hidden_word(s, filter).is_some() { HIT_MIN + 2 + 5 } else { 0 };
+    let reserve = if app.hidden_word(s, filter).is_some() {
+        HIT_MIN + 2 + 5
+    } else {
+        0
+    };
     for span in extra {
         let used: usize = meta.iter().map(|s| s.width()).sum();
         if reserve > 0 && used + 5 + span.width() + reserve > w {
@@ -391,12 +535,19 @@ fn session_lines(app: &mut App, s: &Session, selected: bool, width: u16, show_re
         // visible: dice por qué está ahí); si no, el último, solo en la lista de un repo.
         let hit = app.prompt_excerpt(s, filter, room - 2);
         let last = || {
-            s.meta.last_prompt.as_deref().filter(|p| !show_repo && Some(*p) != s.meta.first_prompt.as_deref()).map(|p| util::truncate(p, room - 2))
+            s.meta
+                .last_prompt
+                .as_deref()
+                .filter(|p| !show_repo && Some(*p) != s.meta.first_prompt.as_deref())
+                .map(|p| util::truncate(p, room - 2))
         };
         let color = if hit.is_some() { TEXT_DIM } else { TEXT_FAINT };
         if let Some(p) = hit.or_else(last) {
             meta.push(sep());
-            meta.push(Span::styled(format!("«{p}»"), Style::new().fg(color).add_modifier(Modifier::ITALIC)));
+            meta.push(Span::styled(
+                format!("«{p}»"),
+                Style::new().fg(color).add_modifier(Modifier::ITALIC),
+            ));
         }
     }
     vec![l1, Line::from(clip(meta, w))]
@@ -405,15 +556,25 @@ fn session_lines(app: &mut App, s: &Session, selected: bool, width: u16, show_re
 /// Marca «ext» de una sesión abierta fuera de claunch, junto al icono de
 /// sesión viva (ver docs/sesiones-externas.md).
 fn external_badge(app: &App, id: &str) -> Option<Span<'static>> {
-    app.live.get(id).filter(|l| l.external).map(|_| Span::styled("ext ", faint()))
+    app.live
+        .get(id)
+        .filter(|l| l.external)
+        .map(|_| Span::styled("ext ", faint()))
 }
 
 fn repo_lines(app: &App, i: usize, selected: bool, width: u16) -> Vec<Line<'static>> {
     let r = &app.catalog.repos[i];
     let w = width as usize;
     let now = app.now_ms();
-    let mut left = vec![Span::styled(r.name.clone(), if selected { bold(TEXT) } else { text() })];
-    let live = r.sessions.iter().filter(|&&s| app.live.contains_key(&app.catalog.sessions[s].meta.id)).count();
+    let mut left = vec![Span::styled(
+        r.name.clone(),
+        if selected { bold(TEXT) } else { text() },
+    )];
+    let live = r
+        .sessions
+        .iter()
+        .filter(|&&s| app.live.contains_key(&app.catalog.sessions[s].meta.id))
+        .count();
     if live > 0 {
         left.push(Span::styled(format!("  ● {live}"), Style::new().fg(GREEN)));
     }
@@ -423,7 +584,10 @@ fn repo_lines(app: &App, i: usize, selected: bool, width: u16) -> Vec<Line<'stat
     if !r.exists {
         left.push(Span::styled("  no existe", bold(RED)));
     }
-    let time = Span::styled(util::relative_time(r.last_activity_ms, now), if selected { dim() } else { faint() });
+    let time = Span::styled(
+        util::relative_time(r.last_activity_ms, now),
+        if selected { dim() } else { faint() },
+    );
     let tw = time.width() + 2;
     let l1 = split_line(clip(left, w.saturating_sub(tw)), vec![time], w);
     let parent = r.root.parent().map(paths::display).unwrap_or_default();
@@ -435,7 +599,10 @@ fn repo_lines(app: &App, i: usize, selected: bool, width: u16) -> Vec<Line<'stat
     };
     let count_w = util::width(&count) + 5;
     let l2 = vec![
-        Span::styled(util::truncate_left(&parent, w.saturating_sub(count_w)), faint()),
+        Span::styled(
+            util::truncate_left(&parent, w.saturating_sub(count_w)),
+            faint(),
+        ),
         Span::styled("  ·  ", Style::new().fg(BORDER)),
         Span::styled(count, dim()),
     ];
@@ -447,32 +614,63 @@ fn set_lines(app: &App, row: Option<usize>, selected: bool, width: u16) -> Vec<L
     let Some(i) = row else {
         return vec![
             Line::from(Span::styled("+ Nuevo set", bold(ACCENT))),
-            Line::from(clip(vec![Span::styled("Varias sesiones de golpe: pestañas, paneles o ventanas", faint())], w)),
+            Line::from(clip(
+                vec![Span::styled(
+                    "Varias sesiones de golpe: pestañas, paneles o ventanas",
+                    faint(),
+                )],
+                w,
+            )),
         ];
     };
     let s = &app.cfg.sets[i];
     let n = s.entries.len();
-    let right = vec![Span::styled(format!("{} · {}", s.layout.short(), n), if selected { dim() } else { faint() })];
+    let right = vec![Span::styled(
+        format!("{} · {}", s.layout.short(), n),
+        if selected { dim() } else { faint() },
+    )];
     let rw = right.iter().map(|s| s.width()).sum::<usize>() + 2;
     let l1 = split_line(
-        clip(vec![Span::styled("◆ ", accent()), Span::styled(s.name.clone(), if selected { bold(TEXT) } else { text() })], w - rw),
+        clip(
+            vec![
+                Span::styled("◆ ", accent()),
+                Span::styled(s.name.clone(), if selected { bold(TEXT) } else { text() }),
+            ],
+            w - rw,
+        ),
         right,
         w,
     );
-    let names: Vec<String> = s.entries.iter().map(|e| entry_label(e, &app.catalog)).collect();
-    let l2 = if names.is_empty() { "vacío: e para añadir sesiones".to_string() } else { names.join("  +  ") };
+    let names: Vec<String> = s
+        .entries
+        .iter()
+        .map(|e| entry_label(e, &app.catalog))
+        .collect();
+    let l2 = if names.is_empty() {
+        "vacío: e para añadir sesiones".to_string()
+    } else {
+        names.join("  +  ")
+    };
     vec![l1, Line::from(clip(vec![Span::styled(l2, faint())], w))]
 }
 
 fn register(app: &mut App, list: ListId, inner: Rect, offset: usize, item_h: u16, count: usize) {
-    app.hits.push(Hit { list, rect: inner, idx: None, offset, item_h, count });
+    app.hits.push(Hit {
+        list,
+        rect: inner,
+        idx: None,
+        offset,
+        item_h,
+        count,
+    });
 }
 
 /// Rectángulo de la fila seleccionada (para el destello al lanzar).
 fn selected_rect(inner: Rect, st: &ListState, item_h: u16) -> Option<Rect> {
     let slot = st.idx.checked_sub(st.offset)? as u16;
     let y = inner.y + slot * item_h;
-    (y + item_h <= inner.bottom()).then(|| Rect::new(inner.x, y, inner.width.saturating_sub(1), item_h))
+    (y + item_h <= inner.bottom())
+        .then(|| Rect::new(inner.x, y, inner.width.saturating_sub(1), item_h))
 }
 
 // ---------------------------------------------------------------- inicio
@@ -480,19 +678,27 @@ fn selected_rect(inner: Rect, st: &ListState, item_h: u16) -> Option<Rect> {
 fn draw_home(f: &mut Frame, app: &mut App, area: Rect) {
     let wide = area.width >= 104;
     if wide {
-        let [left, right] = Layout::horizontal([Constraint::Fill(11), Constraint::Fill(9)]).spacing(1).areas(area);
-        let [top, bottom] = Layout::vertical([Constraint::Fill(3), Constraint::Fill(2)]).areas(right);
+        let [left, right] = Layout::horizontal([Constraint::Fill(11), Constraint::Fill(9)])
+            .spacing(1)
+            .areas(area);
+        let [top, bottom] =
+            Layout::vertical([Constraint::Fill(3), Constraint::Fill(2)]).areas(right);
         draw_panel(f, app, Panel::Repos, left);
         draw_panel(f, app, Panel::Recents, top);
         draw_panel(f, app, Panel::Sets, bottom);
     } else {
-        let [tabs, rest] = Layout::vertical([Constraint::Length(1), Constraint::Fill(1)]).areas(area);
+        let [tabs, rest] =
+            Layout::vertical([Constraint::Length(1), Constraint::Fill(1)]).areas(area);
         let mut spans = vec![];
         for (i, p) in Panel::ALL.iter().enumerate() {
             let on = *p == app.home.focus;
             spans.push(Span::styled(
                 format!(" {} {} ", i + 1, p.title()),
-                if on { Style::new().fg(BG).bg(ACCENT).add_modifier(Modifier::BOLD) } else { dim() },
+                if on {
+                    Style::new().fg(BG).bg(ACCENT).add_modifier(Modifier::BOLD)
+                } else {
+                    dim()
+                },
             ));
             spans.push(Span::raw(" "));
         }
@@ -504,21 +710,38 @@ fn draw_home(f: &mut Frame, app: &mut App, area: Rect) {
 
 fn draw_panel(f: &mut Frame, app: &mut App, p: Panel, area: Rect) {
     let focused = app.home.focus == p && app.modal.is_none();
-    let filter = if app.home.focus == p { app.home.filter.clone() } else { Filter::default() };
+    let filter = if app.home.focus == p {
+        app.home.filter.clone()
+    } else {
+        Filter::default()
+    };
     let ft = filter.text().to_string();
     match p {
         Panel::Repos => {
             let rows = app.repo_rows(&ft);
-            let keys: Vec<String> = rows.iter().map(|&i| app.catalog.repos[i].key.clone()).collect();
+            let keys: Vec<String> = rows
+                .iter()
+                .map(|&i| app.catalog.repos[i].key.clone())
+                .collect();
             app.home.repos.sync(&keys);
             let block = filter_title(p.title(), rows.len(), &filter, focused);
             f.render_widget(block, area);
             if rows.is_empty() {
-                empty(f, area, if app.loaded { "Sin repos. Revisa general.scan_roots en config.toml" } else { "Buscando repos…" });
+                empty(
+                    f,
+                    area,
+                    if app.loaded {
+                        "Sin repos. Revisa general.scan_roots en config.toml"
+                    } else {
+                        "Buscando repos…"
+                    },
+                );
                 return;
             }
             let mut st = std::mem::take(&mut app.home.repos);
-            let (inner, off) = widgets::draw_list(f, area, &mut st, rows.len(), 2, |i, sel, w| repo_lines(app, rows[i], sel, w));
+            let (inner, off) = widgets::draw_list(f, area, &mut st, rows.len(), 2, |i, sel, w| {
+                repo_lines(app, rows[i], sel, w)
+            });
             if focused {
                 app.flash_rect = selected_rect(inner, &st, 2);
             }
@@ -527,17 +750,29 @@ fn draw_panel(f: &mut Frame, app: &mut App, p: Panel, area: Rect) {
         }
         Panel::Recents => {
             let rows = app.recent_rows(&ft);
-            let keys: Vec<String> = rows.iter().map(|&i| app.catalog.sessions[i].meta.id.clone()).collect();
+            let keys: Vec<String> = rows
+                .iter()
+                .map(|&i| app.catalog.sessions[i].meta.id.clone())
+                .collect();
             app.home.recents.sync(&keys);
             f.render_widget(filter_title(p.title(), rows.len(), &filter, focused), area);
             if rows.is_empty() {
-                empty(f, area, if app.loaded { "Aún no hay sesiones" } else { "Cargando sesiones…" });
+                empty(
+                    f,
+                    area,
+                    if app.loaded {
+                        "Aún no hay sesiones"
+                    } else {
+                        "Cargando sesiones…"
+                    },
+                );
                 return;
             }
             let mut st = std::mem::take(&mut app.home.recents);
             let sessions = app.catalog.clone();
-            let (inner, off) =
-                widgets::draw_list(f, area, &mut st, rows.len(), 2, |i, sel, w| session_lines(app, &sessions.sessions[rows[i]], sel, w, true, &ft));
+            let (inner, off) = widgets::draw_list(f, area, &mut st, rows.len(), 2, |i, sel, w| {
+                session_lines(app, &sessions.sessions[rows[i]], sel, w, true, &ft)
+            });
             if focused {
                 app.flash_rect = selected_rect(inner, &st, 2);
             }
@@ -546,11 +781,19 @@ fn draw_panel(f: &mut Frame, app: &mut App, p: Panel, area: Rect) {
         }
         Panel::Sets => {
             let rows = app.set_rows(&ft);
-            let keys: Vec<String> = rows.iter().map(|r| r.map(|i| i.to_string()).unwrap_or_else(|| "+".into())).collect();
+            let keys: Vec<String> = rows
+                .iter()
+                .map(|r| r.map(|i| i.to_string()).unwrap_or_else(|| "+".into()))
+                .collect();
             app.home.sets.sync(&keys);
-            f.render_widget(filter_title(p.title(), app.cfg.sets.len(), &filter, focused), area);
+            f.render_widget(
+                filter_title(p.title(), app.cfg.sets.len(), &filter, focused),
+                area,
+            );
             let mut st = std::mem::take(&mut app.home.sets);
-            let (inner, off) = widgets::draw_list(f, area, &mut st, rows.len(), 2, |i, sel, w| set_lines(app, rows[i], sel, w));
+            let (inner, off) = widgets::draw_list(f, area, &mut st, rows.len(), 2, |i, sel, w| {
+                set_lines(app, rows[i], sel, w)
+            });
             if focused {
                 app.flash_rect = selected_rect(inner, &st, 2);
             }
@@ -562,32 +805,60 @@ fn draw_panel(f: &mut Frame, app: &mut App, p: Panel, area: Rect) {
 
 fn empty(f: &mut Frame, area: Rect, msg: &str) {
     let inner = area.inner(Margin::new(2, 1));
-    f.render_widget(Paragraph::new(Span::styled(msg.to_string(), faint())).wrap(Wrap { trim: true }), inner);
+    f.render_widget(
+        Paragraph::new(Span::styled(msg.to_string(), faint())).wrap(Wrap { trim: true }),
+        inner,
+    );
 }
 
 // ---------------------------------------------------------------- repo
 
-fn draw_repo(f: &mut Frame, app: &mut App, area: Rect, key: &str, list: &mut ListState, filter: &Filter, pick: bool) {
+fn draw_repo(
+    f: &mut Frame,
+    app: &mut App,
+    area: Rect,
+    key: &str,
+    list: &mut ListState,
+    filter: &Filter,
+    pick: bool,
+) {
     let Some(repo) = app.catalog.repo(key).cloned() else {
         empty(f, area, "El repo ya no está en el índice (esc para volver)");
         return;
     };
     let [head, rest] = Layout::vertical([Constraint::Length(2), Constraint::Fill(1)]).areas(area);
-    let live = repo.sessions.iter().filter(|&&s| app.live.contains_key(&app.catalog.sessions[s].meta.id)).count();
+    let live = repo
+        .sessions
+        .iter()
+        .filter(|&&s| app.live.contains_key(&app.catalog.sessions[s].meta.id))
+        .count();
     let mut l1 = vec![Span::raw(" "), Span::styled(repo.name.clone(), bold(TEXT))];
     if repo.kind == RootKind::Folder {
         l1.push(Span::styled("  carpeta sin git", faint()));
     }
     if live > 0 {
-        l1.push(Span::styled(format!("   ● {live} activa{}", if live == 1 { "" } else { "s" }), Style::new().fg(GREEN)));
+        l1.push(Span::styled(
+            format!("   ● {live} activa{}", if live == 1 { "" } else { "s" }),
+            Style::new().fg(GREEN),
+        ));
     }
-    let l2 = vec![Span::raw(" "), Span::styled(paths::display(&repo.root), faint())];
+    let l2 = vec![
+        Span::raw(" "),
+        Span::styled(paths::display(&repo.root), faint()),
+    ];
     f.render_widget(Paragraph::new(vec![Line::from(l1), Line::from(l2)]), head);
 
     let rows = app.session_rows(key, filter.text(), pick);
     list.sync(&app.sess_keys(&rows));
-    let title = if pick { "Elige la sesión para el set" } else { "Sesiones" };
-    let n = rows.iter().filter(|r| matches!(r, SessRow::Session(_))).count();
+    let title = if pick {
+        "Elige la sesión para el set"
+    } else {
+        "Sesiones"
+    };
+    let n = rows
+        .iter()
+        .filter(|r| matches!(r, SessRow::Session(_)))
+        .count();
     f.render_widget(filter_title(title, n, filter, app.modal.is_none()), rest);
     let catalog = app.catalog.clone();
     let root = paths::display(&repo.root);
@@ -597,30 +868,59 @@ fn draw_repo(f: &mut Frame, app: &mut App, area: Rect, key: &str, list: &mut Lis
     let choose = installed.len() > 1;
     let agent_spans = |spans: &mut Vec<Span<'static>>| {
         spans.push(Span::styled("  ·  ", Style::new().fg(BORDER)));
-        spans.push(Span::styled(agent.label(), bold(theme::harness_color(agent))));
+        spans.push(Span::styled(
+            agent.label(),
+            bold(theme::harness_color(agent)),
+        ));
         if !installed.contains(&agent) {
             spans.push(Span::styled("  sin instalar", bold(RED)));
         }
     };
-    let (inner, off) = widgets::draw_list(f, rest, list, rows.len(), 2, |i, sel, w| match rows[i] {
-        SessRow::New => {
-            let mut l1 = vec![Span::styled("✦ ", bold(ACCENT)), Span::styled("Nueva sesión", bold(if sel { ACCENT_SOFT } else { ACCENT }))];
-            agent_spans(&mut l1);
-            let hint = if choose { vec![Span::styled("⇥ cambia de agente", faint())] } else { Vec::new() };
-            let sub = if pick { "Una sesión desde cero cada vez que abras el set".to_string() } else { format!("{} desde cero en {root}", agent.label()) };
-            vec![split_line(l1, hint, w as usize), Line::from(clip(vec![Span::styled(sub, faint())], w as usize))]
-        }
-        SessRow::Latest => {
-            let mut l1 = vec![
-                Span::styled("↻ ", bold(ACCENT)),
-                Span::styled("Última sesión de este repo", bold(if sel { ACCENT_SOFT } else { ACCENT })),
-            ];
-            agent_spans(&mut l1);
-            let sub = format!("Se elige al abrir el set: siempre la más reciente de {}", agent.label());
-            vec![Line::from(clip(l1, w as usize)), Line::from(clip(vec![Span::styled(sub, faint())], w as usize))]
-        }
-        SessRow::Session(s) => session_lines(app, &catalog.sessions[s], sel, w, false, filter.text()),
-    });
+    let (inner, off) =
+        widgets::draw_list(f, rest, list, rows.len(), 2, |i, sel, w| match rows[i] {
+            SessRow::New => {
+                let mut l1 = vec![
+                    Span::styled("✦ ", bold(ACCENT)),
+                    Span::styled("Nueva sesión", bold(if sel { ACCENT_SOFT } else { ACCENT })),
+                ];
+                agent_spans(&mut l1);
+                let hint = if choose {
+                    vec![Span::styled("⇥ cambia de agente", faint())]
+                } else {
+                    Vec::new()
+                };
+                let sub = if pick {
+                    "Una sesión desde cero cada vez que abras el set".to_string()
+                } else {
+                    format!("{} desde cero en {root}", agent.label())
+                };
+                vec![
+                    split_line(l1, hint, w as usize),
+                    Line::from(clip(vec![Span::styled(sub, faint())], w as usize)),
+                ]
+            }
+            SessRow::Latest => {
+                let mut l1 = vec![
+                    Span::styled("↻ ", bold(ACCENT)),
+                    Span::styled(
+                        "Última sesión de este repo",
+                        bold(if sel { ACCENT_SOFT } else { ACCENT }),
+                    ),
+                ];
+                agent_spans(&mut l1);
+                let sub = format!(
+                    "Se elige al abrir el set: siempre la más reciente de {}",
+                    agent.label()
+                );
+                vec![
+                    Line::from(clip(l1, w as usize)),
+                    Line::from(clip(vec![Span::styled(sub, faint())], w as usize)),
+                ]
+            }
+            SessRow::Session(s) => {
+                session_lines(app, &catalog.sessions[s], sel, w, false, filter.text())
+            }
+        });
     if app.modal.is_none() {
         app.flash_rect = selected_rect(inner, list, 2);
     }
@@ -629,21 +929,40 @@ fn draw_repo(f: &mut Frame, app: &mut App, area: Rect, key: &str, list: &mut Lis
 
 fn draw_pick(f: &mut Frame, app: &mut App, area: Rect, list: &mut ListState, filter: &Filter) {
     let rows = app.repo_rows(filter.text());
-    let keys: Vec<String> = rows.iter().map(|&i| app.catalog.repos[i].key.clone()).collect();
+    let keys: Vec<String> = rows
+        .iter()
+        .map(|&i| app.catalog.repos[i].key.clone())
+        .collect();
     list.sync(&keys);
-    f.render_widget(filter_title("Elige el repo", rows.len(), filter, app.modal.is_none()), area);
-    let (inner, off) = widgets::draw_list(f, area, list, rows.len(), 2, |i, sel, w| repo_lines(app, rows[i], sel, w));
+    f.render_widget(
+        filter_title("Elige el repo", rows.len(), filter, app.modal.is_none()),
+        area,
+    );
+    let (inner, off) = widgets::draw_list(f, area, list, rows.len(), 2, |i, sel, w| {
+        repo_lines(app, rows[i], sel, w)
+    });
     register(app, ListId::PickRepos, inner, off, 2, rows.len());
 }
 
 // ---------------------------------------------------------------- editor de sets
 
-fn draw_editor(f: &mut Frame, app: &mut App, area: Rect, set: usize, row: usize, name: &super::widgets::TextInput) {
-    let Some(s) = app.cfg.sets.get(set).cloned() else { return };
+fn draw_editor(
+    f: &mut Frame,
+    app: &mut App,
+    area: Rect,
+    set: usize,
+    row: usize,
+    name: &super::widgets::TextInput,
+) {
+    let Some(s) = app.cfg.sets.get(set).cloned() else {
+        return;
+    };
     let rows = app.editor_rows(set);
     let wide = area.width >= 100;
     let (left, right) = if wide {
-        let [l, r] = Layout::horizontal([Constraint::Fill(3), Constraint::Fill(2)]).spacing(1).areas(area);
+        let [l, r] = Layout::horizontal([Constraint::Fill(3), Constraint::Fill(2)])
+            .spacing(1)
+            .areas(area);
         (l, Some(r))
     } else {
         (area, None)
@@ -662,14 +981,18 @@ fn draw_editor(f: &mut Frame, app: &mut App, area: Rect, set: usize, row: usize,
             EdRow::Add => 2,
             _ => 1,
         };
-        let gap_before = matches!(r, EdRow::Entry(0) | EdRow::Add | EdRow::Open) || (matches!(r, EdRow::Add) && s.entries.is_empty());
+        let gap_before = matches!(r, EdRow::Entry(0) | EdRow::Add | EdRow::Open)
+            || (matches!(r, EdRow::Add) && s.entries.is_empty());
         if gap_before {
             y += 1;
         }
         if matches!(r, EdRow::Entry(0)) || (matches!(r, EdRow::Add) && s.entries.is_empty()) {
             if y < inner.bottom() {
                 let label = format!("Sesiones · {}", s.entries.len());
-                f.render_widget(Paragraph::new(Span::styled(label, bold(TEXT_DIM))), Rect::new(inner.x, y, inner.width, 1));
+                f.render_widget(
+                    Paragraph::new(Span::styled(label, bold(TEXT_DIM))),
+                    Rect::new(inner.x, y, inner.width, 1),
+                );
             }
             y += 1;
         }
@@ -677,15 +1000,35 @@ fn draw_editor(f: &mut Frame, app: &mut App, area: Rect, set: usize, row: usize,
             break;
         }
         let rect = Rect::new(inner.x, y, inner.width, h);
-        app.hits.push(Hit { list: ListId::SetRows, rect, idx: Some(i), offset: 0, item_h: h, count: rows.len() });
+        app.hits.push(Hit {
+            list: ListId::SetRows,
+            rect,
+            idx: Some(i),
+            offset: 0,
+            item_h: h,
+            count: rows.len(),
+        });
         if focused && !matches!(r, EdRow::Open) {
             f.buffer_mut().set_style(rect, Style::new().bg(SURFACE_HI));
         }
-        let gutter = if focused { Span::styled("▌ ", accent()) } else { Span::raw("  ") };
-        let label = |t: &'static str| Span::styled(format!("{t:<10}"), if focused { bold(ACCENT) } else { dim() });
+        let gutter = if focused {
+            Span::styled("▌ ", accent())
+        } else {
+            Span::raw("  ")
+        };
+        let label = |t: &'static str| {
+            Span::styled(
+                format!("{t:<10}"),
+                if focused { bold(ACCENT) } else { dim() },
+            )
+        };
         let cyc = |v: &str| {
             if focused {
-                vec![Span::styled("‹ ", accent()), Span::styled(v.to_string(), bold(TEXT)), Span::styled(" ›", accent())]
+                vec![
+                    Span::styled("‹ ", accent()),
+                    Span::styled(v.to_string(), bold(TEXT)),
+                    Span::styled(" ›", accent()),
+                ]
             } else {
                 vec![Span::styled(v.to_string(), text())]
             }
@@ -709,6 +1052,16 @@ fn draw_editor(f: &mut Frame, app: &mut App, area: Rect, set: usize, row: usize,
                 }
                 vec![Line::from(v)]
             }
+            EdRow::PaneArrangement => {
+                let mut v = vec![gutter, label("Paneles")];
+                v.extend(cyc(s.pane_arrangement.label()));
+                vec![Line::from(v)]
+            }
+            EdRow::PaneMainSize => {
+                let mut v = vec![gutter, label("Principal")];
+                v.extend(cyc(&format!("{}%", s.pane_main_size)));
+                vec![Line::from(v)]
+            }
             EdRow::Entry(ei) => {
                 let e = &s.entries[*ei];
                 let title = entry_label(e, &app.catalog);
@@ -724,14 +1077,24 @@ fn draw_editor(f: &mut Frame, app: &mut App, area: Rect, set: usize, row: usize,
                     SessionRef::Latest => "última al abrir".to_string(),
                     SessionRef::Id(id) => {
                         let ok = app.catalog.session(id).is_some();
-                        format!("{}{}", &id[..id.len().min(8)], if ok { "" } else { " ⚠ no encontrada" })
+                        format!(
+                            "{}{}",
+                            &id[..id.len().min(8)],
+                            if ok { "" } else { " ⚠ no encontrada" }
+                        )
                     }
                 };
                 // El agente siempre, también Claude (el de una sesión concreta es el suyo).
                 let mut meta = vec![app.entry_harness(e).label().to_string(), what];
                 // La shell solo se elige en Windows.
                 if cfg!(windows) {
-                    meta.push(e.options.shell.unwrap_or(app.cfg.general.default_shell).label().to_string());
+                    meta.push(
+                        e.options
+                            .shell
+                            .unwrap_or(app.cfg.general.default_shell)
+                            .label()
+                            .to_string(),
+                    );
                 }
                 if let Some(m) = &e.options.model {
                     meta.push(m.clone());
@@ -744,20 +1107,32 @@ fn draw_editor(f: &mut Frame, app: &mut App, area: Rect, set: usize, row: usize,
                 }
                 let dir = paths::display(&e.launch_dir());
                 meta.push(dir);
-                let l2 = vec![Span::raw(if focused { "▌   " } else { "    " }).style(accent()), Span::styled(meta.join("  ·  "), faint())];
+                let l2 = vec![
+                    Span::raw(if focused { "▌   " } else { "    " }).style(accent()),
+                    Span::styled(meta.join("  ·  "), faint()),
+                ];
                 vec![Line::from(clip(l1, w)), Line::from(clip(l2, w))]
             }
             EdRow::Add => vec![
                 Line::from(vec![gutter, Span::styled("+ Añadir sesión", bold(ACCENT))]),
-                Line::from(Span::styled("    elige repo y sesión (o nueva / última)", faint())),
+                Line::from(Span::styled(
+                    "    elige repo y sesión (o nueva / última)",
+                    faint(),
+                )),
             ],
             EdRow::Open => {
                 let n = s.entries.len();
-                let label = format!("  ▶  Abrir set · {n} {}  ", if n == 1 { "sesión" } else { "sesiones" });
+                let label = format!(
+                    "  ▶  Abrir set · {n} {}  ",
+                    if n == 1 { "sesión" } else { "sesiones" }
+                );
                 let style = if focused {
                     Style::new().fg(BG).bg(ACCENT).add_modifier(Modifier::BOLD)
                 } else {
-                    Style::new().fg(ACCENT).bg(ACCENT_BG).add_modifier(Modifier::BOLD)
+                    Style::new()
+                        .fg(ACCENT)
+                        .bg(ACCENT_BG)
+                        .add_modifier(Modifier::BOLD)
                 };
                 let bw = util::width(&label) as u16;
                 let btn = Rect::new(inner.x + 2, y + 1, bw.min(inner.width.saturating_sub(2)), 1);
@@ -765,6 +1140,30 @@ fn draw_editor(f: &mut Frame, app: &mut App, area: Rect, set: usize, row: usize,
                 if focused {
                     app.flash_rect = Some(btn);
                 }
+                let estimate = app.set_context_estimate(set);
+                let context_text = if app.demo {
+                    "contexto estimado omitido en demo".to_string()
+                } else {
+                    format!(
+                        "contexto aprox. ~{} tokens por miembro · {} acumulados",
+                        compact_tokens(
+                            estimate
+                                .entries
+                                .iter()
+                                .map(|e| e.current_total())
+                                .max()
+                                .unwrap_or(0)
+                        ),
+                        compact_tokens(estimate.current_total()),
+                    )
+                };
+                f.render_widget(
+                    Paragraph::new(Span::styled(
+                        util::truncate(&context_text, inner.width.saturating_sub(4) as usize),
+                        faint(),
+                    )),
+                    Rect::new(inner.x + 2, y + 2, inner.width.saturating_sub(2), 1),
+                );
                 vec![]
             }
         };
@@ -774,12 +1173,18 @@ fn draw_editor(f: &mut Frame, app: &mut App, area: Rect, set: usize, row: usize,
         y += h;
     }
     if let Some(r) = right {
-        draw_layout_preview(f, app, r, &s);
+        draw_layout_preview(f, app, r, set, &s);
     }
 }
 
 /// Diagrama de cómo quedará el set (Windows Terminal o tmux).
-fn draw_layout_preview(f: &mut Frame, app: &App, area: Rect, s: &crate::config::SessionSet) {
+fn draw_layout_preview(
+    f: &mut Frame,
+    app: &mut App,
+    area: Rect,
+    set_idx: usize,
+    s: &crate::config::SessionSet,
+) {
     let block = widgets::panel("Vista previa", None, false);
     let inner = block.inner(area).inner(Margin::new(1, 0));
     f.render_widget(block, area);
@@ -797,61 +1202,144 @@ fn draw_layout_preview(f: &mut Frame, app: &App, area: Rect, s: &crate::config::
     }
     let terminal = app.env.as_ref().ok().map(|e| &e.terminal);
     let mut caption = match s.layout {
-        SetLayout::Tabs => format!("{} pestañas en {}", titles.len(), s.window.label().to_lowercase()),
-        SetLayout::Panes => format!("{} paneles en una pestaña ({})", titles.len(), s.window.label().to_lowercase()),
-        SetLayout::Windows if cfg!(windows) => format!("{} ventanas de Windows Terminal", titles.len()),
+        SetLayout::Tabs => format!(
+            "{} pestañas en {}",
+            titles.len(),
+            s.window.label().to_lowercase()
+        ),
+        SetLayout::Panes => format!(
+            "{} paneles en una pestaña ({})",
+            titles.len(),
+            s.window.label().to_lowercase()
+        ),
+        SetLayout::Windows if cfg!(windows) => {
+            format!("{} ventanas de Windows Terminal", titles.len())
+        }
         SetLayout::Windows => format!("{} ventanas", titles.len()),
     };
+    if s.layout == SetLayout::Panes {
+        caption.push_str(&format!(" · {}", s.pane_arrangement.label().to_lowercase()));
+        if matches!(s.pane_arrangement, PaneArrangement::MainLeft | PaneArrangement::MainTop) {
+            caption.push_str(&format!(" {}%", s.pane_main_size));
+        }
+    }
     // Sin tmux, los emuladores de Linux solo abren ventanas sueltas.
-    if matches!(terminal, Some(launch::Terminal::Emulator(_))) && s.layout != SetLayout::Windows && titles.len() > 1 {
+    if matches!(terminal, Some(launch::Terminal::Emulator(_)))
+        && s.layout != SetLayout::Windows
+        && titles.len() > 1
+    {
         caption.push_str(" · sin tmux se abren en ventanas separadas");
     }
-    let [cap, canvas] = Layout::vertical([Constraint::Length(2), Constraint::Fill(1)]).areas(inner);
+    let context_height = (s.entries.len().min(5) as u16 + 4).min(inner.height.saturating_sub(3));
+    let [cap, canvas, context] = Layout::vertical([
+        Constraint::Length(2),
+        Constraint::Fill(1),
+        Constraint::Length(context_height),
+    ])
+    .areas(inner);
     f.render_widget(Paragraph::new(Span::styled(caption, faint())), cap);
-    let canvas = Rect::new(canvas.x, canvas.y, canvas.width, canvas.height.min(16));
-    let boxed = |f: &mut Frame, r: Rect, title: &str, color: ratatui::style::Color, active: bool| {
-        if r.width < 4 || r.height < 2 {
-            return;
+    let canvas = Rect::new(canvas.x, canvas.y, canvas.width, canvas.height.min(12));
+    let grid_rects = |area: Rect, count: usize| {
+        let grid = launch::pane_grid(count);
+        let cols = Layout::horizontal(vec![Constraint::Fill(1); grid.len()]).split(area);
+        let mut rects = Vec::with_capacity(count);
+        for (c, rows) in grid.iter().enumerate() {
+            let cells = Layout::vertical(vec![Constraint::Fill(1); *rows]).split(cols[c]);
+            rects.extend(cells.iter().copied());
         }
-        let b = Block::bordered()
-            .border_type(BorderType::Rounded)
-            .border_style(Style::new().fg(if active { color } else { theme::lerp(color, SURFACE, 0.45) }))
-            .style(Style::new().bg(SURFACE));
-        let ir = b.inner(r);
-        f.render_widget(b, r);
-        if ir.height > 0 {
-            let t = util::truncate(title, ir.width.saturating_sub(1) as usize);
-            let y = ir.y + ir.height.saturating_sub(1) / 2;
-            f.render_widget(
-                Paragraph::new(Span::styled(t, if active { bold(TEXT) } else { dim() })).alignment(ratatui::layout::Alignment::Center),
-                Rect::new(ir.x, y, ir.width, 1),
-            );
-        }
+        rects
     };
+    let boxed =
+        |f: &mut Frame, r: Rect, title: &str, color: ratatui::style::Color, active: bool| {
+            if r.width < 4 || r.height < 2 {
+                return;
+            }
+            let b = Block::bordered()
+                .border_type(BorderType::Rounded)
+                .border_style(Style::new().fg(if active {
+                    color
+                } else {
+                    theme::lerp(color, SURFACE, 0.45)
+                }))
+                .style(Style::new().bg(SURFACE));
+            let ir = b.inner(r);
+            f.render_widget(b, r);
+            if ir.height > 0 {
+                let t = util::truncate(title, ir.width.saturating_sub(1) as usize);
+                let y = ir.y + ir.height.saturating_sub(1) / 2;
+                f.render_widget(
+                    Paragraph::new(Span::styled(t, if active { bold(TEXT) } else { dim() }))
+                        .alignment(ratatui::layout::Alignment::Center),
+                    Rect::new(ir.x, y, ir.width, 1),
+                );
+            }
+        };
     match s.layout {
         SetLayout::Panes => {
-            let grid = launch::pane_grid(titles.len());
-            let cols = Layout::horizontal(vec![Constraint::Fill(1); grid.len()]).split(canvas);
-            let mut k = 0;
-            for (c, rows) in grid.iter().enumerate() {
-                let cells = Layout::vertical(vec![Constraint::Fill(1); *rows]).split(cols[c]);
-                for cell in cells.iter() {
-                    let (t, col) = &titles[k];
-                    boxed(f, *cell, t, *col, k == 0);
-                    k += 1;
+            let mut rects = Vec::with_capacity(titles.len());
+            match s.pane_arrangement {
+                PaneArrangement::Tiled => rects = grid_rects(canvas, titles.len()),
+                PaneArrangement::Columns => {
+                    rects.extend(
+                        Layout::horizontal(vec![Constraint::Fill(1); titles.len()])
+                            .split(canvas)
+                            .iter()
+                            .copied(),
+                    );
                 }
+                PaneArrangement::Rows => {
+                    rects.extend(
+                        Layout::vertical(vec![Constraint::Fill(1); titles.len()])
+                            .split(canvas)
+                            .iter()
+                            .copied(),
+                    );
+                }
+                PaneArrangement::MainLeft if titles.len() > 1 => {
+                    let [main, rest] = Layout::horizontal([
+                        Constraint::Percentage(s.pane_main_size as u16),
+                        Constraint::Fill(1),
+                    ])
+                    .areas(canvas);
+                    rects.push(main);
+                    rects.extend(grid_rects(rest, titles.len() - 1));
+                }
+                PaneArrangement::MainTop if titles.len() > 1 => {
+                    let [main, rest] = Layout::vertical([
+                        Constraint::Percentage(s.pane_main_size as u16),
+                        Constraint::Fill(1),
+                    ])
+                    .areas(canvas);
+                    rects.push(main);
+                    rects.extend(grid_rects(rest, titles.len() - 1));
+                }
+                PaneArrangement::MainLeft | PaneArrangement::MainTop => {
+                    rects.push(canvas);
+                }
+            }
+            for (i, rect) in rects.into_iter().enumerate() {
+                let (title, color) = &titles[i];
+                boxed(f, rect, title, *color, i == 0);
             }
         }
         SetLayout::Tabs => {
-            let [strip, body] = Layout::vertical([Constraint::Length(1), Constraint::Fill(1)]).areas(canvas);
+            let [strip, body] =
+                Layout::vertical([Constraint::Length(1), Constraint::Fill(1)]).areas(canvas);
             let mut spans = Vec::new();
             for (i, (t, c)) in titles.iter().enumerate() {
                 let label = format!(" {} ", util::truncate(t, 16));
-                let st = if i == 0 { Style::new().fg(BG).bg(*c).add_modifier(Modifier::BOLD) } else { Style::new().fg(*c).bg(SURFACE_HI) };
+                let st = if i == 0 {
+                    Style::new().fg(BG).bg(*c).add_modifier(Modifier::BOLD)
+                } else {
+                    Style::new().fg(*c).bg(SURFACE_HI)
+                };
                 spans.push(Span::styled(label, st));
                 spans.push(Span::raw(" "));
             }
-            f.render_widget(Paragraph::new(Line::from(clip(spans, strip.width as usize))), strip);
+            f.render_widget(
+                Paragraph::new(Line::from(clip(spans, strip.width as usize))),
+                strip,
+            );
             boxed(f, body, &titles[0].0, titles[0].1, true);
         }
         SetLayout::Windows => {
@@ -859,13 +1347,88 @@ fn draw_layout_preview(f: &mut Frame, app: &App, area: Rect, s: &crate::config::
             let bw = canvas.width.saturating_sub(3 * (n - 1)).max(10);
             let bh = canvas.height.saturating_sub(n - 1).clamp(3, 7);
             for i in (0..n).rev() {
-                let r = Rect::new(canvas.x + i * 3, canvas.y + i, bw.min(canvas.width - i * 3), bh);
+                let r = Rect::new(
+                    canvas.x + i * 3,
+                    canvas.y + i,
+                    bw.min(canvas.width - i * 3),
+                    bh,
+                );
                 f.render_widget(ratatui::widgets::Clear, r);
                 let (t, c) = &titles[i as usize];
                 boxed(f, r, t, *c, i == 0);
             }
         }
     }
+    draw_context_estimate(f, app, context, set_idx);
+}
+
+fn compact_tokens(tokens: usize) -> String {
+    if tokens >= 1_000_000 {
+        format!("{:.1}M", tokens as f64 / 1_000_000.0)
+    } else if tokens >= 10_000 {
+        format!("{}k", tokens / 1_000)
+    } else {
+        tokens.to_string()
+    }
+}
+
+fn draw_context_estimate(f: &mut Frame, app: &mut App, area: Rect, set_idx: usize) {
+    if area.height == 0 {
+        return;
+    }
+    if app.demo {
+        f.render_widget(
+            Paragraph::new(Span::styled("Contexto estimado · omitido en demo", faint())),
+            area,
+        );
+        return;
+    }
+    let estimate = app.set_context_estimate(set_idx);
+    let mut lines = vec![Line::from(Span::styled(
+        "Contexto aproximado por sesión",
+        bold(ACCENT),
+    ))];
+    for entry in estimate
+        .entries
+        .iter()
+        .take(area.height.saturating_sub(4) as usize)
+    {
+        let text = format!(
+            "{} · {}  instr {}/{} · skills {} / {} · MCP {} / ~{} · total ~{}",
+            util::truncate(&entry.label, 12),
+            entry.harness.tag(),
+            entry.instruction_files,
+            compact_tokens(entry.instruction_tokens),
+            entry.skills,
+            compact_tokens(entry.skill_catalog_tokens),
+            entry.mcp_servers,
+            compact_tokens(entry.mcp_tokens),
+            compact_tokens(entry.current_total()),
+        );
+        lines.push(Line::from(Span::styled(
+            util::truncate(&text, area.width as usize),
+            faint(),
+        )));
+    }
+    lines.push(Line::from(Span::styled(
+        format!(
+            "Set ~{} acumulados · skills completas hasta ~{} bajo demanda",
+            compact_tokens(estimate.current_total()),
+            compact_tokens(estimate.skills_full_total())
+        ),
+        dim(),
+    )));
+    lines.push(Line::from(Span::styled(
+        "Heurística ≈1 token/3.5 caracteres; no incluye prompt base ni historial",
+        dim(),
+    )));
+    if estimate.entries.iter().any(|e| e.mcp_servers > 0) {
+        lines.push(Line::from(Span::styled(
+            "MCP ~500 tokens/servidor · no se ejecuta · excluye prompt base/historial",
+            dim(),
+        )));
+    }
+    f.render_widget(Paragraph::new(lines), area);
 }
 
 // ---------------------------------------------------------------- mapa
@@ -876,9 +1439,17 @@ const HOT_MS: i64 = 120_000;
 /// Colores de los mensajes del mapa: (reciente, de hace un rato, resaltado).
 /// Van en el color de Claude porque solo sus sesiones se escriben entre sí: es
 /// un dato de ese agente, no la marca de claunch.
-fn map_colors() -> (ratatui::style::Color, ratatui::style::Color, ratatui::style::Color) {
+fn map_colors() -> (
+    ratatui::style::Color,
+    ratatui::style::Color,
+    ratatui::style::Color,
+) {
     let claude = theme::harness_color(Harness::Claude);
-    (claude, theme::lerp(claude, BG, 0.2), theme::lerp(claude, HIGHLIGHT, 0.55))
+    (
+        claude,
+        theme::lerp(claude, BG, 0.2),
+        theme::lerp(claude, HIGHLIGHT, 0.55),
+    )
 }
 
 fn status_icon(st: Status, ms: u128) -> (String, Style) {
@@ -968,14 +1539,24 @@ fn draw_map(f: &mut Frame, app: &mut App, area: Rect, sel: &mut Option<String>, 
     let wlabel = MAP_WINDOWS[window.min(MAP_WINDOWS.len() - 1)].1;
     if sel.as_deref().and_then(|k| g.index_of(k)).is_none() {
         // Por defecto, la sesión con más mensajes.
-        let degree = |i: usize| g.edges.iter().filter(|e| e.from == i || e.to == i).map(|e| e.count).sum::<u32>();
-        *sel = (0..g.nodes.len()).max_by_key(|&i| (degree(i), std::cmp::Reverse(i))).map(|i| g.nodes[i].key.clone());
+        let degree = |i: usize| {
+            g.edges
+                .iter()
+                .filter(|e| e.from == i || e.to == i)
+                .map(|e| e.count)
+                .sum::<u32>()
+        };
+        *sel = (0..g.nodes.len())
+            .max_by_key(|&i| (degree(i), std::cmp::Reverse(i)))
+            .map(|i| g.nodes[i].key.clone());
     }
     let si = sel.as_deref().and_then(|k| g.index_of(k));
 
     let wide = area.width >= 100;
     let (left, right) = if wide {
-        let [l, r] = Layout::horizontal([Constraint::Fill(1), Constraint::Length(44)]).spacing(1).areas(area);
+        let [l, r] = Layout::horizontal([Constraint::Fill(1), Constraint::Length(44)])
+            .spacing(1)
+            .areas(area);
         (l, Some(r))
     } else {
         (area, None)
@@ -983,7 +1564,17 @@ fn draw_map(f: &mut Frame, app: &mut App, area: Rect, sel: &mut Option<String>, 
     let links = g.edges.len();
     let mut block = widgets::panel("Mapa de sesiones", Some(g.nodes.len()), app.modal.is_none());
     block = block.title_bottom(Line::from(vec![
-        Span::styled(format!(" {links} {} ", if links == 1 { "conexión" } else { "conexiones" }), faint()),
+        Span::styled(
+            format!(
+                " {links} {} ",
+                if links == 1 {
+                    "conexión"
+                } else {
+                    "conexiones"
+                }
+            ),
+            faint(),
+        ),
         Span::styled(format!("· últimas {wlabel} "), faint()),
         Span::styled("t", bold(ACCENT)),
         Span::styled(" cambia ", faint()),
@@ -1013,7 +1604,9 @@ fn draw_map(f: &mut Frame, app: &mut App, area: Rect, sel: &mut Option<String>, 
         .iter()
         .map(|nd| {
             let sub = util::width(&nd.sub) + if nd.subagents > 0 { 5 } else { 0 };
-            ((util::width(&nd.label).max(sub) + 5) as u16).clamp(12, max_chip).min(inner.width)
+            ((util::width(&nd.label).max(sub) + 5) as u16)
+                .clamp(12, max_chip)
+                .min(inner.width)
         })
         .collect();
     let sizes: Vec<(f64, f64)> = chip_ws.iter().map(|&w| (w as f64, 2.0)).collect();
@@ -1038,7 +1631,15 @@ fn draw_map(f: &mut Frame, app: &mut App, area: Rect, sel: &mut Option<String>, 
         } else {
             TEXT_FAINT
         };
-        if touches { if age < HOT_MS { light } else { theme::lerp(base, light, 0.6) } } else { base }
+        if touches {
+            if age < HOT_MS {
+                light
+            } else {
+                theme::lerp(base, light, 0.6)
+            }
+        } else {
+            base
+        }
     };
     let lines: Vec<CLine> = g
         .edges
@@ -1066,10 +1667,12 @@ fn draw_map(f: &mut Frame, app: &mut App, area: Rect, sel: &mut Option<String>, 
             let t = ((ms as f64 / 1800.0) + k as f64 * 0.5).fract();
             let (x, y) = (a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t);
             let (cx, cy) = (inner.x + x.floor() as u16, inner.y + y.floor() as u16);
-            if cx < inner.right() && cy < inner.bottom()
-                && let Some(cell) = f.buffer_mut().cell_mut((cx, cy)) {
-                    cell.set_symbol("●").set_fg(light);
-                }
+            if cx < inner.right()
+                && cy < inner.bottom()
+                && let Some(cell) = f.buffer_mut().cell_mut((cx, cy))
+            {
+                cell.set_symbol("●").set_fg(light);
+            }
         }
     }
 
@@ -1077,7 +1680,9 @@ fn draw_map(f: &mut Frame, app: &mut App, area: Rect, sel: &mut Option<String>, 
     for (i, node) in g.nodes.iter().enumerate() {
         let (x, y) = centers[i];
         let cwid = chip_ws[i];
-        let left_x = (inner.x as f64 + x - cwid as f64 / 2.0).round().max(inner.x as f64) as u16;
+        let left_x = (inner.x as f64 + x - cwid as f64 / 2.0)
+            .round()
+            .max(inner.x as f64) as u16;
         let left_x = left_x.min(inner.right().saturating_sub(cwid));
         let top = (inner.y as f64 + y - 0.5).round().max(inner.y as f64) as u16;
         let top = top.min(inner.bottom().saturating_sub(2));
@@ -1087,26 +1692,49 @@ fn draw_map(f: &mut Frame, app: &mut App, area: Rect, sel: &mut Option<String>, 
         f.render_widget(ratatui::widgets::Clear, rect);
         f.buffer_mut().set_style(rect, Style::new().bg(bg));
         let (icon, istyle) = status_icon(node.status, ms);
-        let gutter = if selected { Span::styled("▌", accent()) } else { Span::raw(" ") };
+        let gutter = if selected {
+            Span::styled("▌", accent())
+        } else {
+            Span::raw(" ")
+        };
         let tw = cwid.saturating_sub(4) as usize;
         let l1 = vec![
             gutter.clone(),
             Span::styled(format!("{icon} "), istyle),
-            Span::styled(util::truncate(&node.label, tw), if selected { bold(TEXT) } else { text() }),
+            Span::styled(
+                util::truncate(&node.label, tw),
+                if selected { bold(TEXT) } else { text() },
+            ),
         ];
         let mut sub = node.sub.clone();
         if node.subagents > 0 {
             sub = format!("↳{} · {sub}", node.subagents);
         }
-        let l2 = vec![gutter, Span::styled(format!("  {}", util::truncate(&sub, tw)), faint())];
-        f.render_widget(Paragraph::new(vec![Line::from(l1), Line::from(l2)]).style(Style::new().bg(bg)), rect);
-        app.hits.push(Hit { list: ListId::MapNodes, rect, idx: Some(i), offset: 0, item_h: 2, count: n });
+        let l2 = vec![
+            gutter,
+            Span::styled(format!("  {}", util::truncate(&sub, tw)), faint()),
+        ];
+        f.render_widget(
+            Paragraph::new(vec![Line::from(l1), Line::from(l2)]).style(Style::new().bg(bg)),
+            rect,
+        );
+        app.hits.push(Hit {
+            list: ListId::MapNodes,
+            rect,
+            idx: Some(i),
+            offset: 0,
+            item_h: 2,
+            count: n,
+        });
     }
     if g.hidden > 0 {
         let msg = format!(" +{} sin espacio: t para acotar la ventana ", g.hidden);
         let mw = util::width(&msg) as u16;
         if mw < inner.width {
-            f.render_widget(Paragraph::new(Span::styled(msg, faint())), Rect::new(inner.right() - mw, inner.y, mw, 1));
+            f.render_widget(
+                Paragraph::new(Span::styled(msg, faint())),
+                Rect::new(inner.right() - mw, inner.y, mw, 1),
+            );
         }
     }
 
@@ -1120,18 +1748,33 @@ fn draw_map(f: &mut Frame, app: &mut App, area: Rect, sel: &mut Option<String>, 
                     vec![
                         Span::styled(format!(" {icon} "), istyle),
                         Span::styled(node.label.clone(), bold(TEXT)),
-                        Span::styled(format!("  ·  {}  ·  {}", status_word(node.status), node.sub), faint()),
+                        Span::styled(
+                            format!("  ·  {}  ·  {}", status_word(node.status), node.sub),
+                            faint(),
+                        ),
                     ],
                     inner.width as usize,
                 ));
-                f.render_widget(Paragraph::new(line), Rect::new(inner.x, inner.bottom().saturating_sub(1), inner.width, 1));
+                f.render_widget(
+                    Paragraph::new(line),
+                    Rect::new(inner.x, inner.bottom().saturating_sub(1), inner.width, 1),
+                );
             }
         }
     }
 }
 
 #[allow(clippy::too_many_arguments)]
-fn draw_map_detail(f: &mut Frame, app: &App, area: Rect, g: &Graph, si: Option<usize>, now: i64, ms: u128, wlabel: &str) {
+fn draw_map_detail(
+    f: &mut Frame,
+    app: &App,
+    area: Rect,
+    g: &Graph,
+    si: Option<usize>,
+    now: i64,
+    ms: u128,
+    wlabel: &str,
+) {
     let block = widgets::panel("Detalle", None, false);
     let inner = block.inner(area).inner(Margin::new(1, 0));
     f.render_widget(block, area);
@@ -1139,17 +1782,35 @@ fn draw_map_detail(f: &mut Frame, app: &App, area: Rect, g: &Graph, si: Option<u
     let mut lines: Vec<Line> = Vec::new();
     match si {
         None => {
-            lines.push(Line::from(Span::styled("Sin sesiones que mostrar", bold(TEXT))));
+            lines.push(Line::from(Span::styled(
+                "Sin sesiones que mostrar",
+                bold(TEXT),
+            )));
             lines.push(Line::raw(""));
-            lines.push(Line::from(Span::styled("Aquí verás las sesiones abiertas y los", dim())));
-            lines.push(Line::from(Span::styled("mensajes que se mandan entre ellas.", dim())));
+            lines.push(Line::from(Span::styled(
+                "Aquí verás las sesiones abiertas y los",
+                dim(),
+            )));
+            lines.push(Line::from(Span::styled(
+                "mensajes que se mandan entre ellas.",
+                dim(),
+            )));
         }
         Some(i) => {
             let node = &g.nodes[i];
             let (icon, istyle) = status_icon(node.status, ms);
-            lines.push(Line::from(clip(vec![Span::styled(format!("{icon} "), istyle), Span::styled(node.label.clone(), bold(TEXT))], w)));
+            lines.push(Line::from(clip(
+                vec![
+                    Span::styled(format!("{icon} "), istyle),
+                    Span::styled(node.label.clone(), bold(TEXT)),
+                ],
+                w,
+            )));
             if !node.sub.is_empty() {
-                lines.push(Line::from(Span::styled(util::truncate(&node.sub, w), Style::new().fg(ACCENT_SOFT))));
+                lines.push(Line::from(Span::styled(
+                    util::truncate(&node.sub, w),
+                    Style::new().fg(ACCENT_SOFT),
+                )));
             }
             let mut st = status_word(node.status).to_string();
             if let Some(l) = node.session_id.as_deref().and_then(|id| app.live.get(id)) {
@@ -1158,32 +1819,81 @@ fn draw_map_detail(f: &mut Frame, app: &App, area: Rect, g: &Graph, si: Option<u
                 }
                 // El agente se nombra siempre, también Claude: ya no es el implícito.
                 st = format!("{st} · {}", l.harness.label());
+                if let Some(set) = l.set_name.as_deref() {
+                    st = format!("{st} · set {set}");
+                }
                 let (surface, _) = theme::entrypoint(&l.entrypoint);
                 if !surface.is_empty() {
                     st = format!("{st} · {surface}");
                 }
                 st = format!("{st} · pid {}", l.pid);
-            } else if let Some(s) = node.session_id.as_deref().and_then(|id| app.catalog.session(id)) {
+            } else if let Some(s) = node
+                .session_id
+                .as_deref()
+                .and_then(|id| app.catalog.session(id))
+            {
                 st = format!("{st} · {}", s.meta.harness.label());
             }
             lines.push(Line::from(Span::styled(util::truncate(&st, w), dim())));
             if node.subagents > 0 {
-                let s = if node.subagents == 1 { "subagente trabajando" } else { "subagentes trabajando" };
-                lines.push(Line::from(Span::styled(format!("↳ {} {s}", node.subagents), dim())));
+                let s = if node.subagents == 1 {
+                    "subagente trabajando"
+                } else {
+                    "subagentes trabajando"
+                };
+                lines.push(Line::from(Span::styled(
+                    format!("↳ {} {s}", node.subagents),
+                    dim(),
+                )));
+            }
+            if let Some(l) = node.session_id.as_deref().and_then(|id| app.live.get(id))
+                && !l.processes.is_empty()
+            {
+                let running = l.processes.iter().filter(|p| p.state == "running").count();
+                let ended = l.processes.iter().filter(|p| p.state == "ended").count();
+                let detached = l.processes.iter().filter(|p| p.state == "detached").count();
+                lines.push(Line::from(Span::styled(
+                    format!(
+                        "Procesos · {running} activos · {ended} finalizados · {detached} separados"
+                    ),
+                    bold(TEXT_DIM),
+                )));
+                for proc in l.processes.iter().filter(|p| p.state == "running").take(3) {
+                    lines.push(Line::from(Span::styled(
+                        format!("↳ {} · pid {}", proc.name, proc.pid),
+                        dim(),
+                    )));
+                }
             }
             if node.last_ms > 0 {
-                lines.push(Line::from(Span::styled(format!("última actividad {}", util::relative_time(node.last_ms, now)), faint())));
+                lines.push(Line::from(Span::styled(
+                    format!(
+                        "última actividad {}",
+                        util::relative_time(node.last_ms, now)
+                    ),
+                    faint(),
+                )));
             }
             lines.push(Line::raw(""));
-            let mut mine: Vec<&crate::data::graph::Edge> = g.edges.iter().filter(|e| e.from == i || e.to == i).collect();
+            let mut mine: Vec<&crate::data::graph::Edge> = g
+                .edges
+                .iter()
+                .filter(|e| e.from == i || e.to == i)
+                .collect();
             mine.sort_by_key(|e| std::cmp::Reverse(e.last_ms));
             let total: u32 = mine.iter().map(|e| e.count).sum();
             lines.push(Line::from(vec![
                 Span::styled("Conexiones", bold(TEXT_DIM)),
-                Span::styled(format!("  {} · {total} mensajes · {wlabel}", mine.len()), faint()),
+                Span::styled(
+                    format!("  {} · {total} mensajes · {wlabel}", mine.len()),
+                    faint(),
+                ),
             ]));
             if mine.is_empty() {
-                lines.push(Line::from(Span::styled("sin mensajes con otras sesiones", faint())));
+                lines.push(Line::from(Span::styled(
+                    "sin mensajes con otras sesiones",
+                    faint(),
+                )));
             }
             let room = (inner.height as usize).saturating_sub(lines.len() + 5);
             let (claude, _, _) = map_colors();
@@ -1196,10 +1906,27 @@ fn draw_map_detail(f: &mut Frame, app: &App, area: Rect, g: &Graph, si: Option<u
                 let name_w = w.saturating_sub(util::width(&right) + 3);
                 lines.push(split_line(
                     vec![
-                        Span::styled(arrow, if hot { bold(claude) } else { Style::new().fg(claude) }),
-                        Span::styled(util::truncate(&other.label, name_w), if hot { bold(TEXT) } else { text() }),
+                        Span::styled(
+                            arrow,
+                            if hot {
+                                bold(claude)
+                            } else {
+                                Style::new().fg(claude)
+                            },
+                        ),
+                        Span::styled(
+                            util::truncate(&other.label, name_w),
+                            if hot { bold(TEXT) } else { text() },
+                        ),
                     ],
-                    vec![Span::styled(right, if hot { Style::new().fg(claude) } else { faint() })],
+                    vec![Span::styled(
+                        right,
+                        if hot {
+                            Style::new().fg(claude)
+                        } else {
+                            faint()
+                        },
+                    )],
                     w,
                 ));
             }
@@ -1231,14 +1958,19 @@ fn draw_map_detail(f: &mut Frame, app: &App, area: Rect, g: &Graph, si: Option<u
                 Span::styled(" mensaje hace < 2 min, va del emisor al receptor", faint()),
             ]),
         ];
-        f.render_widget(Paragraph::new(legend), Rect::new(inner.x, inner.bottom() - 3, inner.width, 3));
+        f.render_widget(
+            Paragraph::new(legend),
+            Rect::new(inner.x, inner.bottom() - 3, inner.width, 3),
+        );
     }
 }
 
 // ---------------------------------------------------------------- modales
 
 fn draw_modal(f: &mut Frame, app: &mut App, area: Rect) {
-    let Some(modal) = app.modal.take() else { return };
+    let Some(modal) = app.modal.take() else {
+        return;
+    };
     let rect = match &modal {
         Modal::Options(m) => draw_options(f, area, m),
         Modal::Guard(m) => draw_guard(f, area, m),
@@ -1254,15 +1986,24 @@ fn draw_modal(f: &mut Frame, app: &mut App, area: Rect) {
 fn draw_options(f: &mut Frame, area: Rect, m: &OptionsModal) -> Rect {
     let h = m.fields.len() as u16 + 10;
     let rect = widgets::centered(area, 72, h);
-    let title = Line::from(vec![Span::styled(" ✦ ", bold(ACCENT)), Span::styled(format!("{} ", m.heading), bold(TEXT))]);
+    let title = Line::from(vec![
+        Span::styled(" ✦ ", bold(ACCENT)),
+        Span::styled(format!("{} ", m.heading), bold(TEXT)),
+    ]);
     let inner = widgets::modal_frame(f, rect, title, ACCENT);
     let w = inner.width as usize;
-    let mut lines = vec![Line::from(Span::styled(util::truncate_left(&m.sub, w), faint())), Line::raw("")];
+    let mut lines = vec![
+        Line::from(Span::styled(util::truncate_left(&m.sub, w), faint())),
+        Line::raw(""),
+    ];
     for (i, field) in m.fields.iter().enumerate() {
         let focused = i == m.focus;
         let mut spans = vec![
             Span::styled(if focused { "▌ " } else { "  " }, accent()),
-            Span::styled(format!("{:<10}", field.label), if focused { bold(ACCENT) } else { dim() }),
+            Span::styled(
+                format!("{:<10}", field.label),
+                if focused { bold(ACCENT) } else { dim() },
+            ),
         ];
         let value_w = w.saturating_sub(14);
         match &field.kind {
@@ -1276,9 +2017,10 @@ fn draw_options(f: &mut Frame, area: Rect, m: &OptionsModal) -> Rect {
                     spans.push(Span::styled(v, text()));
                 }
                 if field.id == FieldId::Color
-                    && let Some(c) = theme::parse_hex(&opts[*idx].0) {
-                        spans.push(Span::styled("  ■■", Style::new().fg(c)));
-                    }
+                    && let Some(c) = theme::parse_hex(&opts[*idx].0)
+                {
+                    spans.push(Span::styled("  ■■", Style::new().fg(c)));
+                }
             }
             FieldKind::Text { input, placeholder } => {
                 spans.extend(input.spans(focused, placeholder, value_w.min(36)));
@@ -1296,12 +2038,22 @@ fn draw_options(f: &mut Frame, area: Rect, m: &OptionsModal) -> Rect {
     lines.push(Line::raw(""));
     lines.push(Line::from(vec![
         Span::styled("$ ", faint()),
-        Span::styled(util::truncate(&m.preview(), w.saturating_sub(2)), Style::new().fg(TEXT_DIM)),
+        Span::styled(
+            util::truncate(&m.preview(), w.saturating_sub(2)),
+            Style::new().fg(TEXT_DIM),
+        ),
     ]));
     lines.push(Line::raw(""));
-    let action = if matches!(m.purpose, OptPurpose::Entry { .. }) { "Guardar en el set" } else { "Abrir" };
+    let action = if matches!(m.purpose, OptPurpose::Entry { .. }) {
+        "Guardar en el set"
+    } else {
+        "Abrir"
+    };
     lines.push(Line::from(vec![
-        Span::styled(format!("  ⏎ {action}  "), Style::new().fg(BG).bg(ACCENT).add_modifier(Modifier::BOLD)),
+        Span::styled(
+            format!("  ⏎ {action}  "),
+            Style::new().fg(BG).bg(ACCENT).add_modifier(Modifier::BOLD),
+        ),
         Span::raw("   "),
         Span::styled("  esc Cancelar  ", Style::new().fg(TEXT_DIM).bg(SURFACE_HI)),
     ]));
@@ -1313,33 +2065,63 @@ fn draw_guard(f: &mut Frame, area: Rect, m: &GuardModal) -> Rect {
     let n = m.conflicts.len().min(4) as u16;
     let choices = m.choices();
     // Una fila por opción (con «Continuar en…» pueden ser cuatro).
-    let rect = widgets::centered(area, 72, 8 + choices.len() as u16 + n * 2 + u16::from(m.conflicts.len() > 4));
+    let rect = widgets::centered(
+        area,
+        72,
+        8 + choices.len() as u16 + n * 2 + u16::from(m.conflicts.len() > 4),
+    );
     let title = Line::from(vec![
         Span::styled(" ⚠ ", bold(AMBER)),
-        Span::styled(if n > 1 { "Sesiones ya abiertas " } else { "Sesión ya abierta " }, bold(TEXT)),
+        Span::styled(
+            if n > 1 {
+                "Sesiones ya abiertas "
+            } else {
+                "Sesión ya abierta "
+            },
+            bold(TEXT),
+        ),
     ]);
     let inner = widgets::modal_frame(f, rect, title, AMBER);
     let w = inner.width as usize;
     let mut lines = Vec::new();
     for c in m.conflicts.iter().take(4) {
-        lines.push(Line::from(Span::styled(format!("«{}»", util::truncate(&c.title, w.saturating_sub(2))), bold(TEXT))));
-        lines.push(Line::from(Span::styled(util::truncate(&c.detail, w), dim())));
+        lines.push(Line::from(Span::styled(
+            format!("«{}»", util::truncate(&c.title, w.saturating_sub(2))),
+            bold(TEXT),
+        )));
+        lines.push(Line::from(Span::styled(
+            util::truncate(&c.detail, w),
+            dim(),
+        )));
     }
     if m.conflicts.len() > 4 {
-        lines.push(Line::from(Span::styled(format!("… y {} más", m.conflicts.len() - 4), faint())));
+        lines.push(Line::from(Span::styled(
+            format!("… y {} más", m.conflicts.len() - 4),
+            faint(),
+        )));
     }
     lines.push(Line::raw(""));
-    lines.push(Line::from(Span::styled("Abrirla otra vez pone a dos procesos a escribir", text())));
+    lines.push(Line::from(Span::styled(
+        "Abrirla otra vez pone a dos procesos a escribir",
+        text(),
+    )));
     lines.push(Line::from(Span::styled("el mismo historial.", text())));
     if m.can_fork {
         lines.push(Line::raw(""));
     } else {
-        lines.push(Line::from(Span::styled("Este agente no sabe abrirla como copia (fork).", faint())));
+        lines.push(Line::from(Span::styled(
+            "Este agente no sabe abrirla como copia (fork).",
+            faint(),
+        )));
     }
     let opts = choices.iter().map(|c| match c {
         GuardChoice::Fork => ("f", "Abrir como fork", "copia nueva y segura"),
         GuardChoice::OpenAnyway => ("a", "Abrir igual", "bajo tu riesgo"),
-        GuardChoice::Continue => ("c", "Continuar en…", "sesión nueva con otro agente (o el mismo)"),
+        GuardChoice::Continue => (
+            "c",
+            "Continuar en…",
+            "sesión nueva con otro agente (o el mismo)",
+        ),
         GuardChoice::Cancel => ("esc", "Cancelar", ""),
     });
     for (i, (k, label, hint)) in opts.enumerate() {
@@ -1348,7 +2130,11 @@ fn draw_guard(f: &mut Frame, area: Rect, m: &GuardModal) -> Rect {
         // La ayuda se recorta al sitio que quede (o se quita si no da para
         // leerla): en terminales estrechas no se corta a mitad de palabra.
         let room = w.saturating_sub(2 + util::width(&k) + util::width(&label) + 5);
-        let hint = if hint.is_empty() || room < 8 { String::new() } else { format!("  ·  {}", util::truncate(hint, room)) };
+        let hint = if hint.is_empty() || room < 8 {
+            String::new()
+        } else {
+            format!("  ·  {}", util::truncate(hint, room))
+        };
         lines.push(Line::from(vec![
             Span::styled(if on { "▌ " } else { "  " }, Style::new().fg(AMBER)),
             Span::styled(k, Style::new().fg(TEXT).bg(SURFACE_HI)),
@@ -1361,16 +2147,38 @@ fn draw_guard(f: &mut Frame, area: Rect, m: &GuardModal) -> Rect {
 }
 
 fn draw_confirm(f: &mut Frame, area: Rect, m: &ConfirmModal) -> Rect {
-    let danger = matches!(m.action, ConfirmAction::Bypass(true) | ConfirmAction::DeleteSet(_));
-    let color = if matches!(m.action, ConfirmAction::Bypass(true)) { AMBER } else if danger { RED } else { ACCENT };
+    let danger = matches!(
+        m.action,
+        ConfirmAction::Bypass(true) | ConfirmAction::DeleteSet(_)
+    );
+    let color = if matches!(m.action, ConfirmAction::Bypass(true)) {
+        AMBER
+    } else if danger {
+        RED
+    } else {
+        ACCENT
+    };
     let detail_lines = (util::width(&m.detail) / 60 + 1) as u16;
     let rect = widgets::centered(area, 68, 9 + detail_lines);
-    let title = Line::from(vec![Span::styled(" ● ", bold(color)), Span::styled("Confirmar ", bold(TEXT))]);
+    let title = Line::from(vec![
+        Span::styled(" ● ", bold(color)),
+        Span::styled("Confirmar ", bold(TEXT)),
+    ]);
     let inner = widgets::modal_frame(f, rect, title, color);
-    let [msg, detail, buttons] =
-        Layout::vertical([Constraint::Length(2), Constraint::Fill(1), Constraint::Length(1)]).areas(inner);
-    f.render_widget(Paragraph::new(Span::styled(m.message.clone(), bold(TEXT))).wrap(Wrap { trim: true }), msg);
-    f.render_widget(Paragraph::new(Span::styled(m.detail.clone(), dim())).wrap(Wrap { trim: true }), detail);
+    let [msg, detail, buttons] = Layout::vertical([
+        Constraint::Length(2),
+        Constraint::Fill(1),
+        Constraint::Length(1),
+    ])
+    .areas(inner);
+    f.render_widget(
+        Paragraph::new(Span::styled(m.message.clone(), bold(TEXT))).wrap(Wrap { trim: true }),
+        msg,
+    );
+    f.render_widget(
+        Paragraph::new(Span::styled(m.detail.clone(), dim())).wrap(Wrap { trim: true }),
+        detail,
+    );
     let yes_label = match m.action {
         ConfirmAction::DeleteSet(_) => "  s  Sí, borrar  ",
         ConfirmAction::RemoveEntry(..) => "  s  Sí, quitar  ",
@@ -1394,28 +2202,70 @@ fn draw_help(f: &mut Frame, area: Rect) -> Rect {
     // Alto: las 29 líneas de abajo más marco y margen. En terminales bajas se
     // recorta por abajo, como siempre.
     let rect = widgets::centered(area, 74, 33);
-    let title = Line::from(vec![Span::styled(" ? ", bold(ACCENT)), Span::styled("Atajos ", bold(TEXT))]);
+    let title = Line::from(vec![
+        Span::styled(" ? ", bold(ACCENT)),
+        Span::styled("Atajos ", bold(TEXT)),
+    ]);
     let inner = widgets::modal_frame(f, rect, title, ACCENT);
     let mut sessions: Vec<(&str, &str)> = vec![
         // Como mucho 52 columnas: es lo que cabe junto a la tecla.
-        ("o", if cfg!(windows) { "opciones: destino, shell, agente, modelo, permisos" } else { "opciones: destino, agente, fork, modelo, permisos" }),
-        ("ctrl+s", "en opciones: guardar como predeterminado del agente"),
+        (
+            "o",
+            if cfg!(windows) {
+                "opciones: destino, shell, agente, modelo, permisos"
+            } else {
+                "opciones: destino, agente, fork, modelo, permisos"
+            },
+        ),
+        (
+            "ctrl+s",
+            "en opciones: guardar como predeterminado del agente",
+        ),
         ("⇥", "en un repo: agente de «Nueva sesión»"),
         ("r  F5", "reescanear repos y sesiones"),
     ];
     sessions.extend_from_slice(super::limits_view::help_keys());
     sessions.extend_from_slice(super::handoff_view::help_keys());
     let groups: [(&str, &[(&str, &str)]); 4] = [
-        ("Navegar", &[("↑↓ j k", "mover"), ("⇥ ←→ 1 2 3", "cambiar de panel"), ("⏎", "abrir / entrar"), ("esc", "volver"), ("/", "filtrar, también en los prompts (⏎ abre)"), ("ratón", "click, doble click, rueda")]),
+        (
+            "Navegar",
+            &[
+                ("↑↓ j k", "mover"),
+                ("⇥ ←→ 1 2 3", "cambiar de panel"),
+                ("⏎", "abrir / entrar"),
+                ("esc", "volver"),
+                ("/", "filtrar, también en los prompts (⏎ abre)"),
+                ("ratón", "click, doble click, rueda"),
+            ],
+        ),
         ("Sesiones", sessions.as_slice()),
-        ("Sets", &[("n", "nuevo set"), ("e", "editar"), ("d", "borrar / quitar entrada"), ("a", "añadir sesión"), ("⇧↑↓", "reordenar")]),
-        ("Global", &[("m", "mapa: cómo se comunican las sesiones"), ("B", "bypass global de permisos de Claude (settings.json)"), ("q  ctrl+c", "salir")]),
+        (
+            "Sets",
+            &[
+                ("n", "nuevo set"),
+                ("e", "editar"),
+                ("d", "borrar / quitar entrada"),
+                ("a", "añadir sesión"),
+                ("⇧↑↓", "reordenar"),
+            ],
+        ),
+        (
+            "Global",
+            &[
+                ("m", "mapa: cómo se comunican las sesiones"),
+                ("B", "bypass global de permisos de Claude (settings.json)"),
+                ("q  ctrl+c", "salir"),
+            ],
+        ),
     ];
     let mut lines = Vec::new();
     for (g, keys) in groups {
         lines.push(Line::from(Span::styled(g, bold(ACCENT_SOFT))));
         for (k, d) in keys {
-            lines.push(Line::from(vec![Span::styled(format!("  {k:<14}"), bold(TEXT)), Span::styled(d.to_string(), dim())]));
+            lines.push(Line::from(vec![
+                Span::styled(format!("  {k:<14}"), bold(TEXT)),
+                Span::styled(d.to_string(), dim()),
+            ]));
         }
         lines.push(Line::raw(""));
     }
@@ -1452,7 +2302,10 @@ fn draw_toasts(f: &mut Frame, app: &mut App, area: Rect) {
         let inner = block.inner(rect);
         f.render_widget(block, rect);
         f.render_widget(
-            Paragraph::new(Line::from(vec![Span::styled(format!(" {icon} "), bold(color)), Span::styled(text, text_style())])),
+            Paragraph::new(Line::from(vec![
+                Span::styled(format!(" {icon} "), bold(color)),
+                Span::styled(text, text_style()),
+            ])),
             inner,
         );
         if newest.is_none() {

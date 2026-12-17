@@ -85,7 +85,14 @@ struct Side {
 }
 
 /// Construye el grafo con los mensajes de los últimos `window_ms`.
-pub fn build(catalog: &Catalog, live: &HashMap<String, LiveSession>, aliases: &Aliases, now_ms: i64, window_ms: i64, max_nodes: usize) -> Graph {
+pub fn build(
+    catalog: &Catalog,
+    live: &HashMap<String, LiveSession>,
+    aliases: &Aliases,
+    now_ms: i64,
+    window_ms: i64,
+    max_nodes: usize,
+) -> Graph {
     let since = now_ms - window_ms;
     let mut aliases = aliases.clone();
     let mut by_name: HashMap<String, String> = HashMap::new();
@@ -102,15 +109,23 @@ pub fn build(catalog: &Catalog, live: &HashMap<String, LiveSession>, aliases: &A
     }
     // Nombres puestos por el usuario (`/rename`, `-n`): la más reciente gana.
     for s in &catalog.sessions {
-        for n in [s.meta.custom_title.as_ref(), s.meta.agent_name.as_ref()].into_iter().flatten() {
-            by_name.entry(n.clone()).or_insert_with(|| session_key(&s.meta.id));
+        for n in [s.meta.custom_title.as_ref(), s.meta.agent_name.as_ref()]
+            .into_iter()
+            .flatten()
+        {
+            by_name
+                .entry(n.clone())
+                .or_insert_with(|| session_key(&s.meta.id));
         }
     }
     // Nombres de remitentes vistos (para destinos escritos por nombre).
     let mut names: HashMap<String, String> = HashMap::new();
     for s in &catalog.sessions {
         for l in s.meta.links.iter().filter(|l| !l.out && l.ts_ms >= since) {
-            let key = aliases.get(&l.peer).map(|id| session_key(id)).unwrap_or_else(|| l.peer.clone());
+            let key = aliases
+                .get(&l.peer)
+                .map(|id| session_key(id))
+                .unwrap_or_else(|| l.peer.clone());
             if let Some(n) = l.name.as_ref().filter(|n| !n.is_empty()) {
                 names.entry(key.clone()).or_insert_with(|| n.clone());
                 by_name.entry(n.clone()).or_insert(key);
@@ -122,8 +137,18 @@ pub fn build(catalog: &Catalog, live: &HashMap<String, LiveSession>, aliases: &A
     // de los recibidos sirve también para los enviados a esa tubería (sin nombre).
     let mut learned: HashMap<String, String> = HashMap::new();
     for s in &catalog.sessions {
-        for l in s.meta.links.iter().filter(|l| !l.out && l.peer.starts_with("uds:") && !aliases.contains_key(&l.peer)) {
-            if let Some(k) = l.name.as_ref().and_then(|n| by_name.get(n)).filter(|k| k.starts_with("s:")) {
+        for l in s
+            .meta
+            .links
+            .iter()
+            .filter(|l| !l.out && l.peer.starts_with("uds:") && !aliases.contains_key(&l.peer))
+        {
+            if let Some(k) = l
+                .name
+                .as_ref()
+                .and_then(|n| by_name.get(n))
+                .filter(|k| k.starts_with("s:"))
+            {
                 learned.entry(l.peer.clone()).or_insert_with(|| k.clone());
             }
         }
@@ -145,7 +170,10 @@ pub fn build(catalog: &Catalog, live: &HashMap<String, LiveSession>, aliases: &A
         if peer.starts_with("bridge:") {
             return peer.to_string();
         }
-        by_name.get(peer).cloned().unwrap_or_else(|| format!("name:{peer}"))
+        by_name
+            .get(peer)
+            .cloned()
+            .unwrap_or_else(|| format!("name:{peer}"))
     };
 
     let mut sides: HashMap<(String, String), Side> = HashMap::new();
@@ -156,9 +184,17 @@ pub fn build(catalog: &Catalog, live: &HashMap<String, LiveSession>, aliases: &A
             if other == me {
                 continue;
             }
-            let pair = if l.out { (me.clone(), other) } else { (other, me.clone()) };
+            let pair = if l.out {
+                (me.clone(), other)
+            } else {
+                (other, me.clone())
+            };
             let side = sides.entry(pair).or_default();
-            if l.out { side.out += 1 } else { side.inc += 1 }
+            if l.out {
+                side.out += 1
+            } else {
+                side.inc += 1
+            }
             side.last = side.last.max(l.ts_ms);
         }
     }
@@ -179,25 +215,55 @@ pub fn build(catalog: &Catalog, live: &HashMap<String, LiveSession>, aliases: &A
         .map(|(key, last_ms)| node(&key, last_ms, catalog, live, &names))
         .collect();
     nodes.sort_by(|a, b| {
-        b.status.is_live().cmp(&a.status.is_live()).then(b.last_ms.cmp(&a.last_ms)).then(a.label.cmp(&b.label))
+        b.status
+            .is_live()
+            .cmp(&a.status.is_live())
+            .then(b.last_ms.cmp(&a.last_ms))
+            .then(a.label.cmp(&b.label))
     });
     let hidden = nodes.len().saturating_sub(max_nodes);
     nodes.truncate(max_nodes);
     // Orden estable en pantalla: agrupa por repo para que no salte al refrescar.
-    nodes.sort_by(|a, b| a.status.group().cmp(&b.status.group()).then(a.sub.cmp(&b.sub)).then(a.label.cmp(&b.label)).then(a.key.cmp(&b.key)));
+    nodes.sort_by(|a, b| {
+        a.status
+            .group()
+            .cmp(&b.status.group())
+            .then(a.sub.cmp(&b.sub))
+            .then(a.label.cmp(&b.label))
+            .then(a.key.cmp(&b.key))
+    });
 
-    let pos: HashMap<&str, usize> = nodes.iter().enumerate().map(|(i, n)| (n.key.as_str(), i)).collect();
+    let pos: HashMap<&str, usize> = nodes
+        .iter()
+        .enumerate()
+        .map(|(i, n)| (n.key.as_str(), i))
+        .collect();
     let mut edges: Vec<Edge> = sides
         .iter()
         .filter_map(|((a, b), side)| {
-            Some(Edge { from: *pos.get(a.as_str())?, to: *pos.get(b.as_str())?, count: side.out.max(side.inc), last_ms: side.last })
+            Some(Edge {
+                from: *pos.get(a.as_str())?,
+                to: *pos.get(b.as_str())?,
+                count: side.out.max(side.inc),
+                last_ms: side.last,
+            })
         })
         .collect();
     edges.sort_by_key(|e| (e.from, e.to));
-    Graph { nodes, edges, hidden }
+    Graph {
+        nodes,
+        edges,
+        hidden,
+    }
 }
 
-fn node(key: &str, last_ms: i64, catalog: &Catalog, live: &HashMap<String, LiveSession>, names: &HashMap<String, String>) -> Node {
+fn node(
+    key: &str,
+    last_ms: i64,
+    catalog: &Catalog,
+    live: &HashMap<String, LiveSession>,
+    names: &HashMap<String, String>,
+) -> Node {
     if let Some(id) = key.strip_prefix("s:") {
         let l = live.get(id);
         let s = catalog.session(id);
@@ -209,11 +275,24 @@ fn node(key: &str, last_ms: i64, catalog: &Catalog, live: &HashMap<String, LiveS
         let repo = s
             .and_then(|s| catalog.repo(&s.repo_key))
             .map(|r| r.name.clone())
-            .or_else(|| l.and_then(|l| std::path::Path::new(&l.cwd).file_name().map(|n| n.to_string_lossy().into_owned())))
+            .or_else(|| {
+                l.and_then(|l| {
+                    std::path::Path::new(&l.cwd)
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                })
+            })
             .unwrap_or_default();
         // Cada ficha dice de qué agente es, también las de Claude: ya no es el implícito.
-        let harness = s.map(|s| s.meta.harness).or(l.map(|l| l.harness)).unwrap_or_default();
-        let sub = if repo.is_empty() { harness.tag().to_string() } else { format!("{} · {repo}", harness.tag()) };
+        let harness = s
+            .map(|s| s.meta.harness)
+            .or(l.map(|l| l.harness))
+            .unwrap_or_default();
+        let sub = if repo.is_empty() {
+            harness.tag().to_string()
+        } else {
+            format!("{} · {repo}", harness.tag())
+        };
         let status = match l {
             Some(l) if l.is_busy() => Status::Busy,
             Some(l) if l.is_waiting() => Status::Waiting,
@@ -236,14 +315,40 @@ fn node(key: &str, last_ms: i64, catalog: &Catalog, live: &HashMap<String, LiveS
     }
     let (label, sub, status) = if let Some(b) = key.strip_prefix("bridge:") {
         let short = b.trim_start_matches("session_");
-        (names.get(key).cloned().unwrap_or_else(|| format!("remota {}", &short[..short.len().min(8)])), "otra máquina".to_string(), Status::Remote)
+        (
+            names
+                .get(key)
+                .cloned()
+                .unwrap_or_else(|| format!("remota {}", &short[..short.len().min(8)])),
+            "otra máquina".to_string(),
+            Status::Remote,
+        )
     } else if key.starts_with("uds:") {
-        (names.get(key).cloned().unwrap_or_else(|| "sesión local".into()), "cerrada".to_string(), Status::Closed)
+        (
+            names
+                .get(key)
+                .cloned()
+                .unwrap_or_else(|| "sesión local".into()),
+            "cerrada".to_string(),
+            Status::Closed,
+        )
     } else {
         let n = key.strip_prefix("name:").unwrap_or(key);
-        (n.to_string(), "sin identificar".to_string(), Status::Unknown)
+        (
+            n.to_string(),
+            "sin identificar".to_string(),
+            Status::Unknown,
+        )
     };
-    Node { key: key.to_string(), label, sub, status, session_id: None, subagents: 0, last_ms }
+    Node {
+        key: key.to_string(),
+        label,
+        sub,
+        status,
+        session_id: None,
+        subagents: 0,
+        last_ms,
+    }
 }
 
 #[cfg(test)]
@@ -267,17 +372,43 @@ mod tests {
     }
 
     fn link(out: bool, peer: &str, name: Option<&str>, ts: i64) -> PeerLink {
-        PeerLink { out, peer: peer.into(), name: name.map(Into::into), id: None, ts_ms: ts }
+        PeerLink {
+            out,
+            peer: peer.into(),
+            name: name.map(Into::into),
+            id: None,
+            ts_ms: ts,
+        }
     }
 
     #[test]
     fn dedupes_local_pairs_and_resolves_aliases() {
         // A envía 2 a B (por tubería); B registra 2 recibidos de la tubería de A.
-        let a = meta("A", vec![link(true, "uds:pipe-b", None, 100), link(true, "uds:pipe-b", None, 200)]);
-        let b = meta("B", vec![link(false, "uds:pipe-a", Some("sesión A"), 100), link(false, "uds:pipe-a", Some("sesión A"), 200)]);
+        let a = meta(
+            "A",
+            vec![
+                link(true, "uds:pipe-b", None, 100),
+                link(true, "uds:pipe-b", None, 200),
+            ],
+        );
+        let b = meta(
+            "B",
+            vec![
+                link(false, "uds:pipe-a", Some("sesión A"), 100),
+                link(false, "uds:pipe-a", Some("sesión A"), 200),
+            ],
+        );
         let catalog = Catalog::build(&[a, b], &[]);
         let mut live = HashMap::new();
-        live.insert("B".to_string(), LiveSession { session_id: "B".into(), status: "busy".into(), socket: Some("pipe-b".into()), ..Default::default() });
+        live.insert(
+            "B".to_string(),
+            LiveSession {
+                session_id: "B".into(),
+                status: "busy".into(),
+                socket: Some("pipe-b".into()),
+                ..Default::default()
+            },
+        );
         let mut aliases = Aliases::new();
         aliases.insert("uds:pipe-a".into(), "A".into());
         let g = build(&catalog, &live, &aliases, 1_000, 10_000, 20);
@@ -292,14 +423,35 @@ mod tests {
 
     #[test]
     fn other_harness_sessions_are_tagged() {
-        let codex = SessionMeta { harness: Harness::Codex, ..meta("X", vec![]) };
+        let codex = SessionMeta {
+            harness: Harness::Codex,
+            ..meta("X", vec![])
+        };
         let catalog = Catalog::build(&[meta("A", vec![]), codex], &[]);
         let mut live = HashMap::new();
-        for (id, harness) in [("A", Harness::Claude), ("X", Harness::Codex), ("claunch:9", Harness::Pi)] {
-            live.insert(id.to_string(), LiveSession { harness, session_id: id.into(), cwd: "/r/app".into(), ..Default::default() });
+        for (id, harness) in [
+            ("A", Harness::Claude),
+            ("X", Harness::Codex),
+            ("claunch:9", Harness::Pi),
+        ] {
+            live.insert(
+                id.to_string(),
+                LiveSession {
+                    harness,
+                    session_id: id.into(),
+                    cwd: "/r/app".into(),
+                    ..Default::default()
+                },
+            );
         }
         let g = build(&catalog, &live, &Aliases::new(), 1_000, 10_000, 20);
-        let sub = |id: &str| g.nodes.iter().find(|n| n.session_id.as_deref() == Some(id)).map(|n| n.sub.clone()).unwrap();
+        let sub = |id: &str| {
+            g.nodes
+                .iter()
+                .find(|n| n.session_id.as_deref() == Some(id))
+                .map(|n| n.sub.clone())
+                .unwrap()
+        };
         // Claude se nombra como los demás.
         assert!(sub("A").starts_with("claude · "), "{}", sub("A"));
         assert!(sub("X").starts_with("codex · "), "{}", sub("X"));

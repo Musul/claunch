@@ -49,12 +49,20 @@ struct Stamp {
 
 impl Stamp {
     fn of(m: &SessionMeta) -> Stamp {
-        Stamp { mtime_ms: m.mtime_ms, size: m.size, prompts: m.prompts }
+        Stamp {
+            mtime_ms: m.mtime_ms,
+            size: m.size,
+            prompts: m.prompts,
+        }
     }
 
     fn parse(s: &str) -> Option<Stamp> {
         let mut it = s.split(':');
-        let stamp = Stamp { mtime_ms: it.next()?.parse().ok()?, size: it.next()?.parse().ok()?, prompts: it.next()?.parse().ok()? };
+        let stamp = Stamp {
+            mtime_ms: it.next()?.parse().ok()?,
+            size: it.next()?.parse().ok()?,
+            prompts: it.next()?.parse().ok()?,
+        };
         it.next().is_none().then_some(stamp)
     }
 
@@ -84,7 +92,11 @@ struct Entry {
 impl Entry {
     fn new(stamp: Stamp, text: Arc<str>) -> Entry {
         let folded = crate::util::fold(&text).into();
-        Entry { stamp, text, folded }
+        Entry {
+            stamp,
+            text,
+            folded,
+        }
     }
 }
 
@@ -136,14 +148,23 @@ impl PromptIndex {
     }
 
     fn put(&mut self, m: &SessionMeta, entry: Entry) {
-        self.sessions.entry(m.harness).or_default().insert(m.id.clone(), entry);
+        self.sessions
+            .entry(m.harness)
+            .or_default()
+            .insert(m.id.clone(), entry);
     }
 
     /// Sesiones listadas que hay que (re)leer, de la más reciente a la más
     /// antigua: en la primera pasada, Recientes se llena antes.
     fn stale<'a>(&self, metas: &'a [SessionMeta]) -> Vec<&'a SessionMeta> {
-        let mut out: Vec<&SessionMeta> =
-            metas.iter().filter(|m| listed(m)).filter(|m| self.entry(m).is_none_or(|e| e.stamp.needs_read(Stamp::of(m)))).collect();
+        let mut out: Vec<&SessionMeta> = metas
+            .iter()
+            .filter(|m| listed(m))
+            .filter(|m| {
+                self.entry(m)
+                    .is_none_or(|e| e.stamp.needs_read(Stamp::of(m)))
+            })
+            .collect();
         out.sort_by_key(|m| std::cmp::Reverse(m.mtime_ms));
         out
     }
@@ -154,7 +175,11 @@ impl PromptIndex {
     fn touch(&mut self, metas: &[SessionMeta]) -> bool {
         let mut changed = false;
         for m in metas.iter().filter(|m| listed(m)) {
-            if let Some(e) = self.sessions.get_mut(&m.harness).and_then(|s| s.get_mut(&m.id)) {
+            if let Some(e) = self
+                .sessions
+                .get_mut(&m.harness)
+                .and_then(|s| s.get_mut(&m.id))
+            {
                 let now = Stamp::of(m);
                 if e.stamp != now && !e.stamp.needs_read(now) {
                     e.stamp = now;
@@ -184,10 +209,13 @@ impl PromptIndex {
     /// Quita las sesiones que ya no se listan (borradas, ocultas, de un agente
     /// desactivado). Devuelve si quitó alguna.
     fn prune(&mut self, metas: &[SessionMeta]) -> bool {
-        let keep: HashMap<Harness, std::collections::HashSet<&str>> = metas.iter().filter(|m| listed(m)).fold(HashMap::new(), |mut acc, m| {
-            acc.entry(m.harness).or_default().insert(m.id.as_str());
-            acc
-        });
+        let keep: HashMap<Harness, std::collections::HashSet<&str>> = metas
+            .iter()
+            .filter(|m| listed(m))
+            .fold(HashMap::new(), |mut acc, m| {
+                acc.entry(m.harness).or_default().insert(m.id.as_str());
+                acc
+            });
         let before = self.len();
         for (h, sessions) in &mut self.sessions {
             sessions.retain(|id, _| keep.get(h).is_some_and(|ids| ids.contains(id.as_str())));
@@ -198,7 +226,9 @@ impl PromptIndex {
 
     /// Lee el archivo. Sin él, ilegible o de otra versión: vacío (se reconstruye).
     pub fn load(path: &Path) -> PromptIndex {
-        let Ok(bytes) = std::fs::read(path) else { return PromptIndex::default() };
+        let Ok(bytes) = std::fs::read(path) else {
+            return PromptIndex::default();
+        };
         Self::parse(&bytes).unwrap_or_else(|e| {
             crate::warn_log!("índice de prompts ilegible, se reconstruye: {e}");
             PromptIndex::default()
@@ -214,9 +244,15 @@ impl PromptIndex {
             return Ok(index);
         }
         for (key, e) in file.sessions {
-            let parsed = key.split_once(':').and_then(|(h, id)| Some((Harness::parse(h)?, id.to_string(), Stamp::parse(&e.stamp)?)));
+            let parsed = key.split_once(':').and_then(|(h, id)| {
+                Some((Harness::parse(h)?, id.to_string(), Stamp::parse(&e.stamp)?))
+            });
             if let Some((h, id, stamp)) = parsed {
-                index.sessions.entry(h).or_default().insert(id, Entry::new(stamp, e.text.into()));
+                index
+                    .sessions
+                    .entry(h)
+                    .or_default()
+                    .insert(id, Entry::new(stamp, e.text.into()));
             }
         }
         Ok(index)
@@ -226,9 +262,22 @@ impl PromptIndex {
         let sessions: BTreeMap<String, DiskOut> = self
             .sessions
             .iter()
-            .flat_map(|(h, s)| s.iter().map(move |(id, e)| (format!("{}:{id}", h.id()), DiskOut { stamp: e.stamp.render(), text: &e.text })))
+            .flat_map(|(h, s)| {
+                s.iter().map(move |(id, e)| {
+                    (
+                        format!("{}:{id}", h.id()),
+                        DiskOut {
+                            stamp: e.stamp.render(),
+                            text: &e.text,
+                        },
+                    )
+                })
+            })
             .collect();
-        let bytes = serde_json::to_vec(&DiskFile { version: VERSION, sessions })?;
+        let bytes = serde_json::to_vec(&DiskFile {
+            version: VERSION,
+            sessions,
+        })?;
         crate::util::write_private(path, &bytes)
     }
 }
@@ -278,7 +327,8 @@ pub fn spawn(path: std::path::PathBuf, tx: Sender<WorkerMsg>) -> Sender<Vec<Sess
 /// que ya no están y publica. Acaba cuando el worker o la interfaz se van.
 fn run(path: &Path, metas: &Receiver<Vec<SessionMeta>>, tx: &Sender<WorkerMsg>, read: &Reader) {
     let mut index = PromptIndex::load(path);
-    let publish = |index: &PromptIndex| tx.send(WorkerMsg::Prompts(Arc::new(index.clone()))).is_ok();
+    let publish =
+        |index: &PromptIndex| tx.send(WorkerMsg::Prompts(Arc::new(index.clone()))).is_ok();
     if index.len() > 0 && !publish(&index) {
         return;
     }
@@ -316,7 +366,11 @@ fn run(path: &Path, metas: &Receiver<Vec<SessionMeta>>, tx: &Sender<WorkerMsg>, 
             match read(m) {
                 Ok(prompts) => index.insert(m, &prompts),
                 Err(e) => {
-                    crate::warn_log!("índice de prompts: no se pudo leer la sesión {} {}: {e:#}", m.harness.id(), m.id);
+                    crate::warn_log!(
+                        "índice de prompts: no se pudo leer la sesión {} {}: {e:#}",
+                        m.harness.id(),
+                        m.id
+                    );
                     index.failed(m);
                 }
             }
@@ -332,7 +386,11 @@ fn run(path: &Path, metas: &Receiver<Vec<SessionMeta>>, tx: &Sender<WorkerMsg>, 
             save(&index, &mut unsaved, false);
         }
         if todo.len() > 20 {
-            crate::info_log!("índice de prompts: {} sesiones leídas en {:.1} s", todo.len(), started.elapsed().as_secs_f64());
+            crate::info_log!(
+                "índice de prompts: {} sesiones leídas en {:.1} s",
+                todo.len(),
+                started.elapsed().as_secs_f64()
+            );
         }
         if changed && !publish(&index) {
             return;
@@ -348,8 +406,15 @@ impl PromptIndex {
     pub fn with(sessions: &[(Harness, &str, &[&str])]) -> PromptIndex {
         let mut index = PromptIndex::default();
         for (h, id, prompts) in sessions {
-            let meta = SessionMeta { harness: *h, id: (*id).into(), ..Default::default() };
-            index.insert(&meta, &prompts.iter().map(|p| p.to_string()).collect::<Vec<_>>());
+            let meta = SessionMeta {
+                harness: *h,
+                id: (*id).into(),
+                ..Default::default()
+            };
+            index.insert(
+                &meta,
+                &prompts.iter().map(|p| p.to_string()).collect::<Vec<_>>(),
+            );
         }
         index
     }
@@ -362,24 +427,46 @@ mod tests {
     use std::path::PathBuf;
 
     fn tmp(name: &str) -> PathBuf {
-        let d = std::env::temp_dir().join("claunch-tests").join(format!("prompts-{name}-{}", std::process::id()));
+        let d = std::env::temp_dir()
+            .join("claunch-tests")
+            .join(format!("prompts-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
     }
 
     fn meta(h: Harness, id: &str, mtime_ms: i64, size: u64, prompts: u32) -> SessionMeta {
-        SessionMeta { harness: h, id: id.into(), cwd: Some("/r".into()), has_messages: true, mtime_ms, size, prompts, ..Default::default() }
+        SessionMeta {
+            harness: h,
+            id: id.into(),
+            cwd: Some("/r".into()),
+            has_messages: true,
+            mtime_ms,
+            size,
+            prompts,
+            ..Default::default()
+        }
     }
 
     /// Lector inventado que apunta qué sesiones se leyeron.
-    fn reader(prompts: &[(&str, &[&str])]) -> (impl Fn(&SessionMeta) -> anyhow::Result<Vec<String>>, std::rc::Rc<RefCell<Vec<String>>>) {
-        let table: HashMap<String, Vec<String>> = prompts.iter().map(|(id, p)| (id.to_string(), p.iter().map(|s| s.to_string()).collect())).collect();
+    fn reader(
+        prompts: &[(&str, &[&str])],
+    ) -> (
+        impl Fn(&SessionMeta) -> anyhow::Result<Vec<String>>,
+        std::rc::Rc<RefCell<Vec<String>>>,
+    ) {
+        let table: HashMap<String, Vec<String>> = prompts
+            .iter()
+            .map(|(id, p)| (id.to_string(), p.iter().map(|s| s.to_string()).collect()))
+            .collect();
         let log = std::rc::Rc::new(RefCell::new(Vec::new()));
         let seen = log.clone();
         let f = move |m: &SessionMeta| {
             seen.borrow_mut().push(m.id.clone());
-            table.get(&m.id).cloned().ok_or_else(|| anyhow::anyhow!("sesión inventada ilegible"))
+            table
+                .get(&m.id)
+                .cloned()
+                .ok_or_else(|| anyhow::anyhow!("sesión inventada ilegible"))
         };
         (f, log)
     }
@@ -407,17 +494,35 @@ mod tests {
             meta(Harness::Claude, "c1", 100, 5_000, 2),
             meta(Harness::Codex, "x1", 300, 9_000, 1),
             // Las ocultas y las vacías no se leen.
-            SessionMeta { hidden: true, ..meta(Harness::Codex, "hija", 50, 10, 1) },
-            SessionMeta { has_messages: false, ..meta(Harness::Pi, "p1", 50, 10, 0) },
+            SessionMeta {
+                hidden: true,
+                ..meta(Harness::Codex, "hija", 50, 10, 1)
+            },
+            SessionMeta {
+                has_messages: false,
+                ..meta(Harness::Pi, "p1", 50, 10, 0)
+            },
         ];
         let mut index = PromptIndex::default();
         pass(&mut index, &metas, &read);
         // Plegado (sin tildes ni mayúsculas), unido por saltos de línea, la más reciente primero.
-        assert_eq!(index.text(Harness::Claude, "c1"), Some("migracion a postgres\nanade indices"));
-        assert_eq!(index.text(Harness::Codex, "x1"), Some("tests de integracion"));
+        assert_eq!(
+            index.text(Harness::Claude, "c1"),
+            Some("migracion a postgres\nanade indices")
+        );
+        assert_eq!(
+            index.text(Harness::Codex, "x1"),
+            Some("tests de integracion")
+        );
         // Y tal cual, para enseñarlo.
-        assert_eq!(index.original(Harness::Claude, "c1"), Some("Migración a Postgres\nañade índices"));
-        assert_eq!((index.len(), log.borrow().clone()), (2, vec!["x1".to_string(), "c1".to_string()]));
+        assert_eq!(
+            index.original(Harness::Claude, "c1"),
+            Some("Migración a Postgres\nañade índices")
+        );
+        assert_eq!(
+            (index.len(), log.borrow().clone()),
+            (2, vec!["x1".to_string(), "c1".to_string()])
+        );
 
         // El agente respondió (el archivo creció) sin prompts nuevos: no se relee.
         log.borrow_mut().clear();
@@ -438,7 +543,10 @@ mod tests {
         let (broken, _) = reader(&[]);
         pass(&mut index, &metas, &broken);
         assert_eq!((index.len(), index.text(Harness::Codex, "x1")), (1, None));
-        assert_eq!(index.text(Harness::Claude, "c1"), Some("migracion a postgres\nanade indices"));
+        assert_eq!(
+            index.text(Harness::Claude, "c1"),
+            Some("migracion a postgres\nanade indices")
+        );
         // …y no se reintenta hasta que vuelva a cambiar.
         assert!(index.stale(&metas).is_empty());
     }
@@ -451,18 +559,28 @@ mod tests {
         assert!(text.ends_with("\nñandú reciente") && text.starts_with('a'));
         // El corte respeta los caracteres de varios bytes (€ ocupa tres).
         let text = join_prompts(&["€".repeat(MAX_TEXT / 2)]);
-        assert!(text.len() <= MAX_TEXT && text.len() > MAX_TEXT - 3 && text.chars().all(|c| c == '€'));
+        assert!(
+            text.len() <= MAX_TEXT && text.len() > MAX_TEXT - 3 && text.chars().all(|c| c == '€')
+        );
     }
 
     #[test]
     fn the_file_roundtrips_and_other_versions_are_dropped() {
         let dir = tmp("archivo");
         let path = dir.join("prompt-index.json");
-        assert_eq!(PromptIndex::load(&path), PromptIndex::default(), "sin archivo, vacío");
-        let index = PromptIndex::with(&[(Harness::Claude, "c1", &["Uno", "dos"]), (Harness::Opencode, "ses_1", &["tres"])]);
+        assert_eq!(
+            PromptIndex::load(&path),
+            PromptIndex::default(),
+            "sin archivo, vacío"
+        );
+        let index = PromptIndex::with(&[
+            (Harness::Claude, "c1", &["Uno", "dos"]),
+            (Harness::Opencode, "ses_1", &["tres"]),
+        ]);
         index.save(&path).unwrap();
         assert_eq!(PromptIndex::load(&path), index);
-        let raw: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let raw: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         assert_eq!(raw["version"], 2);
         // En disco, tal cual; al leerlo se vuelve a plegar.
         assert_eq!(raw["sessions"]["claude:c1"]["text"], "Uno\ndos");
@@ -470,17 +588,31 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+            assert_eq!(
+                std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
         }
         // Otra versión (la 1 guardaba el texto plegado), basura o entradas que no
         // se entienden: se descartan (la basura, con `parse`: `load` lo apuntaría
         // en el claunch.log real).
-        std::fs::write(&path, r#"{"version":1,"sessions":{"claude:c1":{"stamp":"1:2:3","text":"x"}}}"#).unwrap();
+        std::fs::write(
+            &path,
+            r#"{"version":1,"sessions":{"claude:c1":{"stamp":"1:2:3","text":"x"}}}"#,
+        )
+        .unwrap();
         assert_eq!(PromptIndex::load(&path).len(), 0);
         assert!(PromptIndex::parse(b"no es json").is_err());
         std::fs::write(&path, r#"{"version":2,"sessions":{"zzz:c1":{"stamp":"1:2:3","text":"x"},"claude:c2":{"stamp":"1:2","text":"y"},"pi:p1":{"stamp":"1:2:3","text":"Zeta"}}}"#).unwrap();
         let loaded = PromptIndex::load(&path);
-        assert_eq!((loaded.len(), loaded.text(Harness::Pi, "p1"), loaded.original(Harness::Pi, "p1")), (1, Some("zeta"), Some("Zeta")));
+        assert_eq!(
+            (
+                loaded.len(),
+                loaded.text(Harness::Pi, "p1"),
+                loaded.original(Harness::Pi, "p1")
+            ),
+            (1, Some("zeta"), Some("Zeta"))
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -500,20 +632,33 @@ mod tests {
         ];
         std::fs::write(&pi, lines.join("\n") + "\n").unwrap();
         let metas = vec![
-            SessionMeta { file: claude, ..meta(Harness::Claude, "c1", 100, 10, 1) },
-            SessionMeta { file: pi, ..meta(Harness::Pi, "p1", 200, 10, 1) },
+            SessionMeta {
+                file: claude,
+                ..meta(Harness::Claude, "c1", 100, 10, 1)
+            },
+            SessionMeta {
+                file: pi,
+                ..meta(Harness::Pi, "p1", 200, 10, 1)
+            },
         ];
         let (metas_tx, metas_rx) = mpsc::channel();
         let (tx, rx) = mpsc::channel();
         let p = path.clone();
-        let worker = std::thread::spawn(move || run(&p, &metas_rx, &tx, &crate::handoff::user_prompts));
+        let worker =
+            std::thread::spawn(move || run(&p, &metas_rx, &tx, &crate::handoff::user_prompts));
         metas_tx.send(metas).unwrap();
         let index = match rx.recv_timeout(Duration::from_secs(10)).unwrap() {
             WorkerMsg::Prompts(i) => i,
             _ => panic!("se esperaba el índice de prompts"),
         };
-        assert_eq!(index.text(Harness::Claude, "c1"), Some("revisa la facturacion inventada"));
-        assert_eq!(index.text(Harness::Pi, "p1"), Some("ordena los scripts de despliegue"));
+        assert_eq!(
+            index.text(Harness::Claude, "c1"),
+            Some("revisa la facturacion inventada")
+        );
+        assert_eq!(
+            index.text(Harness::Pi, "p1"),
+            Some("ordena los scripts de despliegue")
+        );
         // Al irse el worker, guarda lo pendiente; al volver, lo publica nada más empezar.
         drop(metas_tx);
         worker.join().unwrap();
@@ -522,7 +667,9 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         let p = path.clone();
         std::thread::spawn(move || run(&p, &metas_rx, &tx, &crate::handoff::user_prompts));
-        assert!(matches!(rx.recv_timeout(Duration::from_secs(10)), Ok(WorkerMsg::Prompts(i)) if i.len() == 2));
+        assert!(
+            matches!(rx.recv_timeout(Duration::from_secs(10)), Ok(WorkerMsg::Prompts(i)) if i.len() == 2)
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

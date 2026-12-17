@@ -16,7 +16,10 @@ pub fn write(level: &str, msg: &str) {
         return;
     }
     let path = dir.join("claunch.log");
-    if std::fs::metadata(&path).map(|m| m.len() > MAX_BYTES).unwrap_or(false) {
+    if std::fs::metadata(&path)
+        .map(|m| m.len() > MAX_BYTES)
+        .unwrap_or(false)
+    {
         let _ = std::fs::rename(&path, dir.join("claunch.log.1"));
     }
     let now = jiff::Timestamp::now();

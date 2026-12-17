@@ -48,7 +48,11 @@ pub fn fill(choice: Template, t: &Transcript, agent: &str, file: &Path) -> Strin
         Template::PathOnly => path_only(agent, file),
         Template::Summary => {
             let s = summary(t, agent, file);
-            if s.chars().count() <= BUDGET { s } else { path_only(agent, file) }
+            if s.chars().count() <= BUDGET {
+                s
+            } else {
+                path_only(agent, file)
+            }
         }
     }
 }
@@ -79,7 +83,10 @@ fn summary(t: &Transcript, agent: &str, file: &Path) -> String {
     let k = candidates.len().min(MAX_TURNS);
     if k > 0 {
         let per = LAST_TURNS / k;
-        let lines: Vec<String> = candidates[candidates.len() - k..].iter().map(|turn| turn_lines(turn, agent, per, human.len() == 1)).collect();
+        let lines: Vec<String> = candidates[candidates.len() - k..]
+            .iter()
+            .map(|turn| turn_lines(turn, agent, per, human.len() == 1))
+            .collect();
         s.push_str("Últimos turnos:\n");
         s.push_str(&lines.join("\n"));
         s.push_str("\n\n");
@@ -90,7 +97,11 @@ fn summary(t: &Transcript, agent: &str, file: &Path) -> String {
 
 /// «Usuario: …» y «<agente>: …; usó Read a.rs, Bash cargo test», en `max` caracteres.
 fn turn_lines(turn: &Turn, agent: &str, max: usize, only_turn: bool) -> String {
-    let user = if only_turn { "(el mensaje de arriba)".to_string() } else { one_line(turn.user.as_deref().unwrap_or("")) };
+    let user = if only_turn {
+        "(el mensaje de arriba)".to_string()
+    } else {
+        one_line(turn.user.as_deref().unwrap_or(""))
+    };
     let user = clip(&user, max / 3);
     let text = turn.items.iter().rev().find_map(|i| match i {
         Item::Text(t) => Some(one_line(t)),
@@ -105,7 +116,12 @@ fn turn_lines(turn: &Turn, agent: &str, max: usize, only_turn: bool) -> String {
             _ => None,
         })
         .collect();
-    let mut used = tools.iter().take(TOOLS_PER_TURN).cloned().collect::<Vec<_>>().join(", ");
+    let mut used = tools
+        .iter()
+        .take(TOOLS_PER_TURN)
+        .cloned()
+        .collect::<Vec<_>>()
+        .join(", ");
     if tools.len() > TOOLS_PER_TURN {
         used.push_str(", …");
     }
@@ -146,7 +162,9 @@ mod tests {
     #[test]
     fn summary_has_the_path_first_and_fits_the_budget() {
         let token = "0123456789abcdef0123456789abcdef";
-        let file = Path::new(r"C:\Users\demo\AppData\Local\claunch\handoff").join(token).join("conversacion.md");
+        let file = Path::new(r"C:\Users\demo\AppData\Local\claunch\handoff")
+            .join(token)
+            .join("conversacion.md");
         let t = transcript(9, 3_000);
         let s = fill(Template::Summary, &t, "Claude Code", &file);
         assert!(s.lines().next().unwrap().contains(token));
@@ -155,7 +173,11 @@ mod tests {
         assert!(s.contains("Cómo empezó (primer mensaje del usuario):\nprompt 0 "));
         // De 2 a 4 turnos, los más recientes, en orden.
         assert_eq!(s.matches("\nUsuario: ").count(), 4);
-        assert!(s.contains("Usuario: prompt 5") && s.contains("Usuario: prompt 8") && !s.contains("Usuario: prompt 4"));
+        assert!(
+            s.contains("Usuario: prompt 5")
+                && s.contains("Usuario: prompt 8")
+                && !s.contains("Usuario: prompt 4")
+        );
         assert!(s.contains("usó Read src/a8.rs, Bash cargo test"));
         assert!(token_indexed(&s, token));
         // Una sola sesión corta: sin repetir el primer mensaje.
@@ -166,14 +188,28 @@ mod tests {
     #[test]
     fn path_only_is_one_line_and_long_data_dirs_fall_back() {
         let token = "0123456789abcdef0123456789abcdef";
-        let file = Path::new("/home/ana/.local/share/claunch/handoff").join(token).join("conversacion.md");
+        let file = Path::new("/home/ana/.local/share/claunch/handoff")
+            .join(token)
+            .join("conversacion.md");
         let p = fill(Template::PathOnly, &Transcript::default(), "Codex", &file);
-        assert!(!p.contains('\n') && p.starts_with("Continúa una sesión empezada en Codex: lee /home/ana/"));
+        assert!(
+            !p.contains('\n')
+                && p.starts_with("Continúa una sesión empezada en Codex: lee /home/ana/")
+        );
         assert!(token_indexed(&p, token));
         // Con una carpeta de datos muy larga el token sale de los 280 primeros caracteres de la plantilla 1.
-        let deep = Path::new("/").join("d".repeat(150)).join(token).join("conversacion.md");
-        assert!(!token_indexed(&fill(Template::Summary, &transcript(2, 10), "Claude Code", &deep), token));
-        assert!(token_indexed(&fill(Template::PathOnly, &transcript(2, 10), "Claude Code", &deep), token));
+        let deep = Path::new("/")
+            .join("d".repeat(150))
+            .join(token)
+            .join("conversacion.md");
+        assert!(!token_indexed(
+            &fill(Template::Summary, &transcript(2, 10), "Claude Code", &deep),
+            token
+        ));
+        assert!(token_indexed(
+            &fill(Template::PathOnly, &transcript(2, 10), "Claude Code", &deep),
+            token
+        ));
         // Una ruta enorme no cabe en el presupuesto: plantilla 2.
         let huge = Path::new("/").join("e".repeat(7_000)).join("c.md");
         assert!(!fill(Template::Summary, &transcript(2, 10), "Pi", &huge).contains('\n'));
@@ -181,7 +217,13 @@ mod tests {
 
     #[test]
     fn template_ids_are_stable() {
-        assert_eq!(serde_json::to_string(&Template::Summary).unwrap(), "\"resumen\"");
-        assert_eq!(serde_json::from_str::<Template>("\"ruta\"").unwrap(), Template::PathOnly);
+        assert_eq!(
+            serde_json::to_string(&Template::Summary).unwrap(),
+            "\"resumen\""
+        );
+        assert_eq!(
+            serde_json::from_str::<Template>("\"ruta\"").unwrap(),
+            Template::PathOnly
+        );
     }
 }

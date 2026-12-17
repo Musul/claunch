@@ -80,11 +80,16 @@ struct RawWindow {
 /// Evento de límites de una línea del rollout, si lo es.
 pub(super) fn parse_codex_line(line: &[u8]) -> Option<Event> {
     // Casi ninguna línea lo es: se descartan sin analizar el JSON.
-    if line.len() > MAX_LINE || memchr::memmem::find(line, b"\"token_count\"").is_none() || memchr::memmem::find(line, b"\"rate_limits\"").is_none() {
+    if line.len() > MAX_LINE
+        || memchr::memmem::find(line, b"\"token_count\"").is_none()
+        || memchr::memmem::find(line, b"\"rate_limits\"").is_none()
+    {
         return None;
     }
     let l: Line = serde_json::from_slice(line).ok()?;
-    let p = l.payload.filter(|p| l.kind.as_deref() == Some("event_msg") && p.kind.as_deref() == Some("token_count"))?;
+    let p = l.payload.filter(|p| {
+        l.kind.as_deref() == Some("event_msg") && p.kind.as_deref() == Some("token_count")
+    })?;
     let rl = p.rate_limits?;
     let windows: Vec<Raw> = [rl.primary, rl.secondary]
         .into_iter()
@@ -101,8 +106,15 @@ pub(super) fn parse_codex_line(line: &[u8]) -> Option<Event> {
         return None;
     }
     Some(Event {
-        ts_ms: l.timestamp?.parse::<jiff::Timestamp>().ok()?.as_millisecond(),
-        limit_id: rl.limit_id.filter(|s| !s.is_empty()).unwrap_or_else(|| "codex".into()),
+        ts_ms: l
+            .timestamp?
+            .parse::<jiff::Timestamp>()
+            .ok()?
+            .as_millisecond(),
+        limit_id: rl
+            .limit_id
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "codex".into()),
         limit_name: rl.limit_name.filter(|s| !s.is_empty()),
         windows,
         plan: rl.plan_type.filter(|s| !s.is_empty()),
@@ -133,7 +145,11 @@ fn last_event(path: &Path) -> Option<Event> {
                 let found = if p.is_empty() {
                     parse_codex_line(piece)
                 } else if size + piece.len() <= MAX_LINE {
-                    let line: Vec<u8> = piece.iter().chain(p.iter().rev().flatten()).copied().collect();
+                    let line: Vec<u8> = piece
+                        .iter()
+                        .chain(p.iter().rev().flatten())
+                        .copied()
+                        .collect();
                     parse_codex_line(&line)
                 } else {
                     None
@@ -185,7 +201,12 @@ impl Scanner {
         found.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.2.cmp(a.2)));
         let mut best: HashMap<String, Event> = HashMap::new();
         for (mtime, size, path) in found {
-            if best.values().map(|e| e.ts_ms).min().is_some_and(|floor| mtime < floor) {
+            if best
+                .values()
+                .map(|e| e.ts_ms)
+                .min()
+                .is_some_and(|floor| mtime < floor)
+            {
                 break;
             }
             let ev = match self.cache.get(path) {
@@ -205,7 +226,9 @@ impl Scanner {
         let alive: HashSet<&PathBuf> = files.iter().collect();
         self.cache.retain(|p, _| alive.contains(p));
         let mut events: Vec<Event> = best.into_values().collect();
-        events.sort_by(|a, b| (a.limit_id != "codex", &a.limit_id).cmp(&(b.limit_id != "codex", &b.limit_id)));
+        events.sort_by(|a, b| {
+            (a.limit_id != "codex", &a.limit_id).cmp(&(b.limit_id != "codex", &b.limit_id))
+        });
         events
     }
 
@@ -220,7 +243,9 @@ fn label(minutes: Option<i64>) -> (String, String, u8) {
     match minutes {
         Some(300) => ("5 h".into(), "5 h".into(), 0),
         Some(10080) => ("semana".into(), "sem".into(), 1),
-        Some(m) if m > 0 && m % 1440 == 0 => (format!("{} d", m / 1440), format!("{} d", m / 1440), 4),
+        Some(m) if m > 0 && m % 1440 == 0 => {
+            (format!("{} d", m / 1440), format!("{} d", m / 1440), 4)
+        }
         Some(m) if m > 0 && m % 60 == 0 => (format!("{} h", m / 60), format!("{} h", m / 60), 4),
         Some(m) if m > 0 => (format!("{m} min"), format!("{m} min"), 4),
         _ => ("ventana".into(), "?".into(), 4),
@@ -232,28 +257,40 @@ fn reached_text(kind: &str) -> String {
     match kind {
         "rate_limit_reached" => "límite alcanzado".into(),
         "workspace_owner_credits_depleted" => "créditos del espacio de trabajo agotados".into(),
-        "workspace_member_credits_depleted" => "tus créditos en el espacio de trabajo se agotaron".into(),
-        "workspace_owner_usage_limit_reached" => "límite de uso del espacio de trabajo alcanzado".into(),
-        "workspace_member_usage_limit_reached" => "tu límite de uso en el espacio de trabajo se alcanzó".into(),
+        "workspace_member_credits_depleted" => {
+            "tus créditos en el espacio de trabajo se agotaron".into()
+        }
+        "workspace_owner_usage_limit_reached" => {
+            "límite de uso del espacio de trabajo alcanzado".into()
+        }
+        "workspace_member_usage_limit_reached" => {
+            "tu límite de uso en el espacio de trabajo se alcanzó".into()
+        }
         other => format!("límite: {}", other.replace('_', " ")),
     }
 }
 
 fn capitalized(s: &str) -> String {
     let mut c = s.chars();
-    c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default()
+    c.next()
+        .map(|f| f.to_uppercase().chain(c).collect())
+        .unwrap_or_default()
 }
 
 /// Estado a partir de los últimos eventos. Una ventana cuyo reinicio ya pasó
 /// se queda sin porcentaje; si no queda ninguna con dato, «sin datos».
 pub(super) fn usage_from(events: &[Event], now: i64) -> AgentState {
     let Some(newest) = events.iter().max_by_key(|e| e.ts_ms) else {
-        return AgentState::NoData { reason: "Codex no ha dejado datos de límites en sus registros".into(), last: None };
+        return AgentState::NoData {
+            reason: "Codex no ha dejado datos de límites en sus registros".into(),
+            last: None,
+        };
     };
     let mut windows = Vec::new();
     for e in events {
         // Otras familias de límites (no la general) llevan su nombre delante.
-        let prefix = (e.limit_id != "codex").then(|| format!("{} · ", e.limit_name.as_deref().unwrap_or(&e.limit_id)));
+        let prefix = (e.limit_id != "codex")
+            .then(|| format!("{} · ", e.limit_name.as_deref().unwrap_or(&e.limit_id)));
         for w in &e.windows {
             let (label, short, rank) = label(w.minutes);
             let expired = w.resets_ms.is_some_and(|r| r <= now);
@@ -280,7 +317,13 @@ pub(super) fn usage_from(events: &[Event], now: i64) -> AgentState {
     if live {
         AgentState::Ready(u)
     } else {
-        AgentState::NoData { reason: format!("las ventanas del último dato ({}) ya se reiniciaron", fmt::day_clock(newest.ts_ms)), last: Some(u) }
+        AgentState::NoData {
+            reason: format!(
+                "las ventanas del último dato ({}) ya se reiniciaron",
+                fmt::day_clock(newest.ts_ms)
+            ),
+            last: Some(u),
+        }
     }
 }
 
@@ -297,7 +340,12 @@ mod tests {
     }
 
     /// Línea `token_count` con la forma de los rollouts (valores inventados).
-    fn tc(ts: i64, limit_id: &str, primary: serde_json::Value, secondary: serde_json::Value) -> String {
+    fn tc(
+        ts: i64,
+        limit_id: &str,
+        primary: serde_json::Value,
+        secondary: serde_json::Value,
+    ) -> String {
         json!({"timestamp": iso(ts), "type": "event_msg", "payload": {"type": "token_count",
             "info": {"total_token_usage": {"input_tokens": 10, "output_tokens": 2}},
             "rate_limits": {"limit_id": limit_id, "limit_name": null, "primary": primary, "secondary": secondary,
@@ -311,12 +359,34 @@ mod tests {
 
     #[test]
     fn reads_only_token_counts_with_windows() {
-        let l = tc(NOW, "codex", win(61.0, 300, NOW + DAY), win(12.0, 10080, NOW + 5 * DAY));
+        let l = tc(
+            NOW,
+            "codex",
+            win(61.0, 300, NOW + DAY),
+            win(12.0, 10080, NOW + 5 * DAY),
+        );
         let e = parse_codex_line(l.as_bytes()).unwrap();
-        assert_eq!((e.ts_ms, e.limit_id.as_str(), e.plan.as_deref(), e.windows.len()), (NOW, "codex", Some("plus"), 2));
-        assert_eq!(e.windows[0], Raw { used: 61.0, minutes: Some(300), resets_ms: Some(NOW + DAY) });
+        assert_eq!(
+            (
+                e.ts_ms,
+                e.limit_id.as_str(),
+                e.plan.as_deref(),
+                e.windows.len()
+            ),
+            (NOW, "codex", Some("plus"), 2)
+        );
+        assert_eq!(
+            e.windows[0],
+            Raw {
+                used: 61.0,
+                minutes: Some(300),
+                resets_ms: Some(NOW + DAY)
+            }
+        );
         // Sin ventanas, sin `rate_limits` o de otro tipo: no cuenta.
-        assert!(parse_codex_line(tc(NOW, "premium", json!(null), json!(null)).as_bytes()).is_none());
+        assert!(
+            parse_codex_line(tc(NOW, "premium", json!(null), json!(null)).as_bytes()).is_none()
+        );
         let null = json!({"timestamp": iso(NOW), "type": "event_msg", "payload": {"type": "token_count", "rate_limits": null}}).to_string();
         assert!(parse_codex_line(null.as_bytes()).is_none());
         let other = json!({"timestamp": iso(NOW), "type": "response_item", "payload": {"type": "token_count", "rate_limits": {}}}).to_string();
@@ -328,16 +398,25 @@ mod tests {
         let p = dir.join(name);
         std::fs::write(&p, format!("{}\n{tail}", lines.join("\n"))).unwrap();
         let t = std::time::UNIX_EPOCH + std::time::Duration::from_millis(mtime_ms as u64);
-        File::options().write(true).open(&p).unwrap().set_modified(t).unwrap();
+        File::options()
+            .write(true)
+            .open(&p)
+            .unwrap()
+            .set_modified(t)
+            .unwrap();
         p
     }
 
     #[test]
     fn newest_event_per_limit_id_wins_also_from_hidden_threads() {
-        let dir = std::env::temp_dir().join("claunch-tests").join(format!("limites-codex-{}", std::process::id()));
+        let dir = std::env::temp_dir()
+            .join("claunch-tests")
+            .join(format!("limites-codex-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let filler = |n: usize| (0..n).map(|i| json!({"timestamp": iso(NOW), "type": "response_item", "payload": {"type": "message", "n": i}}).to_string());
+        let filler = |n: usize| {
+            (0..n).map(|i| json!({"timestamp": iso(NOW), "type": "response_item", "payload": {"type": "message", "n": i}}).to_string())
+        };
         // Subagente (hilo oculto), el más reciente: dos eventos (vale el último),
         // solo `primary` de 10080 y pasado de 100 %; detrás, más de un bloque de
         // lectura y una última línea a medio escribir, que no cuenta.
@@ -350,38 +429,100 @@ mod tests {
         .chain(filler(3000))
         .collect();
         let partial = tc(NOW, "codex", win(1.0, 10080, NOW + DAY), json!(null));
-        let b = write(&dir, "rollout-b.jsonl", &hidden, NOW - DAY + 1_000, &partial[..60]);
+        let b = write(
+            &dir,
+            "rollout-b.jsonl",
+            &hidden,
+            NOW - DAY + 1_000,
+            &partial[..60],
+        );
         // Otro hilo algo anterior con otra familia de límites.
-        let d = write(&dir, "rollout-d.jsonl", &[tc(NOW - DAY + 100, "codex_other", win(20.0, 300, NOW + DAY), json!(null))], NOW - DAY + 500, "");
+        let d = write(
+            &dir,
+            "rollout-d.jsonl",
+            &[tc(
+                NOW - DAY + 100,
+                "codex_other",
+                win(20.0, 300, NOW + DAY),
+                json!(null),
+            )],
+            NOW - DAY + 500,
+            "",
+        );
         // Hilos más viejos que el dato más viejo ya encontrado: no se leen.
-        let a = write(&dir, "rollout-a.jsonl", &[tc(NOW - 3 * DAY, "codex", win(40.0, 10080, NOW + DAY), json!(null))], NOW - 3 * DAY, "");
-        let c = write(&dir, "rollout-c.jsonl", &[tc(NOW - 9 * DAY, "premium", win(1.0, 300, NOW), json!(null))], NOW - 9 * DAY, "");
+        let a = write(
+            &dir,
+            "rollout-a.jsonl",
+            &[tc(
+                NOW - 3 * DAY,
+                "codex",
+                win(40.0, 10080, NOW + DAY),
+                json!(null),
+            )],
+            NOW - 3 * DAY,
+            "",
+        );
+        let c = write(
+            &dir,
+            "rollout-c.jsonl",
+            &[tc(
+                NOW - 9 * DAY,
+                "premium",
+                win(1.0, 300, NOW),
+                json!(null),
+            )],
+            NOW - 9 * DAY,
+            "",
+        );
         let mut sc = Scanner::default();
         let events = sc.codex_latest(&[a.clone(), b.clone(), c.clone(), d.clone()]);
-        assert_eq!(events.iter().map(|e| e.limit_id.as_str()).collect::<Vec<_>>(), ["codex", "codex_other"]);
-        assert_eq!((events[0].ts_ms, events[0].windows[0].used), (NOW - DAY, 112.0));
+        assert_eq!(
+            events
+                .iter()
+                .map(|e| e.limit_id.as_str())
+                .collect::<Vec<_>>(),
+            ["codex", "codex_other"]
+        );
+        assert_eq!(
+            (events[0].ts_ms, events[0].windows[0].used),
+            (NOW - DAY, 112.0)
+        );
         assert_eq!(events[1].windows[0].used, 20.0);
         assert!(sc.cache.contains_key(&b) && sc.cache.contains_key(&d));
         assert!(!sc.cache.contains_key(&a) && !sc.cache.contains_key(&c));
 
         let st = usage_from(&events, NOW);
-        let AgentState::Ready(u) = &st else { panic!("{st:?}") };
+        let AgentState::Ready(u) = &st else {
+            panic!("{st:?}")
+        };
         // La antigüedad es la del evento más nuevo de todos.
-        assert_eq!((u.plan.as_deref(), u.source, u.observed_ms), (Some("Plus"), Source::LocalLog, NOW - DAY + 100));
+        assert_eq!(
+            (u.plan.as_deref(), u.source, u.observed_ms),
+            (Some("Plus"), Source::LocalLog, NOW - DAY + 100)
+        );
         let labels: Vec<&str> = u.windows.iter().map(|w| w.label.as_str()).collect();
         assert_eq!(labels, ["codex_other · 5 h", "semana"]);
         // Sin recortar y con el límite alcanzado.
-        assert_eq!((u.windows[1].pct, u.windows[1].limited), (Some(112.0), true));
+        assert_eq!(
+            (u.windows[1].pct, u.windows[1].limited),
+            (Some(112.0), true)
+        );
 
         // Con los reinicios ya pasados: «sin datos», sin 0 % y con la fecha del dato.
         match usage_from(&events, NOW + 2 * DAY) {
-            AgentState::NoData { reason, last: Some(u) } => {
+            AgentState::NoData {
+                reason,
+                last: Some(u),
+            } => {
                 assert!(reason.contains("ya se reiniciaron"), "{reason}");
                 assert!(u.windows.iter().all(|w| w.pct.is_none()));
             }
             other => panic!("{other:?}"),
         }
-        assert!(matches!(usage_from(&[], NOW), AgentState::NoData { last: None, .. }));
+        assert!(matches!(
+            usage_from(&[], NOW),
+            AgentState::NoData { last: None, .. }
+        ));
         // Sin cambios en disco, la segunda pasada sale de la caché; un archivo que ya no está sale de ella.
         assert_eq!(sc.codex_latest(&[b.clone(), d]), events);
         sc.codex_latest(&[b]);
@@ -393,19 +534,40 @@ mod tests {
     /// de un subagente, que el índice no lista, también cuenta.
     #[test]
     fn the_scanner_also_reads_the_rollouts_of_hidden_threads() {
-        let home = std::env::temp_dir().join("claunch-tests").join(format!("limites-codex-home-{}", std::process::id()));
+        let home = std::env::temp_dir()
+            .join("claunch-tests")
+            .join(format!("limites-codex-home-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&home);
         let day = home.join("sessions").join("2026").join("11").join("22");
         std::fs::create_dir_all(&day).unwrap();
         let name = |id: &str| format!("rollout-2026-11-22T10-00-00-{id}.jsonl");
-        let meta = |ts: i64, source: serde_json::Value| json!({"timestamp": iso(ts), "type": "session_meta", "payload": {"source": source}}).to_string();
-        let (user_id, sub_id) = ("01900000-0000-7000-8000-0000000000a1", "01900000-0000-7000-8000-0000000000b2");
-        let user = [meta(NOW - 2 * DAY, json!("cli")), tc(NOW - 2 * DAY, "codex", win(10.0, 300, NOW + DAY), json!(null))];
+        let meta = |ts: i64, source: serde_json::Value| {
+            json!({"timestamp": iso(ts), "type": "session_meta", "payload": {"source": source}})
+                .to_string()
+        };
+        let (user_id, sub_id) = (
+            "01900000-0000-7000-8000-0000000000a1",
+            "01900000-0000-7000-8000-0000000000b2",
+        );
+        let user = [
+            meta(NOW - 2 * DAY, json!("cli")),
+            tc(
+                NOW - 2 * DAY,
+                "codex",
+                win(10.0, 300, NOW + DAY),
+                json!(null),
+            ),
+        ];
         write(&day, &name(user_id), &user, NOW - 2 * DAY, "");
-        let sub = [meta(NOW - DAY, json!({"subagent": "review"})), tc(NOW - DAY, "codex", win(55.0, 300, NOW + DAY), json!(null))];
+        let sub = [
+            meta(NOW - DAY, json!({"subagent": "review"})),
+            tc(NOW - DAY, "codex", win(55.0, 300, NOW + DAY), json!(null)),
+        ];
         write(&day, &name(sub_id), &sub, NOW - DAY, "");
         let st = Scanner::default().state(&home, NOW);
-        let AgentState::Ready(u) = &st else { panic!("{st:?}") };
+        let AgentState::Ready(u) = &st else {
+            panic!("{st:?}")
+        };
         assert_eq!((u.windows[0].pct, u.observed_ms), (Some(55.0), NOW - DAY));
         let _ = std::fs::remove_dir_all(&home);
     }

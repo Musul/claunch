@@ -92,7 +92,10 @@ struct Creds {
 
 impl std::fmt::Debug for Creds {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Creds").field("token", &"<oculto>").field("plan", &self.plan).finish()
+        f.debug_struct("Creds")
+            .field("token", &"<oculto>")
+            .field("plan", &self.plan)
+            .finish()
     }
 }
 
@@ -110,7 +113,8 @@ fn read_creds(claude_home: &Path, now_ms: i64) -> Result<Creds, String> {
 
 fn parse_creds(text: &str, now_ms: i64) -> Result<Creds, String> {
     // El error de serde puede citar el texto: se descarta para no filtrar nada.
-    let file: CredFile = serde_json::from_str(text).map_err(|_| ".credentials.json ilegible".to_string())?;
+    let file: CredFile =
+        serde_json::from_str(text).map_err(|_| ".credentials.json ilegible".to_string())?;
     let Some(o) = file.oauth else {
         return Err("Claude no usa suscripción (clave de API): no hay límites de plan".into());
     };
@@ -120,28 +124,48 @@ fn parse_creds(text: &str, now_ms: i64) -> Result<Creds, String> {
     if o.expires_at.is_some_and(|e| e <= now_ms) {
         return Err("sesión de Claude vencida: abre claude para renovarla".into());
     }
-    Ok(Creds { token: Token(token), plan: o.subscription_type })
+    Ok(Creds {
+        token: Token(token),
+        plan: o.subscription_type,
+    })
 }
 
 // ---------------------------------------------------------------- respuesta
 
 fn ts_ms(v: Option<&serde_json::Value>) -> Option<i64> {
-    v?.as_str()?.parse::<jiff::Timestamp>().ok().map(|t| t.as_millisecond())
+    v?.as_str()?
+        .parse::<jiff::Timestamp>()
+        .ok()
+        .map(|t| t.as_millisecond())
 }
 
 /// Formato nuevo: `limits: [{kind, group, percent, resets_at, scope, is_active}]`.
 fn from_limits(arr: &[serde_json::Value]) -> Vec<Limit> {
     arr.iter()
         .filter_map(|l| {
-            let pct = l.get("percent").or_else(|| l.get("utilization"))?.as_f64()?;
+            let pct = l
+                .get("percent")
+                .or_else(|| l.get("utilization"))?
+                .as_f64()?;
             let kind = l.get("kind").and_then(|k| k.as_str()).unwrap_or("");
             let group = l.get("group").and_then(|k| k.as_str()).unwrap_or("");
             let scope = l.get("scope").filter(|s| !s.is_null());
             let model = scope
-                .and_then(|s| s.pointer("/model/display_name").or_else(|| s.pointer("/model/id")))
+                .and_then(|s| {
+                    s.pointer("/model/display_name")
+                        .or_else(|| s.pointer("/model/id"))
+                })
                 .and_then(|m| m.as_str())
-                .or_else(|| scope.and_then(|s| s.pointer("/surface")).and_then(|m| m.as_str()));
-            let (label, short, rank) = if kind.contains("five_hour") || kind.contains("session") || group == "session" || group == "five_hour" {
+                .or_else(|| {
+                    scope
+                        .and_then(|s| s.pointer("/surface"))
+                        .and_then(|m| m.as_str())
+                });
+            let (label, short, rank) = if kind.contains("five_hour")
+                || kind.contains("session")
+                || group == "session"
+                || group == "five_hour"
+            {
                 ("sesión (5 h)".to_string(), "5 h".to_string(), 0)
             } else if group == "weekly" || kind.starts_with("weekly") {
                 match model {
@@ -178,26 +202,52 @@ fn from_windows(obj: &serde_json::Map<String, serde_json::Value>) -> Vec<Limit> 
                     (format!("semana · {m}"), format!("semana {m}"), 2)
                 }
             };
-            Some(Limit { label, short, pct: pct.clamp(0.0, 100.0), resets_ms: ts_ms(v.get("resets_at")), active: true, rank })
+            Some(Limit {
+                label,
+                short,
+                pct: pct.clamp(0.0, 100.0),
+                resets_ms: ts_ms(v.get("resets_at")),
+                active: true,
+                rank,
+            })
         })
         .collect()
 }
 
 pub fn parse_usage(body: &str, plan: Option<String>, now_ms: i64) -> Result<Usage, String> {
-    let v: serde_json::Value = serde_json::from_str(body).map_err(|e| format!("respuesta no es JSON: {e}"))?;
-    let obj = v.as_object().ok_or("respuesta inesperada (no es un objeto)")?;
-    let mut limits = obj.get("limits").and_then(|l| l.as_array()).map(|a| from_limits(a)).unwrap_or_default();
+    let v: serde_json::Value =
+        serde_json::from_str(body).map_err(|e| format!("respuesta no es JSON: {e}"))?;
+    let obj = v
+        .as_object()
+        .ok_or("respuesta inesperada (no es un objeto)")?;
+    let mut limits = obj
+        .get("limits")
+        .and_then(|l| l.as_array())
+        .map(|a| from_limits(a))
+        .unwrap_or_default();
     // Completa con el formato anterior lo que `limits` no traiga (p. ej. la ventana de 5 h).
     for old in from_windows(obj) {
-        if !limits.iter().any(|l| l.rank == old.rank && (old.rank < 2 || l.label == old.label)) {
+        if !limits
+            .iter()
+            .any(|l| l.rank == old.rank && (old.rank < 2 || l.label == old.label))
+        {
             limits.push(old);
         }
     }
     if limits.is_empty() {
         return Err("la respuesta no trae límites (¿cambió el formato?)".into());
     }
-    limits.sort_by(|a, b| b.active.cmp(&a.active).then(a.rank.cmp(&b.rank)).then(b.pct.total_cmp(&a.pct)));
-    Ok(Usage { limits, plan, fetched_ms: now_ms })
+    limits.sort_by(|a, b| {
+        b.active
+            .cmp(&a.active)
+            .then(a.rank.cmp(&b.rank))
+            .then(b.pct.total_cmp(&a.pct))
+    });
+    Ok(Usage {
+        limits,
+        plan,
+        fetched_ms: now_ms,
+    })
 }
 
 // ---------------------------------------------------------------- consulta
@@ -230,11 +280,16 @@ fn cache_path() -> PathBuf {
 }
 
 fn load_cache() -> Cache {
-    std::fs::read(cache_path()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+    std::fs::read(cache_path())
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default()
 }
 
 fn save_cache(c: &Cache) {
-    let r = serde_json::to_vec(c).map_err(anyhow::Error::from).and_then(|b| crate::util::write_atomic(&cache_path(), &b));
+    let r = serde_json::to_vec(c)
+        .map_err(anyhow::Error::from)
+        .and_then(|b| crate::util::write_atomic(&cache_path(), &b));
     if let Err(e) = r {
         crate::warn_log!("uso del plan: no se pudo guardar la caché: {e}");
     }
@@ -243,7 +298,10 @@ fn save_cache(c: &Cache) {
 pub(super) enum Outcome {
     Fresh(Usage),
     /// `last`: último dato bueno, si lo hubo (se sigue mostrando atenuado).
-    Failed { reason: String, last: Option<Usage> },
+    Failed {
+        reason: String,
+        last: Option<Usage>,
+    },
 }
 
 /// Una lectura: de la caché si tiene menos de un minuto o hay una espera
@@ -251,33 +309,68 @@ pub(super) enum Outcome {
 pub(super) fn poll(agent: &ureq::Agent, claude_home: &Path) -> (Outcome, Duration) {
     let now = crate::util::now_ms();
     let mut cache = load_cache();
-    let cached = (!cache.body.is_empty()).then(|| parse_usage(&cache.body, cache.plan.clone(), cache.fetched_ms).ok()).flatten();
+    let cached = (!cache.body.is_empty())
+        .then(|| parse_usage(&cache.body, cache.plan.clone(), cache.fetched_ms).ok())
+        .flatten();
     let every_ms = EVERY.as_millis() as i64;
     let age = now - cache.fetched_ms;
     if let Some(u) = &cached
         && (0..every_ms - 2_000).contains(&age)
     {
-        return (Outcome::Fresh(u.clone()), Duration::from_millis((every_ms - age) as u64));
+        return (
+            Outcome::Fresh(u.clone()),
+            Duration::from_millis((every_ms - age) as u64),
+        );
     }
     if cache.blocked_until_ms > now {
         let wait = Duration::from_millis((cache.blocked_until_ms - now) as u64).min(EVERY);
-        return (Outcome::Failed { reason: cache.reason.clone(), last: cached }, wait);
+        return (
+            Outcome::Failed {
+                reason: cache.reason.clone(),
+                last: cached,
+            },
+            wait,
+        );
     }
     match fetch_body(agent, claude_home) {
         Ok((body, plan, t)) => match parse_usage(&body, plan.clone(), t) {
             Ok(u) => {
-                save_cache(&Cache { fetched_ms: t, body, plan, blocked_until_ms: 0, reason: String::new() });
+                save_cache(&Cache {
+                    fetched_ms: t,
+                    body,
+                    plan,
+                    blocked_until_ms: 0,
+                    reason: String::new(),
+                });
                 (Outcome::Fresh(u), EVERY)
             }
-            Err(reason) => (Outcome::Failed { reason, last: cached }, EVERY * 2),
+            Err(reason) => (
+                Outcome::Failed {
+                    reason,
+                    last: cached,
+                },
+                EVERY * 2,
+            ),
         },
         Err(Fail::RateLimited(reason, wait)) => {
             cache.blocked_until_ms = now + wait.as_millis() as i64;
             cache.reason = reason.clone();
             save_cache(&cache);
-            (Outcome::Failed { reason, last: cached }, wait.min(EVERY))
+            (
+                Outcome::Failed {
+                    reason,
+                    last: cached,
+                },
+                wait.min(EVERY),
+            )
         }
-        Err(Fail::Retry(reason, wait)) => (Outcome::Failed { reason, last: cached }, wait),
+        Err(Fail::Retry(reason, wait)) => (
+            Outcome::Failed {
+                reason,
+                last: cached,
+            },
+            wait,
+        ),
     }
 }
 
@@ -288,13 +381,20 @@ pub(super) fn agent() -> ureq::Agent {
         .http_status_as_error(false)
         .user_agent(concat!("claunch/", env!("CARGO_PKG_VERSION")))
         // Almacén de certificados del sistema: funciona tras proxies corporativos.
-        .tls_config(TlsConfig::builder().root_certs(RootCerts::PlatformVerifier).build())
+        .tls_config(
+            TlsConfig::builder()
+                .root_certs(RootCerts::PlatformVerifier)
+                .build(),
+        )
         .build()
         .into()
 }
 
 /// Cuerpo JSON de la respuesta (no contiene secretos), plan y hora de la consulta.
-fn fetch_body(agent: &ureq::Agent, claude_home: &Path) -> Result<(String, Option<String>, i64), Fail> {
+fn fetch_body(
+    agent: &ureq::Agent,
+    claude_home: &Path,
+) -> Result<(String, Option<String>, i64), Fail> {
     let now = crate::util::now_ms();
     let creds = read_creds(claude_home, now).map_err(|r| Fail::Retry(r, EVERY))?;
     let auth = format!("Bearer {}", creds.token.0);
@@ -307,12 +407,22 @@ fn fetch_body(agent: &ureq::Agent, claude_home: &Path) -> Result<(String, Option
     drop(auth);
     let mut resp = match resp {
         Ok(r) => r,
-        Err(e) => return Err(Fail::Retry(format!("sin conexión con api.anthropic.com ({})", short_err(&e)), EVERY)),
+        Err(e) => {
+            return Err(Fail::Retry(
+                format!("sin conexión con api.anthropic.com ({})", short_err(&e)),
+                EVERY,
+            ));
+        }
     };
     let status = resp.status().as_u16();
     match status {
         200 => {}
-        401 | 403 => return Err(Fail::Retry("sesión de Claude vencida o sin permiso: abre claude para renovarla".into(), EVERY * 2)),
+        401 | 403 => {
+            return Err(Fail::Retry(
+                "sesión de Claude vencida o sin permiso: abre claude para renovarla".into(),
+                EVERY * 2,
+            ));
+        }
         429 => {
             let wait = resp
                 .headers()
@@ -322,9 +432,20 @@ fn fetch_body(agent: &ureq::Agent, claude_home: &Path) -> Result<(String, Option
                 .map(Duration::from_secs)
                 .unwrap_or(EVERY * 5)
                 .clamp(EVERY, MAX_BACKOFF);
-            return Err(Fail::RateLimited(format!("límite de consultas: reintento en {} min", wait.as_secs().div_ceil(60)), wait));
+            return Err(Fail::RateLimited(
+                format!(
+                    "límite de consultas: reintento en {} min",
+                    wait.as_secs().div_ceil(60)
+                ),
+                wait,
+            ));
         }
-        s => return Err(Fail::Retry(format!("api.anthropic.com respondió {s}"), EVERY * 2)),
+        s => {
+            return Err(Fail::Retry(
+                format!("api.anthropic.com respondió {s}"),
+                EVERY * 2,
+            ));
+        }
     }
     let body = resp
         .body_mut()
@@ -380,7 +501,12 @@ mod tests {
         assert_eq!(u.limits[1].label, "semana · Fable");
         assert!(!u.limits[1].active);
         // En la cabecera cuentan las activas (`limits::headline`).
-        let head: Vec<&str> = u.limits.iter().filter(|l| l.active).map(|l| l.short.as_str()).collect();
+        let head: Vec<&str> = u
+            .limits
+            .iter()
+            .filter(|l| l.active)
+            .map(|l| l.short.as_str())
+            .collect();
         assert_eq!(head, ["semana"]);
     }
 
@@ -392,11 +518,16 @@ mod tests {
 
     #[test]
     fn creds_rules() {
-        let ok = r#"{"claudeAiOauth":{"accessToken":"t","expiresAt":2000,"subscriptionType":"pro"}}"#;
+        let ok =
+            r#"{"claudeAiOauth":{"accessToken":"t","expiresAt":2000,"subscriptionType":"pro"}}"#;
         let c = parse_creds(ok, 1000).unwrap();
         assert_eq!(c.plan.as_deref(), Some("pro"));
         assert!(parse_creds(ok, 3000).unwrap_err().contains("vencida"));
-        assert!(parse_creds(r#"{"other":1}"#, 0).unwrap_err().contains("suscripción"));
+        assert!(
+            parse_creds(r#"{"other":1}"#, 0)
+                .unwrap_err()
+                .contains("suscripción")
+        );
         // El error de JSON no cita el contenido del archivo.
         let e = parse_creds(r#"{"claudeAiOauth": SECRETO"#, 0).unwrap_err();
         assert!(!e.contains("SECRETO"));
