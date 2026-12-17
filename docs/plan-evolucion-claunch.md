@@ -772,19 +772,20 @@ fallback PTY no se contabiliza como chat estructurado terminado.
 
 | Entrega | Estado actual | Evidencia |
 |---|---|---|
-| Panel comparativo de límites | Implementado; la tabla contiene las cuotas y el detalle inferior ya no repite sus ventanas. Suite local y renderizado de TUI: 340 pruebas pasan en Linux; falta validación en Mac. | `src/ui/limits_view.rs`; `docs/limites.md`. |
-| CLI de sesiones y sets en JSON | Implementado como consulta de solo lectura; falta compilación y validar el contrato con consumidores reales. | `claunch sessions --json`, `claunch sets --json` en `src/main.rs` y `src/ui/mod.rs`. |
-| MCP local de consulta | Implementado con transporte stdio y herramientas de lectura; no permite abrir ni cambiar sets. Falta compilación e interoperabilidad real. | `claunch mcp serve --stdio` en `src/mcp.rs`. |
+| Panel comparativo de límites | Implementado; tabla por arnés para ventanas de 5 horas, semanal y mensual cuando la fuente las soporta, más detalle sin repetir las mismas ventanas. | `src/ui/limits_view.rs`; `docs/limites.md`. |
+| CLI de sesiones y sets en JSON | Implementado para consultar inventario desde scripts y agentes. | `claunch sessions --json`, `claunch sets --json` en `src/main.rs`. |
+| Estimación de contexto al editar sets | Implementada por miembro y acumulada: instrucciones `CLAUDE.md`/equivalentes, metadatos de skills, contenido de skills bajo demanda y servidores MCP configurados. Es una aproximación local; no inicia servidores ni suma prompt base, historial o código. | `src/data/context_estimate.rs`, editor de sets en `src/ui/app.rs` y `src/ui/draw.rs`. |
+| MCP stdio de consulta y coordinación | Implementado. La identidad temporal emitida al abrir un set restringe las acciones al miembro y set; permite tareas, mensajes, consultas entre sets y delegaciones condicionadas a autorización explícita. Las propuestas de contratos requieren aprobación humana. | `src/mcp.rs`, `src/coordination.rs`, `docs/mcp.md`, `skills/claunch-coordination/SKILL.md`. |
+| Sets multi-repo y ramas aisladas | Implementado en configuración y editor: cada entrada puede fijar una rama local; al abrir se prepara/reutiliza su worktree. Las conversaciones existentes conservan la rama observada. | `src/config.rs`, `src/git.rs`, `src/launch.rs`, editor de sets y `README.md`. |
 | Inventario inicial de procesos | El marcador de cada sesión guarda PID, PPID, nombre e identidad estable de procesos observados bajo el arnés; al desaparecer se marca finalizado y al salir del árbol pero seguir vivo, separado. Incluye el nombre del set. No recoge argv ni salida del proceso. | `src/data/live.rs`, `src/data/mod.rs`, `src/launch.rs`; vista de mapa y `sessions --json`. |
-| Chat, supervisor, MCP de control, aprobaciones, continuidad, recuperación y traducción | Pendiente. | Fases F1–F7 y puertas de salida de este plan. |
+| Chat central, supervisor persistente, ejecución durable, derivación automática por umbral, recuperación tras caída y política/traducción de idioma | Pendiente; son los siguientes frentes del programa. La coordinación MCP actual no sustituye el chat central ni la supervisión durable descrita en este plan. | F1–F3, F5–F7 y sus criterios de aceptación. |
 
-El CLI de lectura facilita la integración posterior de agentes. No se considera
-un servidor MCP ni autoriza a abrir o modificar sets.
-
-F0-U puede entregarse antes del chat y de la derivación automática. Reutilizará
-`src/ui/limits_view.rs` y `src/data/limits/`, manteniendo el contrato actual de
-lectura. Cuando se implemente F5, el panel se conectará a sus umbrales sin duplicar
-las reglas de selección de ventana ni las fuentes de cuota.
+F0-U y las primeras entregas de F4 ya están disponibles antes del chat central:
+el panel de uso conserva fuentes independientes por arnés, la estimación de
+contexto es informativa y no instala ni ejecuta skills/MCP, y las acciones de
+coordinación se limitan al set activo. F1–F3 y F5–F7 siguen siendo necesarios
+para ofrecer chat integrado, ejecución supervisada, derivación automática,
+recuperación integral y traducción.
 
 ### 11.1 Organización de código candidata
 
