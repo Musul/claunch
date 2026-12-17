@@ -21,15 +21,23 @@ Pi no está habilitado para coordinación automática.
 | `sessions_list` | `harness`, `repo`, `limit` opcionales | Sesiones indexadas, repo, rama y estado; incluye el inventario observado de procesos y el set de origen; omite prompts y argumentos (`sessions --json`). |
 | `sets_list` | Ninguno | Sets configurados y entradas sin abrirlos (`sets --json`). |
 | `usage_get` | `refresh_antigravity` opcional | Límites y consumo (`usage --json`). Si se activa, pregunta explícitamente a Antigravity y puede tardar. |
-| `coordination_context` | Ninguno | Identidad acotada, miembros, tareas e instrucciones del set actual. |
+| `coordination_context` | Ninguno | Identidad acotada, miembro y sesión vinculada (si se conoce), rol, repo, tareas e instrucciones del set actual. |
 | `coordination_skills_list`, `coordination_skill_read` | `skill_id` devuelto por la lista | Descubre y lee skills disponibles en los directorios locales del usuario y del repo para el arnés autenticado (por ejemplo, contexto de `mac-build`). El contenido se devuelve como referencia; no se instala ni ejecuta. |
-| `coordination_set_propose` | Nombre, miembros `{repo, harness, branch?, title?}`, clave idempotente | Solo el principal propone un set nuevo. No cambia la configuración hasta la aprobación humana con `claunch coordination approve <id>`; el primer miembro será principal al abrirlo. |
+| `coordination_set_propose` | Nombre, miembros `{repo, harness, branch?, title?}`, clave idempotente | Solo el principal propone un set nuevo. No cambia la configuración hasta la aprobación humana con `claunch coordination approve <id>`; al abrirlo, la primera conversación reanudada queda como principal; si todas son nuevas, lo será la primera. |
 | `coordination_proposals_list` | Ninguno | Lee propuestas y decisiones de la ejecución del set actual. |
 | `coordination_message_send`, `coordination_task_create` | Miembro destinatario o responsable, texto, clave idempotente | Guarda y entrega el trabajo como sub sesión del arnés destino; si está ocupado, lo deja en cola. |
 | `coordination_sets_list`, `coordination_cross_set_send` | `target_run_id`, pregunta y clave idempotente | Dirige una consulta al principal de otro set y activa una sub sesión cuando queda libre. |
 | `coordination_cross_set_inbox`, `coordination_cross_set_reply` | `request_id` y respuesta | Lee y responde consultas entre sets; la respuesta también activa o encola una sub sesión del solicitante. |
 | `coordination_branches_list`, `coordination_delegate` | Miembro repo, rama elegida, arnés, instrucción autorizante y tarea | Abre una sub sesión vinculada al solicitante. El arnés destino debe ser Claude Code, Codex, OpenCode o Antigravity. |
 | `coordination_turn_finished` | Ninguno | Marca el fin del turno y despacha lo que esperaba en la cola. |
+
+Al abrir un set, claunch crea una identidad independiente y se la entrega a
+cada agente, también al reanudar una conversación existente. Si hay una
+conversación reanudada o bifurcada, la primera de ellas según el orden del set
+es principal; si todas son nuevas, la primera sesión nueva es principal. El
+contexto MCP muestra el ID de conversación cuando el arnés lo conoce. Para
+continuar una conversación previa, configura la entrada del set con esa sesión
+o con «última»; una entrada «nueva» crea una conversación vacía por diseño.
 
 Las respuestas contienen un bloque de texto con el JSON versionado del CLI. Las
 sesiones se limitan a 500 resultados por llamada. Para una búsqueda más acotada,

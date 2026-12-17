@@ -3115,6 +3115,13 @@ impl App {
             return;
         }
         let coordination_run = if matches!(req.placement, Placement::Set(..)) {
+            // Una conversación elegida para continuar debe coordinar el set;
+            // si todas son nuevas, el primer miembro creado queda de principal.
+            let lead_index = req
+                .items
+                .iter()
+                .position(|planned| matches!(&planned.mode, Mode::Resume(_) | Mode::Fork(_)))
+                .unwrap_or(0);
             let members: Vec<_> = items
                 .iter()
                 .enumerate()
@@ -3122,7 +3129,8 @@ impl App {
                     name: item.title.clone(),
                     harness: item.harness,
                     repo: item.cwd.clone(),
-                    lead: i == 0,
+                    session_id: item.session_id.clone(),
+                    lead: i == lead_index,
                 })
                 .collect();
             match crate::coordination::Store::start_run(&req.label, &members) {

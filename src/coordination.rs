@@ -30,6 +30,7 @@ pub struct MemberInput {
     pub name: String,
     pub harness: Harness,
     pub repo: PathBuf,
+    pub session_id: Option<String>,
     pub lead: bool,
 }
 
@@ -46,6 +47,7 @@ struct Member {
     name: String,
     harness: String,
     repo: String,
+    session_id: Option<String>,
     role: String,
 }
 
@@ -108,6 +110,7 @@ impl Store {
                 name TEXT NOT NULL,
                 harness TEXT NOT NULL,
                 repo TEXT NOT NULL,
+                session_id TEXT,
                 role TEXT NOT NULL,
                 ordinal INTEGER NOT NULL,
                 UNIQUE(run_id, ordinal)
@@ -201,6 +204,14 @@ impl Store {
                 [],
             )?;
         }
+        let has_session_id: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('set_member') WHERE name='session_id')",
+            [],
+            |r| r.get(0),
+        )?;
+        if !has_session_id {
+            conn.execute("ALTER TABLE set_member ADD COLUMN session_id TEXT", [])?;
+        }
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -225,8 +236,8 @@ impl Store {
             let member_id = uuid::Uuid::new_v4().to_string();
             let token = uuid::Uuid::new_v4().to_string();
             tx.execute(
-                "INSERT INTO set_member(id,run_id,token,name,harness,repo,role,ordinal)
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+                "INSERT INTO set_member(id,run_id,token,name,harness,repo,session_id,role,ordinal)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
                 params![
                     member_id,
                     run_id,
@@ -234,6 +245,7 @@ impl Store {
                     input.name,
                     input.harness.id(),
                     input.repo.to_string_lossy(),
+                    input.session_id,
                     if input.lead { "lead" } else { "member" },
                     ordinal as i64
                 ],
@@ -270,7 +282,7 @@ impl Store {
     fn member(&self, token: &str) -> anyhow::Result<Member> {
         self.conn
             .query_row(
-                "SELECT run_id,id,name,harness,repo,role FROM set_member WHERE token=?1",
+                "SELECT run_id,id,name,harness,repo,session_id,role FROM set_member WHERE token=?1",
                 [token],
                 |r| {
                     Ok(Member {
@@ -279,7 +291,8 @@ impl Store {
                         name: r.get(2)?,
                         harness: r.get(3)?,
                         repo: r.get(4)?,
-                        role: r.get(5)?,
+                        session_id: r.get(5)?,
+                        role: r.get(6)?,
                     })
                 },
             )
@@ -602,7 +615,7 @@ impl Store {
             "run_id": member.run_id,
             "member_id": member.id,
             "parent_member_id": parent,
-            "member": {"name":member.name,"harness":member.harness,"repo":member.repo,"role":member.role},
+            "member": {"name":member.name,"harness":member.harness,"repo":member.repo,"session_id":member.session_id,"role":member.role},
             "members": members,
             "tasks": tasks,
             "instructions": "Coordina con los miembros de este set. Para consultar otro set, lista coordination_sets_list y envía una pregunta concreta con coordination_cross_set_send; claunch abre una sub sesión del arnés destino cuando está libre y la pone en cola mientras trabaja. Al terminar tu turno llama coordination_turn_finished para liberar la cola. Para delegar implementación, lista ramas con coordination_branches_list y usa coordination_delegate solo cuando el usuario haya pedido explícitamente que uses ese arnés. Comparte solo el contexto escrito para coordinación, nunca historiales privados."
@@ -663,7 +676,7 @@ impl Store {
     fn member_by_id(&self, run_id: &str, id: &str) -> anyhow::Result<Member> {
         self.conn
             .query_row(
-                "SELECT run_id,id,name,harness,repo,role FROM set_member WHERE run_id=?1 AND id=?2",
+                "SELECT run_id,id,name,harness,repo,session_id,role FROM set_member WHERE run_id=?1 AND id=?2",
                 params![run_id, id],
                 |r| {
                     Ok(Member {
@@ -672,7 +685,8 @@ impl Store {
                         name: r.get(2)?,
                         harness: r.get(3)?,
                         repo: r.get(4)?,
-                        role: r.get(5)?,
+                        session_id: r.get(5)?,
+                        role: r.get(6)?,
                     })
                 },
             )
@@ -734,10 +748,10 @@ impl Store {
 
     fn members(&self, member: &Member) -> anyhow::Result<Vec<Value>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id,name,harness,repo,role FROM set_member WHERE run_id=?1 ORDER BY ordinal",
+            "SELECT id,name,harness,repo,session_id,role FROM set_member WHERE run_id=?1 ORDER BY ordinal",
         )?;
         let rows = stmt.query_map([&member.run_id], |r| {
-            Ok(json!({"member_id":r.get::<_,String>(0)?,"name":r.get::<_,String>(1)?,"harness":r.get::<_,String>(2)?,"repo":r.get::<_,String>(3)?,"role":r.get::<_,String>(4)?}))
+            Ok(json!({"member_id":r.get::<_,String>(0)?,"name":r.get::<_,String>(1)?,"harness":r.get::<_,String>(2)?,"repo":r.get::<_,String>(3)?,"session_id":r.get::<_,Option<String>>(4)?,"role":r.get::<_,String>(5)?}))
         })?;
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
     }
