@@ -82,6 +82,8 @@ fn main() -> ExitCode {
         Some("sets") => report(ui::sets(rest)),
         Some("mcp") => mcp::cli(rest),
         Some("supervisor") => runtime::cli(rest),
+        #[cfg(unix)]
+        Some("__capture-pty") => runtime::pty::cli(rest),
         Some("integrations") => integrations::cli(rest),
         Some("coordination") => coordination::cli(rest),
         Some("usage") => data::limits::cli(rest),

@@ -97,14 +97,15 @@ pub fn publish_runtime_event(event: &ProcessEvent) -> anyhow::Result<bool> {
     }
     let payload = serde_json::to_string(event)?;
     let inserted = store.conn.execute(
-        "INSERT OR IGNORE INTO runtime_event(event_key,run_id,member_id,kind,payload,occurred_ms,observed_ms)
-         VALUES (?1,?2,?3,?4,?5,?6,?7)",
+        "INSERT OR IGNORE INTO runtime_event(event_key,run_id,member_id,kind,payload,output_log_id,occurred_ms,observed_ms)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
         params![
             event.event_id,
             run_id,
             member_id,
             event.kind,
             payload,
+            event.output_log_id,
             event.occurred_ms,
             event.observed_ms
         ],
@@ -196,6 +197,7 @@ impl Store {
                 member_id TEXT NOT NULL REFERENCES set_member(id) ON DELETE CASCADE,
                 kind TEXT NOT NULL,
                 payload TEXT NOT NULL,
+                output_log_id TEXT,
                 occurred_ms INTEGER NOT NULL,
                 observed_ms INTEGER NOT NULL
             );
@@ -240,6 +242,17 @@ impl Store {
             CREATE INDEX IF NOT EXISTS message_cursor ON message(run_id, id);
             CREATE INDEX IF NOT EXISTS task_member ON task(run_id, assignee_id, status);",
         )?;
+        let has_output_log: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('runtime_event') WHERE name='output_log_id')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !has_output_log {
+            conn.execute(
+                "ALTER TABLE runtime_event ADD COLUMN output_log_id TEXT",
+                [],
+            )?;
+        }
         let has_kind: bool = conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM pragma_table_info('proposal') WHERE name='kind')",
             [],
@@ -361,6 +374,7 @@ impl Store {
             "coordination_skill_read" => self.skill_read(&member, args),
             "coordination_messages_read" => self.messages_read(&member, args),
             "coordination_runtime_events_read" => self.runtime_events_read(&member, args),
+            "coordination_execution_log_read" => self.execution_log_read(&member, args),
             "coordination_message_send" => self.message_send(&member, args),
             "coordination_tasks_list" => self.tasks_list(&member),
             "coordination_task_create" => self.task_create(&member, args),
@@ -867,6 +881,40 @@ impl Store {
             .and_then(|value| value.get("id").and_then(Value::as_i64))
             .unwrap_or(after);
         Ok(json!({"events":events,"next_after_id":next}))
+    }
+
+    fn execution_log_read(&self, member: &Member, args: &Value) -> anyhow::Result<Value> {
+        let log_id = required_text(args, "log_id", 64)?;
+        let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(0);
+        let limit = args
+            .get("limit")
+            .and_then(Value::as_u64)
+            .unwrap_or(16 * 1024)
+            .clamp(1, 32 * 1024) as usize;
+        let allowed: bool = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM runtime_event WHERE run_id=?1 AND member_id=?2 AND output_log_id=?3)",
+            params![member.run_id, member.id, log_id],
+            |row| row.get(0),
+        )?;
+        if !allowed {
+            bail!("el log no pertenece a una ejecución de este miembro");
+        }
+        #[cfg(unix)]
+        {
+            let (content, next_offset, eof, total_bytes) =
+                crate::runtime::pty::read_log(&log_id, offset, limit)?;
+            return Ok(json!({
+                "log_id":log_id,
+                "offset":offset,
+                "next_offset":next_offset,
+                "eof":eof,
+                "total_bytes":total_bytes,
+                "capped":total_bytes >= crate::runtime::pty::MAX_LOG_BYTES,
+                "content":content
+            }));
+        }
+        #[cfg(not(unix))]
+        bail!("los logs de PTY aún no están disponibles en esta plataforma")
     }
 
     fn message_send(&mut self, member: &Member, args: &Value) -> anyhow::Result<Value> {

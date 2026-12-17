@@ -691,6 +691,7 @@ fn refresh_process_inventory(
             set_name: marker.set_name.clone(),
             coordination_run_id: marker.coordination_run_id.clone(),
             coordination_member_id: marker.coordination_member_id.clone(),
+            output_log_id: marker.output_log_id.clone(),
         });
         item.parent_pid = proc.ppid;
         item.name.clone_from(&proc.name);

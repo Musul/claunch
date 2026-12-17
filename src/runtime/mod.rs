@@ -2,6 +2,8 @@
 
 #[cfg(unix)]
 mod ipc;
+#[cfg(unix)]
+pub(crate) mod pty;
 #[cfg(not(unix))]
 mod ipc {
     pub fn serve() -> anyhow::Result<()> {

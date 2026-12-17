@@ -772,6 +772,7 @@ fallback PTY no se contabiliza como chat estructurado terminado.
 
 | Entrega | Estado actual | Evidencia |
 |---|---|---|
+| Captura PTY de salida de sesiones administradas | Parcialmente implementada en Unix interactivo: retransmite entrada/salida y resize; registra la salida del arnés hasta 8 MiB, con permisos 0600 y limpieza tras 30 días. El MCP permite lectura en fragmentos solo al miembro vinculado al evento. Falta verificación interactiva en plataformas Unix, visor central en la TUI y captura estructurada separada de cada llamada de herramienta; en sesiones sin TTY no se activa. | `src/runtime/pty.rs`, `src/launch.rs`, `src/coordination.rs`, `src/mcp.rs`, `docs/supervisor.md`, `docs/mcp.md`. |
 | Panel comparativo de límites | Implementado; tabla por arnés para ventanas de 5 horas, semanal y mensual cuando la fuente las soporta, más detalle sin repetir las mismas ventanas. | `src/ui/limits_view.rs`; `docs/limites.md`. |
 | CLI de sesiones y sets en JSON | Implementado para consultar inventario desde scripts y agentes. | `claunch sessions --json`, `claunch sets --json` en `src/main.rs`. |
 | Estimación de contexto al editar sets | Implementada por miembro y acumulada: instrucciones `CLAUDE.md`/equivalentes, metadatos de skills, contenido de skills bajo demanda y servidores MCP configurados. Es una aproximación local; no inicia servidores ni suma prompt base, historial o código. | `src/data/context_estimate.rs`, editor de sets en `src/ui/app.rs` y `src/ui/draw.rs`. |

@@ -80,6 +80,9 @@ pub struct TrackedProcess {
     pub coordination_run_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub coordination_member_id: Option<String>,
+    /// Identificador del log PTY de la salida completa (hasta el límite local).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_log_id: Option<String>,
 }
 
 impl LiveSession {
@@ -205,6 +208,9 @@ pub struct Marker {
     pub coordination_run_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub coordination_member_id: Option<String>,
+    /// Identificador del log PTY de la salida (hasta el límite local).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_log_id: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub processes: Vec<TrackedProcess>,
     #[serde(rename = "startedAt", default)]
@@ -241,6 +247,7 @@ pub fn publish(
     spec: &crate::launch::RunSpec,
     pid: u32,
     started_ms: i64,
+    output_log_id: Option<&str>,
 ) -> Option<PathBuf> {
     let cwd = spec.cwd.to_string_lossy().into_owned();
     let cwd_real = std::fs::canonicalize(&spec.cwd)
@@ -265,6 +272,7 @@ pub fn publish(
         set_name: spec.set_name.clone(),
         coordination_run_id: spec.coordination.as_ref().map(|i| i.run_id.clone()),
         coordination_member_id: spec.coordination.as_ref().map(|i| i.member_id.clone()),
+        output_log_id: output_log_id.map(str::to_string),
     });
     let marker = Marker {
         harness: spec.harness,
@@ -278,12 +286,18 @@ pub fn publish(
         set_name: spec.set_name.clone(),
         coordination_run_id: spec.coordination.as_ref().map(|i| i.run_id.clone()),
         coordination_member_id: spec.coordination.as_ref().map(|i| i.member_id.clone()),
+        output_log_id: output_log_id.map(str::to_string),
         processes: root_process.into_iter().collect(),
         started_ms,
     };
     let path = dir.join(format!("{pid}.json"));
     match write_marker(&path, &marker) {
-        Ok(()) => Some(path),
+        Ok(()) => {
+            if let Err(err) = crate::data::process_history::archive(&marker) {
+                crate::warn_log!("live: no se pudo archivar el inicio de sesión: {err:#}");
+            }
+            Some(path)
+        }
         Err(e) => {
             crate::warn_log!(
                 "run: no se pudo publicar la sesión abierta en {}: {e}",
@@ -781,7 +795,7 @@ mod tests {
             session_id: Some("abc".into()),
         };
         let me = std::process::id();
-        let path = publish(&dir, &spec, me, 1_234).expect("aviso escrito");
+        let path = publish(&dir, &spec, me, 1_234, None).expect("aviso escrito");
         assert_eq!(path, dir.join(format!("{me}.json")));
         let m: Marker = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         assert_eq!(

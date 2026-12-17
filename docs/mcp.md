@@ -23,6 +23,7 @@ Pi no está habilitado para coordinación automática.
 | `usage_get` | `refresh_antigravity` opcional | Límites y consumo (`usage --json`). Si se activa, pregunta explícitamente a Antigravity y puede tardar. |
 | `coordination_context` | Ninguno | Identidad acotada, miembro y sesión vinculada (si se conoce), rol, repo, tareas e instrucciones del set actual. |
 | `coordination_runtime_events_read` | `after_id`, `limit` opcionales | Eventos durables de procesos locales vinculados a este miembro: inicio/fin, exit code disponible, separación y recuperación. El cursor permite releer sin duplicar; argv y salida no se incluyen. |
+| `coordination_execution_log_read` | `log_id`, `offset`, `limit` opcionales | Fragmento de hasta 32 KiB del log PTY asociado a un evento del miembro. El acceso se valida contra run/miembro; la salida del arnés puede contener información sensible. |
 | `coordination_skills_list`, `coordination_skill_read` | `skill_id` devuelto por la lista | Descubre y lee skills disponibles en los directorios locales del usuario y del repo para el arnés autenticado (por ejemplo, contexto de `mac-build`). El contenido se devuelve como referencia; no se instala ni ejecuta. |
 | `coordination_set_propose` | Nombre, miembros `{repo, harness, branch?, title?}`, clave idempotente | Solo el principal propone un set nuevo. No cambia la configuración hasta la aprobación humana con `claunch coordination approve <id>`; al abrirlo, la primera conversación reanudada queda como principal; si todas son nuevas, lo será la primera. |
 | `coordination_proposals_list` | Ninguno | Lee propuestas y decisiones de la ejecución del set actual. |
@@ -50,8 +51,10 @@ inicio, finalización, separación del árbol del arnés y reingreso, con hora,
 identidad PID/arranque, resultado disponible y set/miembro de origen. Los
 eventos de procesos del miembro también quedan en su bandeja privada y se leen
 con `coordination_runtime_events_read`; es una consulta con cursor, no una
-suscripción push. En Unix, el historial se replica al supervisor persistente
-local; ver
+suscripción push. Si un evento contiene `output_log_id`,
+`coordination_execution_log_read` devuelve fragmentos secuenciales filtrados de
+controles ANSI. Solo se puede leer un log enlazado a eventos del miembro
+autenticado. En Unix, el historial se replica al supervisor persistente local; ver
 [`supervisor.md`](supervisor.md).
 
 El catálogo de skills solo recorre las carpetas estándar del usuario y del repo,
@@ -104,6 +107,9 @@ usa la configuración y carpetas de datos habituales de claunch.
   acción que necesita aprobación y la rechace cuando su política es `never`.
 - No escribe texto de diagnóstico en stdout. Las llamadas a comandos existentes
   capturan stdout y stderr antes de contestar al cliente.
+- Los logs PTY se conservan localmente con permisos `0600`, límite de 8 MiB y
+  retención de 30 días. Son sensibles: el MCP permite leerlos al miembro cuyo
+  evento incluye el `log_id`, en fragmentos de hasta 32 KiB.
 - Los comandos de consulta tienen los mismos efectos y fuentes que el CLI
   correspondiente. MCP no los eleva ni cambia sus permisos.
 - Las solicitudes de `tools/call` desconocidas o mal tipadas reciben un error MCP;

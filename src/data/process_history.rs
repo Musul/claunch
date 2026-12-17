@@ -41,6 +41,8 @@ pub struct ProcessEvent {
     pub set_name: Option<String>,
     pub coordination_run_id: Option<String>,
     pub coordination_member_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_log_id: Option<String>,
     pub occurred_ms: i64,
     pub observed_ms: i64,
     pub exit_code: Option<i32>,
@@ -215,6 +217,7 @@ fn event(
             .coordination_member_id
             .clone()
             .or_else(|| marker.coordination_member_id.clone()),
+        output_log_id: marker.output_log_id.clone(),
         occurred_ms,
         observed_ms: crate::util::now_ms(),
         exit_code: process.exit_code,

@@ -30,6 +30,11 @@ siguiente cliente puede volver a iniciarlo.
 - Los archivos `process-history` se conservan como copia local y permiten leer
   el historial aunque el daemon esté apagado. Cuando el daemon está activo, la
   consulta mezcla ambas fuentes por secuencia.
+- En Unix, si stdin es una terminal, el arnés se conecta a una PTY que retransmite
+  entrada, salida y cambios de tamaño. La salida se conserva en
+  `runtime/output/<log_id>.log`, con modo `0600`, máximo de 8 MiB por sesión y
+  limpieza diaria de archivos con más de 30 días. Un recolector separado conserva
+  salida de hijos que siguen escribiendo después de terminar el arnés raíz.
 
 ## Alcance actual
 
@@ -44,4 +49,8 @@ sondeos del árbol de procesos, así que comandos más breves que el intervalo
 pueden no aparecer; tampoco descubre procesos iniciados fuera del árbol
 administrado ni garantiza observar todos los comandos del arnés. El proceso raíz
 del arnés se apunta al lanzarlo y su exit code se toma del `wait` local; la
-captura de hijos muy breves sigue sujeta al intervalo de sondeo.
+captura de hijos muy breves sigue sujeta al intervalo de sondeo. La salida PTY
+contiene la pantalla del arnés y puede incluir texto sensible o entradas que el
+terminal repite; permanece en almacenamiento privado del usuario y expira al
+limpiarse después de 30 días. El agente solo puede leer el log asociado a los
+eventos de su miembro del set, con fragmentos de hasta 32 KiB.
