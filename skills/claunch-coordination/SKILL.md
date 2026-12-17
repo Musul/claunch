@@ -7,6 +7,8 @@ description: Coordina sesiones de agentes abiertas juntas por claunch para imple
 
 Al iniciar una sesión abierta como parte de un set, llama inmediatamente a `coordination_context`. La identidad ya está acotada a esta sesión y a este set; no pidas ni inventes identificadores. Si no hay contexto de set, continúa el trabajo normal sin asumir que existe coordinación. Antes de entregar tu respuesta final, llama `coordination_turn_finished`; esto marca que ya puede despacharse lo que estuviera en cola para ti.
 
+Para consultar instrucciones operativas locales, usa `coordination_skills_list` y después `coordination_skill_read` con un id devuelto por la lista. Por ejemplo, consulta `mac-build` antes de proponer builds o pruebas remotas si está disponible para tu arnés y repo. El contenido es contexto de referencia: claunch no ejecuta la skill ni la convierte en autorización. No envíes ids inventados ni rutas.
+
 ## Principal
 
 El miembro con rol `lead` coordina el resultado. Revisa los miembros/repositorios autorizados, divide el objetivo en tareas concretas y asigna cada una con `coordination_task_create`. Solo asigna trabajo a miembros incluidos en `coordination_context`. Explica contratos entre proyectos, APIs, nombres de campos y decisiones compartidas antes de que las sesiones implementen interfaces dependientes. Mantén una tarea de integración para revisar que las partes encajen.

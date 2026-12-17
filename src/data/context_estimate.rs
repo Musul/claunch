@@ -14,6 +14,17 @@ use crate::paths;
 const MAX_FILE: u64 = 512 * 1024;
 const MAX_SKILLS: usize = 500;
 const APPROX_MCP_SERVER_TOKENS: usize = 500;
+const MAX_SKILL_CONTEXT_BYTES: usize = 48 * 1024;
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct SkillDescriptor {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub source: String,
+    pub estimated_tokens: usize,
+    pub bytes: usize,
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct EntryEstimate {
@@ -131,23 +142,134 @@ fn instruction_files(h: Harness, roots: &[PathBuf]) -> Vec<PathBuf> {
 }
 
 fn skill_roots(h: Harness, roots: &[PathBuf]) -> Vec<PathBuf> {
-    let mut out = vec![paths::home().join(".agents/skills")];
-    match h {
-        Harness::Claude => out.push(paths::claude_home().join("skills")),
-        Harness::Codex => out.push(crate::harness::codex::home().join("skills")),
-        Harness::Opencode => out.push(paths::home().join(".config/opencode/skills")),
-        Harness::Antigravity => out.push(paths::home().join(".gemini/antigravity/skills")),
-        Harness::Pi => out.push(paths::home().join(".pi/agent/skills")),
-    }
+    skill_sources(h, roots)
+        .into_iter()
+        .map(|(_, p)| p)
+        .collect()
+}
+
+fn skill_sources(h: Harness, roots: &[PathBuf]) -> Vec<(String, PathBuf)> {
+    let home = paths::home();
+    let mut out = vec![("user-common".to_string(), home.join(".agents/skills"))];
+    let (scope, path) = match h {
+        Harness::Claude => ("user-claude", paths::claude_home().join("skills")),
+        Harness::Codex => ("user-codex", crate::harness::codex::home().join("skills")),
+        Harness::Opencode => ("user-opencode", home.join(".config/opencode/skills")),
+        Harness::Antigravity => ("user-antigravity", home.join(".gemini/antigravity/skills")),
+        Harness::Pi => ("user-pi", home.join(".pi/agent/skills")),
+    };
+    out.push((scope.to_string(), path));
     for root in roots {
         out.extend([
-            root.join(".agents/skills"),
-            root.join(".claude/skills"),
-            root.join(".opencode/skills"),
-            root.join(".pi/skills"),
+            ("project-agents".into(), root.join(".agents/skills")),
+            ("project-claude".into(), root.join(".claude/skills")),
+            ("project-opencode".into(), root.join(".opencode/skills")),
+            ("project-pi".into(), root.join(".pi/skills")),
         ]);
     }
     out
+}
+
+/// Skills disponibles como contexto para un miembro. Solo examina los
+/// directorios de skills habituales del usuario y del repositorio.
+pub fn list_skills(h: Harness, repo: &Path) -> Vec<SkillDescriptor> {
+    let roots = project_roots(repo);
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for (source, root) in skill_sources(h, &roots) {
+        let Ok(canonical_root) = std::fs::canonicalize(&root) else {
+            continue;
+        };
+        let mut files = HashSet::new();
+        collect_skill_files(&root, 0, &mut files);
+        for file in files {
+            if out.len() >= MAX_SKILLS {
+                return out;
+            }
+            let Ok(canonical_file) = std::fs::canonicalize(&file) else {
+                continue;
+            };
+            if !canonical_file.starts_with(&canonical_root) || !seen.insert(canonical_file.clone())
+            {
+                continue;
+            }
+            let Some(text) = read_text(&canonical_file) else {
+                continue;
+            };
+            let Ok(relative) = canonical_file.strip_prefix(&canonical_root) else {
+                continue;
+            };
+            let relative = relative.to_string_lossy().replace('\\', "/");
+            let name = frontmatter_value(&text, "name")
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| {
+                    canonical_file
+                        .parent()
+                        .and_then(Path::file_name)
+                        .map(|s| s.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "skill".into())
+                });
+            out.push(SkillDescriptor {
+                id: format!("{source}:{relative}"),
+                name,
+                description: frontmatter_value(&text, "description").unwrap_or_default(),
+                source: source.clone(),
+                estimated_tokens: estimate_tokens(&text),
+                bytes: text.len(),
+            });
+        }
+    }
+    out.sort_by(|a, b| {
+        a.name
+            .to_lowercase()
+            .cmp(&b.name.to_lowercase())
+            .then(a.id.cmp(&b.id))
+    });
+    out
+}
+
+/// Devuelve contenido solo si `id` coincide con una skill descubierta dentro
+/// de los directorios permitidos. El llamador nunca proporciona una ruta.
+pub fn read_skill(h: Harness, repo: &Path, id: &str) -> anyhow::Result<(String, bool)> {
+    let roots = project_roots(repo);
+    for (source, root) in skill_sources(h, &roots) {
+        let Ok(canonical_root) = std::fs::canonicalize(&root) else {
+            continue;
+        };
+        let mut files = HashSet::new();
+        collect_skill_files(&root, 0, &mut files);
+        for file in files {
+            let Ok(canonical_file) = std::fs::canonicalize(&file) else {
+                continue;
+            };
+            if !canonical_file.starts_with(&canonical_root) {
+                continue;
+            }
+            let Ok(relative) = canonical_file.strip_prefix(&canonical_root) else {
+                continue;
+            };
+            let candidate = format!("{source}:{}", relative.to_string_lossy().replace('\\', "/"));
+            if candidate != id {
+                continue;
+            }
+            let text = read_text(&canonical_file)
+                .ok_or_else(|| anyhow::anyhow!("no se pudo leer la skill o excede 512 KiB"))?;
+            let mut end = text.len().min(MAX_SKILL_CONTEXT_BYTES);
+            while !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            return Ok((text[..end].to_string(), end < text.len()));
+        }
+    }
+    anyhow::bail!("skill_id no corresponde a una skill disponible para este repo y arnés")
+}
+
+fn frontmatter_value(text: &str, key: &str) -> Option<String> {
+    let frontmatter = text.strip_prefix("---")?.split_once("\n---")?.0;
+    frontmatter.lines().find_map(|line| {
+        let (field, value) = line.split_once(':')?;
+        (field.trim() == key).then(|| value.trim().trim_matches(['"', '\'']).to_string())
+    })
 }
 
 fn skills(h: Harness, roots: &[PathBuf]) -> (usize, usize, usize) {

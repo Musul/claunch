@@ -285,6 +285,8 @@ impl Store {
         }
         match name {
             "coordination_context" => self.context(&member),
+            "coordination_skills_list" => self.skills_list(&member),
+            "coordination_skill_read" => self.skill_read(&member, args),
             "coordination_messages_read" => self.messages_read(&member, args),
             "coordination_message_send" => self.message_send(&member, args),
             "coordination_tasks_list" => self.tasks_list(&member),
@@ -310,6 +312,26 @@ impl Store {
             params![member_id,state,crate::util::now_ms()],
         )?;
         Ok(())
+    }
+
+    fn skills_list(&self, member: &Member) -> anyhow::Result<Value> {
+        let harness = Harness::parse(&member.harness)
+            .ok_or_else(|| anyhow::anyhow!("arnés del miembro no reconocido"))?;
+        let skills =
+            crate::data::context_estimate::list_skills(harness, std::path::Path::new(&member.repo));
+        Ok(json!({"skills":skills,"limit":500,"content_read_limit_bytes":48*1024}))
+    }
+
+    fn skill_read(&self, member: &Member, args: &Value) -> anyhow::Result<Value> {
+        let id = required_text(args, "skill_id", 1024)?;
+        let harness = Harness::parse(&member.harness)
+            .ok_or_else(|| anyhow::anyhow!("arnés del miembro no reconocido"))?;
+        let (content, truncated) = crate::data::context_estimate::read_skill(
+            harness,
+            std::path::Path::new(&member.repo),
+            &id,
+        )?;
+        Ok(json!({"skill_id":id,"content":content,"truncated":truncated}))
     }
 
     fn run_name(&self, run_id: &str) -> anyhow::Result<String> {

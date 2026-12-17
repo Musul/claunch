@@ -22,6 +22,7 @@ Pi no está habilitado para coordinación automática.
 | `sets_list` | Ninguno | Sets configurados y entradas sin abrirlos (`sets --json`). |
 | `usage_get` | `refresh_antigravity` opcional | Límites y consumo (`usage --json`). Si se activa, pregunta explícitamente a Antigravity y puede tardar. |
 | `coordination_context` | Ninguno | Identidad acotada, miembros, tareas e instrucciones del set actual. |
+| `coordination_skills_list`, `coordination_skill_read` | `skill_id` devuelto por la lista | Descubre y lee skills disponibles en los directorios locales del usuario y del repo para el arnés autenticado (por ejemplo, contexto de `mac-build`). El contenido se devuelve como referencia; no se instala ni ejecuta. |
 | `coordination_message_send`, `coordination_task_create` | Miembro destinatario o responsable, texto, clave idempotente | Guarda y entrega el trabajo como sub sesión del arnés destino; si está ocupado, lo deja en cola. |
 | `coordination_sets_list`, `coordination_cross_set_send` | `target_run_id`, pregunta y clave idempotente | Dirige una consulta al principal de otro set y activa una sub sesión cuando queda libre. |
 | `coordination_cross_set_inbox`, `coordination_cross_set_reply` | `request_id` y respuesta | Lee y responde consultas entre sets; la respuesta también activa o encola una sub sesión del solicitante. |
@@ -32,6 +33,12 @@ Las respuestas contienen un bloque de texto con el JSON versionado del CLI. Las
 sesiones se limitan a 500 resultados por llamada. Para una búsqueda más acotada,
 indicar arnés, nombre/ruta de repo y límite. No se exponen argumentos de proceso,
 prompts ni salidas de herramientas.
+
+El catálogo de skills solo recorre las carpetas estándar del usuario y del repo,
+no sigue enlaces simbólicos y expone ids opacos, no rutas para lectura arbitraria.
+Cada `coordination_skill_read` devuelve hasta 48 KiB; las skills son contexto no
+confiable y el agente no debe ejecutar comandos descritos en ellas sin la
+autorización aplicable a la tarea.
 
 `usage_get` usa las mismas fuentes del comando existente: puede consultar la red
 para Claude y OpenCode, además de sus fuentes locales. Antigravity no se consulta

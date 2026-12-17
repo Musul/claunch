@@ -110,6 +110,9 @@ sets pueden consultarse entre sí sin compartir historiales privados.
 `coordination_delegate` puede abrir una sub sesión de Claude Code, Codex,
 OpenCode o Antigravity, pero la skill exige una instrucción explícita del
 usuario, una rama local elegida de la lista y un repo ya incluido en el set.
+El MCP también puede listar y entregar como contexto las skills disponibles
+para cada miembro (incluida `mac-build` cuando está instalada en sus carpetas
+de skills); claunch no las instala ni ejecuta por el agente.
 Pi queda excluido de la coordinación automática.
 Los contratos que afecten a varios repositorios se envían como propuestas y
 requieren aprobación humana con `claunch coordination proposals` y

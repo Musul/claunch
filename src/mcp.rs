@@ -140,7 +140,7 @@ fn initialize(id: &Value, params: &Value) -> Value {
             "protocolVersion":version,
             "capabilities":{"tools":{"listChanged":false}},
             "serverInfo":{"name":"claunch","version":env!("CARGO_PKG_VERSION")},
-            "instructions":"Servidor local claunch. Usa coordination_context al iniciar y revisa bandejas en cada turno. Las consultas a sets activos se entregan automáticamente como sub sesiones del arnés destino si está libre; quedan en cola hasta coordination_turn_finished si está ocupado. coordination_delegate abre una sub sesión con arnés local, repo miembro y rama elegida. Solo la puedes llamar cuando el usuario haya pedido explícitamente usar ese arnés para implementar; copia esa instrucción en user_authorization. No delegues por iniciativa propia. Las sub sesiones informan por el MCP y no leen historiales privados."
+            "instructions":"Servidor local claunch. Usa coordination_context al iniciar y revisa bandejas en cada turno. coordination_skills_list permite descubrir contexto local (por ejemplo, mac-build) disponible para el arnés y repo del miembro; coordination_skill_read devuelve el contenido como referencia, nunca lo instala ni ejecuta. Las consultas a sets activos se entregan automáticamente como sub sesiones del arnés destino si está libre; quedan en cola hasta coordination_turn_finished si está ocupado. coordination_delegate abre una sub sesión con arnés local, repo miembro y rama elegida. Solo la puedes llamar cuando el usuario haya pedido explícitamente usar ese arnés para implementar; copia esa instrucción en user_authorization. No delegues por iniciativa propia. Las sub sesiones informan por el MCP y no leen historiales privados."
         }
     })
 }
@@ -152,6 +152,8 @@ fn tools() -> Vec<Value> {
         json!({"name":"sets_list","title":"Sets configurados","description":"Lista sets y entradas sin abrir sesiones.","inputSchema":{"type":"object","properties":{},"additionalProperties":false}}),
         json!({"name":"usage_get","title":"Uso y cuotas","description":"Consulta el resumen de cuotas disponible en claunch. Puede usar las fuentes remotas configuradas por los propios arneses.","inputSchema":{"type":"object","properties":{"refresh_antigravity":{"type":"boolean","description":"Solicita expresamente una consulta nueva a Antigravity; puede tardar."}},"additionalProperties":false}}),
         json!({"name":"coordination_context","title":"Contexto de coordinación","description":"Identidad, miembros, repositorios y tareas del set actual. No acepta un set_id: la identidad se obtiene de claunch.","inputSchema":{"type":"object","properties":{},"additionalProperties":false}}),
+        json!({"name":"coordination_skills_list","title":"Skills disponibles para el miembro","description":"Lista skills del usuario y del repo accesibles para el arnés y miembro autenticados, con ids opacos para leerlas. No instala ni ejecuta skills.","inputSchema":{"type":"object","properties":{},"additionalProperties":false}}),
+        json!({"name":"coordination_skill_read","title":"Leer skill como contexto","description":"Lee una skill identificada por coordination_skills_list. Solo devuelve archivos SKILL.md dentro de los directorios autorizados; limita cada lectura a 48 KiB y no ejecuta instrucciones.","inputSchema":{"type":"object","properties":{"skill_id":{"type":"string","minLength":1,"maxLength":1024}},"required":["skill_id"],"additionalProperties":false}}),
         json!({"name":"coordination_messages_read","title":"Leer buzón del set","description":"Lee mensajes nuevos dirigidos a este miembro y mensajes generales desde un cursor.","inputSchema":{"type":"object","properties":{"after_id":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1,"maximum":200}},"additionalProperties":false}}),
         json!({"name":"coordination_message_send","title":"Enviar mensaje al set","description":"Envía una decisión, resultado, bloqueo o mensaje general dentro del set actual. Usa una idempotency_key estable para reintentos.","inputSchema":{"type":"object","properties":{"to_member_id":{"type":"string"},"kind":{"type":"string","enum":["message","decision","blocker","result"]},"message":{"type":"string","minLength":1,"maxLength":12000},"idempotency_key":{"type":"string","minLength":1,"maxLength":120}},"required":["message","idempotency_key"],"additionalProperties":false}}),
         json!({"name":"coordination_tasks_list","title":"Listar tareas del set","description":"Consulta tareas y responsables del set actual.","inputSchema":{"type":"object","properties":{},"additionalProperties":false}}),
@@ -184,6 +186,8 @@ fn tools() -> Vec<Value> {
                 | "sets_list"
                 | "usage_get"
                 | "coordination_context"
+                | "coordination_skills_list"
+                | "coordination_skill_read"
                 | "coordination_messages_read"
                 | "coordination_tasks_list"
                 | "coordination_proposals_list"
