@@ -5,9 +5,13 @@ JSON-RPC por línea desde stdin y escribe únicamente respuestas MCP por stdout;
 los errores de arranque van a stderr. El cliente MCP debe cerrar stdin al
 desconectarse.
 
-La versión inicial es de **consulta**. No abre sesiones, ejecuta sets, modifica
-configuración, aprueba planes ni administra procesos. Para proponer y ejecutar
-sets desde agentes aún falta el flujo de aprobación humana del plan de evolución.
+Además de consultas generales, el servidor expone coordinación solo cuando
+recibe un token emitido por claunch al abrir un set. Ese token limita cada
+llamada al miembro y al set correspondientes. Las acciones de coordinación
+pueden crear tareas, entregar mensajes como sub sesiones y abrir una delegación
+en un arnés local; no pueden añadir repositorios ni leer historiales privados.
+La delegación a otro arnés requiere que el usuario la haya pedido explícitamente.
+Pi no está habilitado para coordinación automática.
 
 ## Herramientas
 
@@ -17,6 +21,12 @@ sets desde agentes aún falta el flujo de aprobación humana del plan de evoluci
 | `sessions_list` | `harness`, `repo`, `limit` opcionales | Sesiones indexadas, repo, rama y estado; incluye el inventario observado de procesos y el set de origen; omite prompts y argumentos (`sessions --json`). |
 | `sets_list` | Ninguno | Sets configurados y entradas sin abrirlos (`sets --json`). |
 | `usage_get` | `refresh_antigravity` opcional | Límites y consumo (`usage --json`). Si se activa, pregunta explícitamente a Antigravity y puede tardar. |
+| `coordination_context` | Ninguno | Identidad acotada, miembros, tareas e instrucciones del set actual. |
+| `coordination_message_send`, `coordination_task_create` | Miembro destinatario o responsable, texto, clave idempotente | Guarda y entrega el trabajo como sub sesión del arnés destino; si está ocupado, lo deja en cola. |
+| `coordination_sets_list`, `coordination_cross_set_send` | `target_run_id`, pregunta y clave idempotente | Dirige una consulta al principal de otro set y activa una sub sesión cuando queda libre. |
+| `coordination_cross_set_inbox`, `coordination_cross_set_reply` | `request_id` y respuesta | Lee y responde consultas entre sets; la respuesta también activa o encola una sub sesión del solicitante. |
+| `coordination_branches_list`, `coordination_delegate` | Miembro repo, rama elegida, arnés, instrucción autorizante y tarea | Abre una sub sesión vinculada al solicitante. El arnés destino debe ser Claude Code, Codex, OpenCode o Antigravity. |
+| `coordination_turn_finished` | Ninguno | Marca el fin del turno y despacha lo que esperaba en la cola. |
 
 Las respuestas contienen un bloque de texto con el JSON versionado del CLI. Las
 sesiones se limitan a 500 resultados por llamada. Para una búsqueda más acotada,
@@ -53,6 +63,11 @@ usa la configuración y carpetas de datos habituales de claunch.
 
 - Negocia MCP por stdio y ofrece `tools/list` y `tools/call`; valida `jsonrpc`,
   `id` y que los parámetros sean objetos antes de despachar.
+- Publica `annotations` MCP en todas las herramientas. Las consultas llevan
+  `readOnlyHint: true`; las operaciones locales de coordinación declaran sus
+  efectos acotados (`destructiveHint: false`, `openWorldHint: false`). Esto es
+  necesario para que Codex no trate cada herramienta sin anotaciones como una
+  acción que necesita aprobación y la rechace cuando su política es `never`.
 - No escribe texto de diagnóstico en stdout. Las llamadas a comandos existentes
   capturan stdout y stderr antes de contestar al cliente.
 - Los comandos de consulta tienen los mismos efectos y fuentes que el CLI
@@ -62,7 +77,8 @@ usa la configuración y carpetas de datos habituales de claunch.
 - La respuesta MCP actual contiene JSON del CLI dentro de un bloque de texto; el
   cliente debe analizar ese JSON si necesita campos tipados.
 
-No conectes este primer servidor a agentes que necesiten escribir sets o abrir
-sesiones: tales herramientas aún no existen. La aprobación explícita no está
-completa hasta que claunch entregue la propuesta a una interfaz de usuario y
-vincule la decisión a la revisión exacta del plan.
+Los agentes deben llamar `coordination_turn_finished` antes de entregar la
+respuesta final para que claunch sepa que puede despachar mensajes en cola.
+Las sub sesiones reciben solo la tarea o consulta en el primer prompt, la
+identidad MCP del set y las instrucciones de repo/rama; no reciben la
+conversación privada del agente padre.

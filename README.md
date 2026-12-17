@@ -90,6 +90,32 @@ preguntas; no elige agente por ti: si no tienes ninguno, solo te los lista),
 
 ## Agentes compatibles
 
+### Coordinar un set entre varios repositorios
+
+`claunch setup` registra automáticamente el MCP local y la skill de
+coordinación en los arneses del usuario. También puedes repetir la instalación
+o consultar su estado:
+
+```sh
+claunch integrations install
+claunch integrations status
+```
+
+Reinicia los arneses abiertos. Al abrir un set, claunch entrega a cada miembro
+una credencial limitada a ese set. El primer miembro actúa como principal y
+puede asignar tareas a los demás repositorios ya incluidos. claunch activa la
+entrega abriendo sub sesiones ligadas al miembro destino; si está trabajando,
+la solicitud queda en cola hasta que su MCP marque el turno terminado. Los
+sets pueden consultarse entre sí sin compartir historiales privados.
+`coordination_delegate` puede abrir una sub sesión de Claude Code, Codex,
+OpenCode o Antigravity, pero la skill exige una instrucción explícita del
+usuario, una rama local elegida de la lista y un repo ya incluido en el set.
+Pi queda excluido de la coordinación automática.
+Los contratos que afecten a varios repositorios se envían como propuestas y
+requieren aprobación humana con `claunch coordination proposals` y
+`claunch coordination approve <id>` (o `reject <id>`). La skill portable vive
+en `skills/claunch-coordination/SKILL.md`.
+
 claunch trabaja con los agentes que encuentre instalados; no hace falta tenerlos
 todos. `claunch agents` dice cuáles ve, con qué ejecutable los lanza y cuántas
 sesiones tiene cada uno.
@@ -153,6 +179,12 @@ servidor; claunch no inicia los servidores para leer sus herramientas. Es una
 estimación local (≈1 token por 3,5 caracteres), no incluye prompt base ni
 historial y puede variar según el agente/modelo.
 
+Cada entrada del set puede anclarse a una rama local: selecciona la entrada y
+pulsa `b`. El selector consulta las ramas del repo y permite buscarlas con `/`;
+al abrir el set, claunch usa o prepara un worktree para esa rama sin cambiar el
+checkout principal. Las conversaciones existentes conservan su rama detectada y
+el selector evita reanudarlas si la conversación indica otra rama.
+
 ### Abrir con opciones
 
 Destino, shell, agente, reanudar o fork, modelo y permisos, con el comando
@@ -195,7 +227,7 @@ claunch open "Mi proyecto"   # abre un set sin interfaz
 claunch agents               # agentes detectados: ejecutable, datos y sesiones (--json para scripts)
 claunch sessions --json      # sesiones, repo, rama y estado (--harness / --repo / --limit)
 claunch sets --json          # sets configurados; solo lectura
-claunch mcp serve --stdio    # herramientas MCP de consulta para agentes
+claunch mcp serve --stdio    # herramientas MCP de consulta y coordinación
 claunch usage                # límites y consumo de hoy de todos los agentes (--agy pregunta también a Antigravity)
 claunch usage --json         # lo mismo en JSON, un objeto por agente (formato nuevo de la 0.5: docs/limites.md)
 claunch demo                 # la interfaz con datos de ejemplo (para mostrarla)
@@ -207,8 +239,8 @@ claunch setup --uninstall    # borra los perfiles de Windows Terminal
 ```
 
 `claunch sessions --json`, `claunch sets --json` y `claunch mcp serve --stdio`
-permiten consultar sesiones, sets, arneses y límites desde scripts o agentes.
-El servidor MCP es de solo lectura por ahora; ver [docs/mcp.md](docs/mcp.md).
+permiten consultar sesiones, sets, arneses y límites; en sets activos, el MCP
+también enruta tareas y consultas. Ver [docs/mcp.md](docs/mcp.md).
 
 ### Pantallas
 

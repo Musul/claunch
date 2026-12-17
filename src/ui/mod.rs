@@ -594,6 +594,7 @@ pub fn sets(args: &[String]) -> anyhow::Result<()> {
         let entries: Vec<serde_json::Value> = set.entries.iter().map(|entry| serde_json::json!({
             "repo": entry.repo,
             "cwd": entry.cwd,
+            "branch": entry.branch,
             "session": String::from(entry.session.clone()),
             "harness": entry.harness.id(),
             "title": entry.title,

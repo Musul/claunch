@@ -54,6 +54,8 @@ pub struct LaunchItem {
     /// Lleva un primer prompt (traspaso): el programa no puede ser un shim
     /// `.cmd`, que no admite saltos de línea (ver `paths::resolve_npm_shim`).
     pub first_prompt: bool,
+    /// Credencial limitada al buzón de la ejecución del set.
+    pub coordination: Option<crate::coordination::Identity>,
 }
 
 /// Cómo se reparten los elementos (pestañas de Windows Terminal o ventanas de tmux).
@@ -78,6 +80,8 @@ pub struct RunSpec {
     pub set_name: Option<String>,
     pub label: String,
     pub session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coordination: Option<crate::coordination::Identity>,
 }
 
 /// Dónde se abren las pestañas y ventanas nuevas.
@@ -237,6 +241,7 @@ impl Env {
             set_name: item.set_name.clone(),
             label: item.label.clone(),
             session_id: item.session_id.clone(),
+            coordination: item.coordination.clone(),
         })
     }
 
@@ -642,16 +647,19 @@ fn run_spec(spec: &RunSpec, set_title: bool, markers: &Path) -> anyhow::Result<i
     ignore_ctrl_c();
     // Hora anterior al proceso: ninguna sesión suya puede nacer antes.
     let started_ms = crate::util::now_ms();
-    let mut child = Command::new(&spec.program)
-        .args(&args)
-        .current_dir(&spec.cwd)
+    let mut command = Command::new(&spec.program);
+    command.args(&args).current_dir(&spec.cwd);
+    if let Some(identity) = &spec.coordination {
+        command.env("CLAUNCH_COORDINATION_TOKEN", &identity.token);
+        command.env("CLAUNCH_SET_RUN_ID", &identity.run_id);
+        command.env("CLAUNCH_SET_MEMBER_ID", &identity.member_id);
+    }
+    let mut child = command
         .spawn()
         .with_context(|| format!("no se pudo ejecutar {}", spec.program.display()))?;
-    // Claude publica sus procesos; para el resto, claunch avisa de que la
-    // sesión está abierta mientras dure el proceso.
-    let marker = (spec.harness != Harness::Claude)
-        .then(|| crate::data::live::publish(markers, spec, child.id(), started_ms))
-        .flatten();
+    // Claude publica estado y sesión; el marcador de claunch complementa esa
+    // ficha con el set de origen. Para otros harness también aporta liveness.
+    let marker = crate::data::live::publish(markers, spec, child.id(), started_ms);
     let status = child.wait();
     if let Some(m) = marker {
         let _ = std::fs::remove_file(m);
@@ -762,6 +770,7 @@ mod tests {
             fixed_title: false,
             session_id: None,
             first_prompt: false,
+            coordination: None,
         }
     }
 
@@ -987,7 +996,12 @@ mod tests {
             .collect();
         let inv = wt_invocations(
             &items,
-            Placement::Set(SetLayout::Panes, SetWindow::Current, PaneArrangement::Tiled, 60),
+            Placement::Set(
+                SetLayout::Panes,
+                SetWindow::Current,
+                PaneArrangement::Tiled,
+                60,
+            ),
             None,
         );
         let s = inv[0].join(" ");
@@ -996,7 +1010,12 @@ mod tests {
         assert!(s.contains("focus-pane -t 1 ; split-pane -H -s 0.500"));
         let windows = wt_invocations(
             &items,
-            Placement::Set(SetLayout::Windows, SetWindow::New, PaneArrangement::Tiled, 60),
+            Placement::Set(
+                SetLayout::Windows,
+                SetWindow::New,
+                PaneArrangement::Tiled,
+                60,
+            ),
             None,
         );
         assert_eq!(windows.len(), 3);

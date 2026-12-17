@@ -88,6 +88,9 @@ fn uninstall() -> anyhow::Result<()> {
 
 fn install() -> anyhow::Result<()> {
     let dst = install_binary()?;
+    crate::integrations::install_for(&dst).context(
+        "ejecutable instalado, pero no se pudo completar la integración con los arneses",
+    )?;
     #[cfg(windows)]
     wt_profiles(&dst)?;
     #[cfg(not(windows))]

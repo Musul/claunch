@@ -491,6 +491,14 @@ pub struct ConfirmModal {
     pub yes: bool,
 }
 
+pub struct BranchPickerModal {
+    pub set: usize,
+    pub entry: usize,
+    pub branches: Vec<String>,
+    pub filter: Filter,
+    pub list: ListState,
+}
+
 pub enum Modal {
     Options(OptionsModal),
     Guard(GuardModal),
@@ -500,6 +508,7 @@ pub enum Modal {
     Usage(UsagePanel),
     /// «Continuar en…» (tecla `c`).
     Handoff(HandoffModal),
+    BranchPicker(BranchPickerModal),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -519,6 +528,7 @@ pub struct Toast {
 
 struct Batch {
     label: String,
+    coordination_run: Option<String>,
     tokens: Vec<String>,
     confirmed: usize,
     born: Instant,
@@ -868,7 +878,9 @@ impl App {
                 // del ámbito configurado, no carpetas deducidas de sesiones.
                 r.kind == RootKind::Git
                     && r.root.join(".git").is_dir()
-                    && roots.iter().any(|root| paths::key_within(&r.key, &paths::key(root)))
+                    && roots
+                        .iter()
+                        .any(|root| paths::key_within(&r.key, &paths::key(root)))
                     && (filter.is_empty()
                         || util::matches(filter, &format!("{} {}", r.name, r.root.display())))
             })
@@ -1061,7 +1073,12 @@ impl App {
 
     pub fn editor_rows(&self, set: usize) -> Vec<EdRow> {
         let mut v = vec![EdRow::Name, EdRow::Layout, EdRow::Window];
-        if self.cfg.sets.get(set).is_some_and(|s| s.layout == SetLayout::Panes) {
+        if self
+            .cfg
+            .sets
+            .get(set)
+            .is_some_and(|s| s.layout == SetLayout::Panes)
+        {
             v.push(EdRow::PaneArrangement);
             if self.cfg.sets[set].pane_arrangement == PaneArrangement::MainLeft
                 || self.cfg.sets[set].pane_arrangement == PaneArrangement::MainTop
@@ -1074,6 +1091,120 @@ impl App {
         v.push(EdRow::Add);
         v.push(EdRow::Open);
         v
+    }
+
+    pub(crate) fn branch_rows(branches: &[String], filter: &str) -> Vec<Option<String>> {
+        let words = util::filter_words(filter);
+        let mut rows = if words.is_empty() {
+            vec![None]
+        } else {
+            Vec::new()
+        };
+        rows.extend(branches.iter().filter_map(|branch| {
+            let folded = util::fold(branch);
+            words
+                .iter()
+                .all(|word| folded.contains(word))
+                .then(|| Some(branch.clone()))
+        }));
+        rows
+    }
+
+    fn open_branch_picker(&mut self, set: usize, entry: usize) {
+        let Some(e) = self.cfg.sets.get(set).and_then(|s| s.entries.get(entry)) else {
+            return;
+        };
+        let repo = paths::expand(&e.repo);
+        match crate::git::local_branches(&repo) {
+            Ok(branches) => {
+                let list = ListState {
+                    idx: 0,
+                    ..Default::default()
+                };
+                self.open_modal(Modal::BranchPicker(BranchPickerModal {
+                    set,
+                    entry,
+                    branches,
+                    filter: Filter::default(),
+                    list,
+                }));
+            }
+            Err(e) => self.toast(
+                ToastKind::Error,
+                format!("No se pudieron consultar las ramas: {e:#}"),
+            ),
+        }
+    }
+
+    fn branch_picker_key(&mut self, mut modal: BranchPickerModal, key: KeyEvent) {
+        if let Some(changed) = Self::filter_key(&mut modal.filter, &key) {
+            if changed {
+                let rows = Self::branch_rows(&modal.branches, modal.filter.text());
+                let keys: Vec<String> = rows
+                    .iter()
+                    .map(|b| b.as_deref().unwrap_or("\0").to_string())
+                    .collect();
+                modal.list.select(0, &keys);
+            }
+            self.modal = Some(Modal::BranchPicker(modal));
+            return;
+        }
+        let rows = Self::branch_rows(&modal.branches, modal.filter.text());
+        let keys: Vec<String> = rows
+            .iter()
+            .map(|b| b.as_deref().unwrap_or("\0").to_string())
+            .collect();
+        match key.code {
+            KeyCode::Esc if !modal.filter.text().is_empty() => modal.filter.clear(),
+            KeyCode::Esc | KeyCode::Backspace | KeyCode::Left => return,
+            KeyCode::Char('/') => modal.filter.editing = true,
+            KeyCode::Char('r') | KeyCode::F(5) => {
+                if let Some(e) = self
+                    .cfg
+                    .sets
+                    .get(modal.set)
+                    .and_then(|s| s.entries.get(modal.entry))
+                {
+                    match crate::git::local_branches(&paths::expand(&e.repo)) {
+                        Ok(branches) => modal.branches = branches,
+                        Err(e) => self.toast(
+                            ToastKind::Error,
+                            format!("No se pudieron consultar las ramas: {e:#}"),
+                        ),
+                    }
+                }
+            }
+            KeyCode::Up | KeyCode::Char('k') => modal.list.step(-1, &keys),
+            KeyCode::Down | KeyCode::Char('j') => modal.list.step(1, &keys),
+            KeyCode::PageUp => modal.list.step(-8, &keys),
+            KeyCode::PageDown => modal.list.step(8, &keys),
+            KeyCode::Enter | KeyCode::Right => {
+                let Some(branch) = rows.get(modal.list.idx).cloned() else {
+                    self.modal = Some(Modal::BranchPicker(modal));
+                    return;
+                };
+                if let Some(e) = self
+                    .cfg
+                    .sets
+                    .get_mut(modal.set)
+                    .and_then(|s| s.entries.get_mut(modal.entry))
+                {
+                    e.branch = branch.clone();
+                    if self.save_config() {
+                        self.toast(
+                            ToastKind::Success,
+                            branch.as_ref().map_or_else(
+                                || "Rama desanclada de la entrada".into(),
+                                |b| format!("Rama «{b}» anclada al set"),
+                            ),
+                        );
+                    }
+                }
+                return;
+            }
+            _ => {}
+        }
+        self.modal = Some(Modal::BranchPicker(modal));
     }
 
     fn panel_keys(&self, p: Panel, filter: &str) -> Vec<String> {
@@ -1303,6 +1434,16 @@ impl App {
         for bi in done.into_iter().rev() {
             let b = self.batches.remove(bi);
             let total = b.confirmed + b.tokens.len();
+            if let Some(run_id) = &b.coordination_run {
+                crate::coordination::Store::finish_run(
+                    run_id,
+                    if b.tokens.is_empty() {
+                        "active"
+                    } else {
+                        "partial"
+                    },
+                );
+            }
             if b.tokens.is_empty() {
                 let msg = if total == 1 {
                     format!("{} arrancó", b.label)
@@ -1792,13 +1933,15 @@ impl App {
                 self.open_limits_panel()
             }
             KeyCode::Char('a') => self.start_pick(set, None),
+            KeyCode::Char('b') => {
+                if let EdRow::Entry(i) = current {
+                    self.open_branch_picker(set, i);
+                }
+            }
             KeyCode::Left | KeyCode::Right | KeyCode::Char(' ') | KeyCode::Enter
                 if matches!(
                     current,
-                    EdRow::Layout
-                        | EdRow::Window
-                        | EdRow::PaneArrangement
-                        | EdRow::PaneMainSize
+                    EdRow::Layout | EdRow::Window | EdRow::PaneArrangement | EdRow::PaneMainSize
                 ) =>
             {
                 let d: isize = if key.code == KeyCode::Left { -1 } else { 1 };
@@ -2219,6 +2362,7 @@ impl App {
             Modal::Confirm(m) => self.confirm_key(m, key),
             Modal::Usage(m) => self.limits_panel_key(m, key),
             Modal::Handoff(m) => self.handoff_key(m, key),
+            Modal::BranchPicker(m) => self.branch_picker_key(m, key),
         }
     }
 
@@ -2416,6 +2560,8 @@ impl App {
                 let color =
                     entry_color.filter(|c| !c.eq_ignore_ascii_case(&self.tab_color(harness)));
                 let mut options = opts;
+                // Conserva configuraciones anteriores sin volver a pedir un nombre libre.
+                options.worktree = own.worktree.clone();
                 if options.shell == Some(self.default_shell()) {
                     options.shell = None;
                 }
@@ -2436,9 +2582,23 @@ impl App {
                         options.permission_mode = None;
                     }
                 }
+                let branch = ctx
+                    .replace
+                    .and_then(|i| self.cfg.sets.get(ctx.set)?.entries.get(i)?.branch.clone())
+                    .or_else(|| match &session {
+                        SessionRef::Id(id) => {
+                            let branch = self.catalog.session(id)?.meta.git_branch.clone()?;
+                            crate::git::local_branches(&paths::expand(&repo))
+                                .ok()?
+                                .contains(&branch)
+                                .then_some(branch)
+                        }
+                        _ => None,
+                    });
                 let entry = SetEntry {
                     repo,
                     cwd,
+                    branch,
                     session,
                     harness,
                     title,
@@ -2461,9 +2621,15 @@ impl App {
                     self.stack.pop();
                 }
                 self.pop();
+                let n = self.cfg.sets[ctx.set].entries.len();
+                let entry = ctx.replace.unwrap_or(n.saturating_sub(1));
+                let entry_row = self
+                    .editor_rows(ctx.set)
+                    .iter()
+                    .position(|r| *r == EdRow::Entry(entry))
+                    .unwrap_or(0);
                 if let Some(Screen::SetEditor { row, .. }) = self.stack.last_mut() {
-                    let n = self.cfg.sets[ctx.set].entries.len();
-                    *row = 3 + ctx.replace.unwrap_or(n.saturating_sub(1));
+                    *row = entry_row;
                 }
                 if saved {
                     self.toast(
@@ -2701,7 +2867,23 @@ impl App {
         let mut items = Vec::new();
         let mut skipped = Vec::new();
         for e in &s.entries {
-            let dir = e.launch_dir();
+            let dir = if let Some(branch) = &e.branch {
+                let repo_root = paths::expand(&e.repo);
+                let configured_dir = e.launch_dir();
+                let subdir = configured_dir
+                    .strip_prefix(&repo_root)
+                    .ok()
+                    .map(Path::to_path_buf);
+                match crate::git::ensure_branch_worktree(&repo_root, branch) {
+                    Ok(root) => subdir.map_or(root.clone(), |sub| root.join(sub)),
+                    Err(err) => {
+                        skipped.push(format!("{} · rama {branch} ({err})", folder_name(&e.repo)));
+                        continue;
+                    }
+                }
+            } else {
+                e.launch_dir()
+            };
             let repo_name = self
                 .catalog
                 .repo_for_path(&dir)
@@ -2723,6 +2905,21 @@ impl App {
                         .find(|x| x.meta.harness == e.harness && paths::key(&x.launch_cwd) == k)
                 }
                 SessionRef::Id(id) => match self.catalog.session(id) {
+                    Some(x)
+                        if e.branch.as_deref().is_some_and(|branch| {
+                            let current = x
+                                .meta
+                                .git_branch
+                                .clone()
+                                .or_else(|| crate::git::current_branch(&x.launch_cwd));
+                            current.as_deref() != Some(branch)
+                        }) =>
+                    {
+                        skipped.push(format!(
+                            "{repo_name} (la conversación pertenece a otra rama)"
+                        ));
+                        continue;
+                    }
                     Some(x) => Some(x),
                     None => {
                         let short: String = id.chars().take(8).collect();
@@ -2747,6 +2944,12 @@ impl App {
                 Mode::New => with_defaults(e.options.clone(), &self.cfg.harness_defaults(harness)),
                 _ => e.options.clone(),
             };
+            let mut opts = opts;
+            if e.branch.is_some() {
+                // La rama seleccionada ya tiene su propio git worktree; evita
+                // que un flag antiguo del arnés cree un segundo worktree aparte.
+                opts.worktree = None;
+            }
             items.push(Planned {
                 cwd: dir,
                 label: repo_name,
@@ -2774,12 +2977,7 @@ impl App {
         self.request(LaunchRequest {
             label: s.name.clone(),
             items,
-            placement: Placement::Set(
-                s.layout,
-                s.window,
-                s.pane_arrangement,
-                s.pane_main_size,
-            ),
+            placement: Placement::Set(s.layout, s.window, s.pane_arrangement, s.pane_main_size),
             here: false,
         });
     }
@@ -2857,7 +3055,7 @@ impl App {
     }
 
     pub(crate) fn execute(&mut self, req: LaunchRequest) {
-        let items: Vec<LaunchItem> = req
+        let mut items: Vec<LaunchItem> = req
             .items
             .iter()
             .map(|p| {
@@ -2882,6 +3080,7 @@ impl App {
                     fixed_title: p.fixed_title,
                     session_id,
                     first_prompt: p.first_prompt.is_some(),
+                    coordination: None,
                 }
             })
             .collect();
@@ -2915,12 +3114,42 @@ impl App {
             self.run_here = items.into_iter().next();
             return;
         }
+        let coordination_run = if matches!(req.placement, Placement::Set(..)) {
+            let members: Vec<_> = items
+                .iter()
+                .enumerate()
+                .map(|(i, item)| crate::coordination::MemberInput {
+                    name: item.title.clone(),
+                    harness: item.harness,
+                    repo: item.cwd.clone(),
+                    lead: i == 0,
+                })
+                .collect();
+            match crate::coordination::Store::start_run(&req.label, &members) {
+                Ok(run) => {
+                    for (item, identity) in items.iter_mut().zip(run.identities) {
+                        item.coordination = Some(identity);
+                    }
+                    Some(run.run_id)
+                }
+                Err(e) => {
+                    self.toast(
+                        ToastKind::Error,
+                        format!("No se pudo iniciar la coordinación: {e:#}"),
+                    );
+                    return;
+                }
+            }
+        } else {
+            None
+        };
         match env.launch(&items, req.placement) {
             Ok(tokens) => {
                 self.record_handoffs(&req, &items);
                 let n = tokens.len();
                 self.batches.push(Batch {
                     label: req.label.clone(),
+                    coordination_run,
                     tokens: tokens.into_iter().map(|(t, _)| t).collect(),
                     confirmed: 0,
                     born: Instant::now(),
@@ -2932,7 +3161,12 @@ impl App {
                 };
                 self.toast(ToastKind::Info, format!("{what} {}…", req.label));
             }
-            Err(e) => self.toast(ToastKind::Error, format!("No se pudo abrir: {e:#}")),
+            Err(e) => {
+                if let Some(run_id) = coordination_run {
+                    crate::coordination::Store::finish_run(&run_id, "failed");
+                }
+                self.toast(ToastKind::Error, format!("No se pudo abrir: {e:#}"));
+            }
         }
     }
 
@@ -3083,6 +3317,7 @@ impl App {
                         .map(|(i, r)| SetEntry {
                             repo: r.root.to_string_lossy().into_owned(),
                             cwd: None,
+                            branch: None,
                             session: if i == 1 {
                                 SessionRef::New
                             } else {
@@ -3244,14 +3479,6 @@ fn harness_fields(
                 FieldId::Name,
                 "Nombre",
                 o.name.as_deref().unwrap_or(""),
-                "opcional",
-            ));
-        }
-        if info.worktree {
-            f.push(Field::text(
-                FieldId::Worktree,
-                "Worktree",
-                o.worktree.as_deref().unwrap_or(""),
                 "opcional",
             ));
         }
@@ -3565,7 +3792,10 @@ mod tests {
         }
         app.on_key(key(KeyCode::Enter));
         let (items, placement, _) = &launched(&app)[0];
-        assert_eq!(*placement, Placement::Set(SetLayout::Tabs, SetWindow::New, PaneArrangement::Tiled, 60));
+        assert_eq!(
+            *placement,
+            Placement::Set(SetLayout::Tabs, SetWindow::New, PaneArrangement::Tiled, 60)
+        );
         assert_eq!(items[0].cwd, beta);
         assert_eq!(items[0].args, vec!["-r", "s3"]);
         assert_eq!(items[0].harness, Harness::Claude);
@@ -3708,6 +3938,7 @@ mod tests {
         let entry = |session: SessionRef, harness: Harness| SetEntry {
             repo: beta.to_string_lossy().into_owned(),
             cwd: None,
+            branch: None,
             session,
             harness,
             title: None,
@@ -4180,6 +4411,7 @@ mod tests {
         let entry = |session: SessionRef| SetEntry {
             repo: beta.to_string_lossy().into_owned(),
             cwd: None,
+            branch: None,
             session,
             harness: Harness::Codex,
             title: None,
@@ -4248,6 +4480,7 @@ mod tests {
         let entry = SetEntry {
             repo: beta.to_string_lossy().into_owned(),
             cwd: None,
+            branch: None,
             session: SessionRef::New,
             harness: Harness::Claude,
             title: None,

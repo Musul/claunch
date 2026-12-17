@@ -252,6 +252,13 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
     let mut hints: Vec<(&str, &str)> = match (&app.modal, app.stack.last()) {
         (Some(Modal::Usage(m)), _) => super::limits_view::panel_hints(app, m),
         (Some(Modal::Handoff(m)), _) => super::handoff_view::modal_hints(app, m),
+        (Some(Modal::BranchPicker(_)), _) => vec![
+            ("↑↓", "rama"),
+            ("/", "buscar"),
+            ("r", "actualizar"),
+            ("⏎", "anclar"),
+            ("esc", "volver"),
+        ],
         (Some(Modal::Options(m)), _) => {
             let mut v = vec![("↑↓", "campo"), ("←→", "cambiar"), ("⏎", "confirmar")];
             // Solo donde se aplican los predeterminados: una sesión nueva.
@@ -352,15 +359,23 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
                 ("esc", "volver"),
             ]
         }
-        (None, Some(Screen::SetEditor { .. })) => vec![
-            ("↑↓", "mover"),
-            ("←→", "cambiar"),
-            ("⏎", "editar/abrir"),
-            ("a", "añadir"),
-            ("⇧↑↓", "reordenar"),
-            ("d", "quitar"),
-            ("esc", "volver"),
-        ],
+        (None, Some(Screen::SetEditor { row, set, .. })) => {
+            let entry_selected = app
+                .editor_rows(*set)
+                .get(*row)
+                .is_some_and(|r| matches!(r, EdRow::Entry(_)));
+            let mut v = vec![
+                ("↑↓", "mover"),
+                ("←→", "cambiar"),
+                ("⏎", "editar/abrir"),
+                ("a", "añadir"),
+            ];
+            if entry_selected {
+                v.push(("b", "anclar rama"));
+            }
+            v.extend([("⇧↑↓", "reordenar"), ("d", "quitar"), ("esc", "volver")]);
+            v
+        }
     };
     // Atajos de la v0.5 (límites, traspaso): delante de «?» o, si no hay, de
     // «esc». En Inicio, delante del mapa o de «n»: el pie se corta por la
@@ -1105,6 +1120,9 @@ fn draw_editor(
                 if e.options.fork {
                     meta.push("fork".into());
                 }
+                if let Some(branch) = &e.branch {
+                    meta.push(format!("rama {branch}"));
+                }
                 let dir = paths::display(&e.launch_dir());
                 meta.push(dir);
                 let l2 = vec![
@@ -1219,7 +1237,10 @@ fn draw_layout_preview(
     };
     if s.layout == SetLayout::Panes {
         caption.push_str(&format!(" · {}", s.pane_arrangement.label().to_lowercase()));
-        if matches!(s.pane_arrangement, PaneArrangement::MainLeft | PaneArrangement::MainTop) {
+        if matches!(
+            s.pane_arrangement,
+            PaneArrangement::MainLeft | PaneArrangement::MainTop
+        ) {
             caption.push_str(&format!(" {}%", s.pane_main_size));
         }
     }
@@ -1587,8 +1608,7 @@ fn draw_map(f: &mut Frame, app: &mut App, area: Rect, sel: &mut Option<String>, 
             f,
             left,
             &format!(
-                "No hay sesiones activas ni mensajes entre sesiones en las últimas {wlabel}. \
-                 Cuando una sesión le escriba a otra (SendMessage), aparecerán aquí conectadas."
+                "No hay sesiones activas en este momento. Las conexiones entre sets aparecen aquí mientras sus agentes estén abiertos."
             ),
         );
         if let Some(r) = right {
@@ -1622,6 +1642,15 @@ fn draw_map(f: &mut Frame, app: &mut App, area: Rect, sel: &mut Option<String>, 
     let edge_color = |e: &crate::data::graph::Edge| {
         let age = now - e.last_ms;
         let touches = si.is_some_and(|s| e.from == s || e.to == s);
+        if e.cross_set {
+            return if touches { AMBER } else { AMBER };
+        }
+        if e.delegation {
+            return GREEN;
+        }
+        if e.coordination {
+            return ACCENT_SOFT;
+        }
         let base = if age < HOT_MS {
             hot
         } else if age < 15 * 60_000 {
@@ -1902,7 +1931,20 @@ fn draw_map_detail(
                 let other = &g.nodes[if out { e.to } else { e.from }];
                 let hot = now - e.last_ms < HOT_MS;
                 let arrow = if out { "→ " } else { "← " };
-                let right = format!(" {} · {}", e.count, util::relative_time(e.last_ms, now));
+                let right = format!(
+                    "{}{} · {}",
+                    if e.cross_set {
+                        " otro set ·"
+                    } else if e.delegation {
+                        " sub sesión ·"
+                    } else if e.coordination {
+                        " coordinación ·"
+                    } else {
+                        ""
+                    },
+                    e.count,
+                    util::relative_time(e.last_ms, now)
+                );
                 let name_w = w.saturating_sub(util::width(&right) + 3);
                 lines.push(split_line(
                     vec![
@@ -1950,6 +1992,10 @@ fn draw_map_detail(
                 Span::styled(" cerrada  ", faint()),
                 Span::styled("◇", dim()),
                 Span::styled(" otra máquina  ", faint()),
+                Span::styled("━", Style::new().fg(AMBER)),
+                Span::styled(" otro set  ", faint()),
+                Span::styled("━", Style::new().fg(GREEN)),
+                Span::styled(" sub sesión", faint()),
                 Span::styled("↳", dim()),
                 Span::styled(" subagentes", faint()),
             ]),
@@ -1978,9 +2024,69 @@ fn draw_modal(f: &mut Frame, app: &mut App, area: Rect) {
         Modal::Help => draw_help(f, area),
         Modal::Usage(m) => super::limits_view::draw_panel(f, area, app, m),
         Modal::Handoff(m) => super::handoff_view::draw_modal(f, area, app, m),
+        Modal::BranchPicker(m) => draw_branch_picker(f, area, app, m),
     };
     app.fx.modal(rect);
     app.modal = Some(modal);
+}
+
+fn draw_branch_picker(f: &mut Frame, area: Rect, app: &App, m: &BranchPickerModal) -> Rect {
+    let rows = App::branch_rows(&m.branches, m.filter.text());
+    let height = (rows.len() as u16 + 8).clamp(10, area.height.saturating_sub(2));
+    let rect = widgets::centered(area, 74, height);
+    let repo = app.cfg.sets[m.set].entries[m.entry].repo.clone();
+    let set_name = app.cfg.sets[m.set].name.clone();
+    let title = Line::from(vec![
+        Span::styled(" ⎇ ", bold(ACCENT)),
+        Span::styled("Anclar conversación · ", bold(TEXT)),
+        Span::styled(util::truncate(&set_name, 42), dim()),
+    ]);
+    let inner = widgets::modal_frame(f, rect, title, ACCENT);
+    let mut lines = vec![
+        Line::from(Span::styled(
+            util::truncate(&repo, inner.width as usize),
+            faint(),
+        )),
+        Line::from(vec![
+            Span::styled("Buscar  ", dim()),
+            Span::styled(m.filter.text(), text()),
+            Span::styled(
+                if m.filter.editing {
+                    "▏"
+                } else {
+                    "  / para escribir"
+                },
+                faint(),
+            ),
+        ]),
+    ];
+    let selected = app.cfg.sets[m.set].entries[m.entry].branch.as_deref();
+    let visible_rows = inner.height.saturating_sub(3) as usize;
+    let start = m.list.idx.saturating_sub(visible_rows.saturating_sub(1));
+    for (idx, branch) in rows.iter().enumerate().skip(start).take(visible_rows) {
+        let focused = idx == m.list.idx;
+        let (name, current) = match branch {
+            Some(branch) => (branch.as_str(), selected == Some(branch.as_str())),
+            None => ("Sin anclar", selected.is_none()),
+        };
+        let style = if focused { bold(TEXT) } else { text() };
+        lines.push(Line::from(vec![
+            Span::styled(if focused { "▌ " } else { "  " }, accent()),
+            Span::styled(
+                if current { "◆ " } else { "  " },
+                if current { accent() } else { faint() },
+            ),
+            Span::styled(name.to_string(), style),
+        ]));
+    }
+    if rows.is_empty() || m.branches.is_empty() {
+        lines.push(Line::from(Span::styled(
+            "No hay ramas locales que coincidan.",
+            faint(),
+        )));
+    }
+    f.render_widget(Paragraph::new(lines), inner);
+    rect
 }
 
 fn draw_options(f: &mut Frame, area: Rect, m: &OptionsModal) -> Rect {

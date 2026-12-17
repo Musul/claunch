@@ -501,6 +501,8 @@ fn live(now: i64) -> HashMap<String, LiveSession> {
                 subagents,
                 processes: Vec::new(),
                 set_name: None,
+                coordination_run_id: None,
+                coordination_member_id: None,
                 external: i == 15,
             };
             (d.id.to_string(), l)
@@ -637,6 +639,7 @@ fn sets() -> Vec<SessionSet> {
     let entry = |repo: usize, session: SessionRef, harness: Harness, color: &str| SetEntry {
         repo: repo_root(repo).to_string_lossy().into_owned(),
         cwd: None,
+        branch: None,
         session,
         harness,
         title: None,

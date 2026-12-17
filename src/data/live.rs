@@ -49,6 +49,8 @@ pub struct LiveSession {
     pub processes: Vec<TrackedProcess>,
     /// Set que inició esta sesión, si se abrió desde uno.
     pub set_name: Option<String>,
+    pub coordination_run_id: Option<String>,
+    pub coordination_member_id: Option<String>,
     /// Abierta fuera de claunch y detectada por su proceso (marca «ext»; ver
     /// `external`). Solo la pone `external::Tracker`.
     pub external: bool,
@@ -153,6 +155,8 @@ pub fn scan(claude_home: &Path) -> HashMap<String, LiveSession> {
                 subagents: 0,
                 processes: Vec::new(),
                 set_name: None,
+                coordination_run_id: None,
+                coordination_member_id: None,
                 external: false,
             },
         );
@@ -188,6 +192,10 @@ pub struct Marker {
     pub title: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub set_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coordination_run_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coordination_member_id: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub processes: Vec<TrackedProcess>,
     #[serde(rename = "startedAt", default)]
@@ -240,6 +248,8 @@ pub fn publish(
         cwd_real,
         title: spec.title.clone(),
         set_name: spec.set_name.clone(),
+        coordination_run_id: spec.coordination.as_ref().map(|i| i.run_id.clone()),
+        coordination_member_id: spec.coordination.as_ref().map(|i| i.member_id.clone()),
         processes: Vec::new(),
         started_ms,
     };
@@ -563,6 +573,7 @@ mod tests {
             pid,
             proc_start,
             session_id: Some("abc".into()),
+            coordination: None,
             cwd: "/r/app".into(),
             title: "App".into(),
             started_ms,

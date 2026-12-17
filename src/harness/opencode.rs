@@ -36,7 +36,6 @@ pub const INFO: Info = Info {
     color: "#E28FB5",
     fork: false,
     name: false,
-    worktree: false,
     model: ModelInput::None,
     permissions: &[
         Perm {

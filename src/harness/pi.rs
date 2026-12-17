@@ -29,7 +29,6 @@ pub const INFO: Info = Info {
     color: "#B997E0",
     fork: true,
     name: true,
-    worktree: false,
     model: ModelInput::Free("anthropic/claude-sonnet-5-5"),
     // Pi no tiene permisos interactivos ni sandbox: son perfiles de herramientas.
     permissions: &[

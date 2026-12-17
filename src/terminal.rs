@@ -192,7 +192,9 @@ pub fn tmux_invocations(
             "-c".to_string(),
             cwd(it),
             "-n".into(),
-            tmux_arg(&it.title),
+            // En un set, el nombre de la ventana identifica al grupo. El
+            // título de cada conversación queda visible en el borde del pane.
+            tmux_arg(it.set_name.as_deref().unwrap_or(&it.title)),
             tmux_arg(&sh_join(cmd)),
         ]);
         a
@@ -201,6 +203,22 @@ pub fn tmux_invocations(
         Placement::Set(SetLayout::Panes, _, arrangement, main_size) if items.len() > 1 => {
             let sep = || ";".to_string();
             let mut a = new_window(items[0].0, &items[0].1, false);
+            a.extend([
+                sep(),
+                "select-pane".into(),
+                "-T".into(),
+                tmux_arg(&items[0].0.title),
+                sep(),
+                "set-option".into(),
+                "-w".into(),
+                "pane-border-status".into(),
+                "top".into(),
+                sep(),
+                "set-option".into(),
+                "-w".into(),
+                "pane-border-format".into(),
+                " #{pane_title} ".into(),
+            ]);
             for (it, cmd) in &items[1..] {
                 a.extend([
                     sep(),
@@ -209,21 +227,42 @@ pub fn tmux_invocations(
                     "-c".into(),
                     cwd(it),
                     tmux_arg(&sh_join(cmd)),
+                    sep(),
+                    "select-pane".into(),
+                    "-T".into(),
+                    tmux_arg(&it.title),
                 ]);
                 // Reparte tras cada división: sin espacio, la siguiente fallaría.
                 a.extend([sep(), "select-layout".into(), "tiled".into()]);
             }
-            a.extend([sep(), "select-pane".into(), "-t".into(), "{top-left}".into()]);
-            a.extend([sep(), "select-layout".into(), arrangement.tmux_layout().into()]);
+            a.extend([
+                sep(),
+                "select-pane".into(),
+                "-t".into(),
+                "{top-left}".into(),
+            ]);
+            a.extend([
+                sep(),
+                "select-layout".into(),
+                arrangement.tmux_layout().into(),
+            ]);
             if arrangement == PaneArrangement::MainLeft {
                 a.extend([
-                    sep(), "resize-pane".into(), "-t".into(), "{top-left}".into(),
-                    "-x".into(), format!("{main_size}%"),
+                    sep(),
+                    "resize-pane".into(),
+                    "-t".into(),
+                    "{top-left}".into(),
+                    "-x".into(),
+                    format!("{main_size}%"),
                 ]);
             } else if arrangement == PaneArrangement::MainTop {
                 a.extend([
-                    sep(), "resize-pane".into(), "-t".into(), "{top-left}".into(),
-                    "-y".into(), format!("{main_size}%"),
+                    sep(),
+                    "resize-pane".into(),
+                    "-t".into(),
+                    "{top-left}".into(),
+                    "-y".into(),
+                    format!("{main_size}%"),
                 ]);
             }
             vec![a]
@@ -538,6 +577,7 @@ mod tests {
             fixed_title: false,
             session_id: None,
             first_prompt: false,
+            coordination: None,
         }
     }
 
@@ -571,7 +611,10 @@ mod tests {
             ]]
         );
 
-        let inv = tmux_invocations(&items, Placement::Set(SetLayout::Tabs, SetWindow::New, PaneArrangement::Tiled, 60));
+        let inv = tmux_invocations(
+            &items,
+            Placement::Set(SetLayout::Tabs, SetWindow::New, PaneArrangement::Tiled, 60),
+        );
         assert_eq!(inv.len(), 2);
         assert!(!inv[0].contains(&"-d".to_string()));
         assert_eq!(&inv[1][..2], ["new-window", "-d"]);
@@ -587,7 +630,15 @@ mod tests {
             .iter()
             .map(|i| (i, vec!["/bin/sh".to_string()]))
             .collect();
-        let inv = tmux_invocations(&items, Placement::Set(SetLayout::Panes, SetWindow::Current, PaneArrangement::Tiled, 60));
+        let inv = tmux_invocations(
+            &items,
+            Placement::Set(
+                SetLayout::Panes,
+                SetWindow::Current,
+                PaneArrangement::Tiled,
+                60,
+            ),
+        );
         assert_eq!(inv.len(), 1);
         let s = inv[0].join(" ");
         assert!(s.starts_with("new-window -c /r/0 -n p0 '/bin/sh'"), "{s}");

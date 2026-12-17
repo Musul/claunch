@@ -1,8 +1,8 @@
-//! Servidor MCP local de solo lectura.
+//! Servidor MCP local de consulta y coordinación de sets.
 //!
 //! La primera superficie da a los agentes un contrato de herramientas estable
-//! para consultar sesiones, sets, arneses y límites. No crea ni modifica sets,
-//! no abre sesiones y no expone aprobación de planes.
+//! para consultar datos y coordinar miembros de una ejecución de set. Las
+//! herramientas de coordinación usan identidad acotada emitida por claunch.
 
 use std::io::{BufRead, Write};
 use std::process::{Command, Stdio};
@@ -140,18 +140,64 @@ fn initialize(id: &Value, params: &Value) -> Value {
             "protocolVersion":version,
             "capabilities":{"tools":{"listChanged":false}},
             "serverInfo":{"name":"claunch","version":env!("CARGO_PKG_VERSION")},
-            "instructions":"Servidor local de consulta. No puede abrir sesiones, modificar sets ni aprobar planes."
+            "instructions":"Servidor local claunch. Usa coordination_context al iniciar y revisa bandejas en cada turno. Las consultas a sets activos se entregan automáticamente como sub sesiones del arnés destino si está libre; quedan en cola hasta coordination_turn_finished si está ocupado. coordination_delegate abre una sub sesión con arnés local, repo miembro y rama elegida. Solo la puedes llamar cuando el usuario haya pedido explícitamente usar ese arnés para implementar; copia esa instrucción en user_authorization. No delegues por iniciativa propia. Las sub sesiones informan por el MCP y no leen historiales privados."
         }
     })
 }
 
 fn tools() -> Vec<Value> {
-    vec![
+    let mut tools = vec![
         json!({"name":"agents_list","title":"Agentes instalados","description":"Lista los arneses configurados, sus sesiones contadas y disponibilidad.","inputSchema":{"type":"object","properties":{},"additionalProperties":false}}),
         json!({"name":"sessions_list","title":"Sesiones","description":"Busca sesiones indexadas por arnés, repositorio o límite. Devuelve metadatos y estado abierto/cerrado, sin prompts.","inputSchema":{"type":"object","properties":{"harness":{"type":"string","description":"claude, codex, opencode, antigravity o pi"},"repo":{"type":"string","description":"Texto que coincide con nombre o ruta del repositorio"},"limit":{"type":"integer","minimum":1,"maximum":500}},"additionalProperties":false}}),
         json!({"name":"sets_list","title":"Sets configurados","description":"Lista sets y entradas sin abrir sesiones.","inputSchema":{"type":"object","properties":{},"additionalProperties":false}}),
         json!({"name":"usage_get","title":"Uso y cuotas","description":"Consulta el resumen de cuotas disponible en claunch. Puede usar las fuentes remotas configuradas por los propios arneses.","inputSchema":{"type":"object","properties":{"refresh_antigravity":{"type":"boolean","description":"Solicita expresamente una consulta nueva a Antigravity; puede tardar."}},"additionalProperties":false}}),
-    ]
+        json!({"name":"coordination_context","title":"Contexto de coordinación","description":"Identidad, miembros, repositorios y tareas del set actual. No acepta un set_id: la identidad se obtiene de claunch.","inputSchema":{"type":"object","properties":{},"additionalProperties":false}}),
+        json!({"name":"coordination_messages_read","title":"Leer buzón del set","description":"Lee mensajes nuevos dirigidos a este miembro y mensajes generales desde un cursor.","inputSchema":{"type":"object","properties":{"after_id":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1,"maximum":200}},"additionalProperties":false}}),
+        json!({"name":"coordination_message_send","title":"Enviar mensaje al set","description":"Envía una decisión, resultado, bloqueo o mensaje general dentro del set actual. Usa una idempotency_key estable para reintentos.","inputSchema":{"type":"object","properties":{"to_member_id":{"type":"string"},"kind":{"type":"string","enum":["message","decision","blocker","result"]},"message":{"type":"string","minLength":1,"maxLength":12000},"idempotency_key":{"type":"string","minLength":1,"maxLength":120}},"required":["message","idempotency_key"],"additionalProperties":false}}),
+        json!({"name":"coordination_tasks_list","title":"Listar tareas del set","description":"Consulta tareas y responsables del set actual.","inputSchema":{"type":"object","properties":{},"additionalProperties":false}}),
+        json!({"name":"coordination_task_create","title":"Asignar tarea","description":"El principal crea y asigna una tarea a un miembro existente del set. No puede ampliar el conjunto de repositorios o miembros.","inputSchema":{"type":"object","properties":{"assignee_member_id":{"type":"string"},"title":{"type":"string","minLength":1,"maxLength":200},"instructions":{"type":"string","minLength":1,"maxLength":16000},"idempotency_key":{"type":"string","minLength":1,"maxLength":120}},"required":["assignee_member_id","title","instructions","idempotency_key"],"additionalProperties":false}}),
+        json!({"name":"coordination_task_update","title":"Actualizar tarea","description":"El responsable actualiza el estado de su tarea y puede publicar una nota al buzón compartido.","inputSchema":{"type":"object","properties":{"task_id":{"type":"string"},"status":{"type":"string","enum":["todo","in_progress","blocked","done"]},"note":{"type":"string","maxLength":12000}},"required":["task_id","status"],"additionalProperties":false}}),
+        json!({"name":"coordination_proposal_create","title":"Proponer un cambio compartido","description":"Crea una propuesta pendiente para contratos o decisiones que afectan otros miembros.","inputSchema":{"type":"object","properties":{"title":{"type":"string","minLength":1,"maxLength":200},"proposal":{"type":"string","minLength":1,"maxLength":16000},"idempotency_key":{"type":"string","minLength":1,"maxLength":120}},"required":["title","proposal","idempotency_key"],"additionalProperties":false}}),
+        json!({"name":"coordination_proposals_list","title":"Ver propuestas","description":"Consulta propuestas y decisiones del set actual.","inputSchema":{"type":"object","properties":{},"additionalProperties":false}}),
+        json!({"name":"coordination_sets_list","title":"Sets activos","description":"Lista otros sets activos consultables, con su identidad opaca de ejecución.","inputSchema":{"type":"object","properties":{},"additionalProperties":false}}),
+        json!({"name":"coordination_cross_set_send","title":"Consultar otro set","description":"Envía una pregunta explícita al principal de otro set activo. No comparte historial de chat.","inputSchema":{"type":"object","properties":{"target_run_id":{"type":"string"},"message":{"type":"string","minLength":1,"maxLength":12000},"idempotency_key":{"type":"string","minLength":1,"maxLength":120}},"required":["target_run_id","message","idempotency_key"],"additionalProperties":false}}),
+        json!({"name":"coordination_cross_set_inbox","title":"Bandeja entre sets","description":"Lee preguntas entrantes y respuestas a consultas emitidas por este miembro.","inputSchema":{"type":"object","properties":{},"additionalProperties":false}}),
+        json!({"name":"coordination_cross_set_reply","title":"Responder consulta externa","description":"Responde una pregunta entrante que fue dirigida a este miembro.","inputSchema":{"type":"object","properties":{"request_id":{"type":"string"},"message":{"type":"string","minLength":1,"maxLength":12000},"idempotency_key":{"type":"string","minLength":1,"maxLength":120}},"required":["request_id","message","idempotency_key"],"additionalProperties":false}}),
+        json!({"name":"coordination_turn_finished","title":"Terminar turno","description":"Marca el agente libre y despacha consultas que esperaban el fin de su trabajo.","inputSchema":{"type":"object","properties":{},"additionalProperties":false}}),
+        json!({"name":"coordination_branches_list","title":"Ramas del repo miembro","description":"Lista ramas locales de un repo miembro autorizado; usa los ids de coordination_context.","inputSchema":{"type":"object","properties":{"repo_member_id":{"type":"string"}},"required":["repo_member_id"],"additionalProperties":false}}),
+        json!({"name":"coordination_delegate","title":"Delegar a otro arnés","description":"Abre una sub sesión con un arnés instalado en la rama seleccionada de un repo miembro del set. Úsala solo si el usuario pidió explícitamente ese arnés.","inputSchema":{"type":"object","properties":{"harness":{"type":"string","enum":["claude","codex","opencode","antigravity"]},"repo_member_id":{"type":"string"},"branch":{"type":"string"},"instructions":{"type":"string","minLength":1,"maxLength":16000},"user_authorization":{"type":"string","minLength":12,"maxLength":500},"idempotency_key":{"type":"string","minLength":1,"maxLength":120}},"required":["harness","repo_member_id","branch","instructions","user_authorization","idempotency_key"],"additionalProperties":false}}),
+    ];
+
+    // Codex exige aprobación para herramientas MCP sin anotaciones cuando el
+    // modo es `auto`. Con `approval_policy = "never"` las rechaza con
+    // "MCP tool call requires approval". Declaramos los efectos reales: las
+    // lecturas no mutan estado; las escrituras de coordinación solo alteran
+    // el buzón/plan local y respetan la identidad y el alcance del set.
+    for tool in &mut tools {
+        let Some(name) = tool.get("name").and_then(Value::as_str) else {
+            continue;
+        };
+        let read_only = matches!(
+            name,
+            "agents_list"
+                | "sessions_list"
+                | "sets_list"
+                | "usage_get"
+                | "coordination_context"
+                | "coordination_messages_read"
+                | "coordination_tasks_list"
+                | "coordination_proposals_list"
+                | "coordination_sets_list"
+                | "coordination_cross_set_inbox"
+                | "coordination_branches_list"
+        );
+        tool["annotations"] = json!({
+            "readOnlyHint": read_only,
+            "destructiveHint": false,
+            "openWorldHint": false
+        });
+    }
+    tools
 }
 
 fn call_tool(id: &Value, params: &Value) -> Value {
@@ -165,12 +211,26 @@ fn call_tool(id: &Value, params: &Value) -> Value {
     if !args.is_object() {
         return error(id.clone(), -32602, "arguments debe ser un objeto");
     }
-    let result = match name {
-        "agents_list" => run_cli(&["agents".into(), "--json".into()]),
-        "sessions_list" => sessions_call(&args),
-        "sets_list" => run_cli(&["sets".into(), "--json".into()]),
-        "usage_get" => usage_call(&args),
-        _ => return error(id.clone(), -32602, "herramienta desconocida"),
+    let result = if name.starts_with("coordination_") {
+        let Some(token) = crate::coordination::mcp_token() else {
+            return error(
+                id.clone(),
+                -32003,
+                "esta sesión no pertenece a una ejecución de set activa",
+            );
+        };
+        crate::coordination::Store::open()
+            .and_then(|mut store| store.tool(name, &args, &token))
+            .map(|v| serde_json::to_string_pretty(&v).unwrap_or_else(|_| "{}".into()))
+            .map_err(|e| format!("{e:#}"))
+    } else {
+        match name {
+            "agents_list" => run_cli(&["agents".into(), "--json".into()]),
+            "sessions_list" => sessions_call(&args),
+            "sets_list" => run_cli(&["sets".into(), "--json".into()]),
+            "usage_get" => usage_call(&args),
+            _ => return error(id.clone(), -32602, "herramienta desconocida"),
+        }
     };
     match result {
         Ok(text) => {

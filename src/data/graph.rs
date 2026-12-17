@@ -1,8 +1,6 @@
 //! Grafo de sesiones: quién habla con quién.
 //!
-//! Nodos: sesiones vivas de esta máquina y todo extremo que haya intercambiado
-//! mensajes en la ventana elegida (sesiones locales ya cerradas, sesiones de
-//! otras máquinas por Remote Control). Aristas: mensajes `SendMessage` y los
+//! Nodos: sesiones vivas de esta máquina. Aristas: mensajes `SendMessage` y los
 //! recibidos con `origin.kind = "peer"`. Un mensaje entre dos sesiones locales
 //! queda en ambos historiales, así que cada sentido cuenta el máximo de los dos
 //! lados en vez de sumarlos.
@@ -57,6 +55,9 @@ pub struct Edge {
     pub to: usize,
     pub count: u32,
     pub last_ms: i64,
+    pub cross_set: bool,
+    pub coordination: bool,
+    pub delegation: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -199,16 +200,11 @@ pub fn build(
         }
     }
 
-    // Nodos: vivos + extremos con mensajes.
+    // El mapa operativo muestra procesos vivos; los historiales se consultan
+    // desde la búsqueda de sesiones, no como agentes activos.
     let mut last: HashMap<String, i64> = HashMap::new();
     for l in live.values() {
         last.entry(session_key(&l.session_id)).or_insert(0);
-    }
-    for ((a, b), side) in &sides {
-        for k in [a, b] {
-            let e = last.entry(k.clone()).or_insert(0);
-            *e = (*e).max(side.last);
-        }
     }
     let mut nodes: Vec<Node> = last
         .into_iter()
@@ -246,9 +242,46 @@ pub fn build(
                 to: *pos.get(b.as_str())?,
                 count: side.out.max(side.inc),
                 last_ms: side.last,
+                cross_set: false,
+                coordination: false,
+                delegation: false,
             })
         })
         .collect();
+    let member_sessions: HashMap<&str, &str> = live
+        .values()
+        .filter_map(|session| {
+            Some((
+                session.coordination_member_id.as_deref()?,
+                session.session_id.as_str(),
+            ))
+        })
+        .collect();
+    for link in crate::coordination::map_links(now_ms - window_ms) {
+        let (Some(from_id), Some(to_id)) = (
+            member_sessions.get(link.from_member.as_str()),
+            member_sessions.get(link.to_member.as_str()),
+        ) else {
+            continue;
+        };
+        let (Some(&from), Some(&to)) = (
+            pos.get(session_key(from_id).as_str()),
+            pos.get(session_key(to_id).as_str()),
+        ) else {
+            continue;
+        };
+        if from != to {
+            edges.push(Edge {
+                from,
+                to,
+                count: 1,
+                last_ms: link.created_ms,
+                cross_set: link.kind == "cross_set",
+                coordination: true,
+                delegation: link.kind == "delegation",
+            });
+        }
+    }
     edges.sort_by_key(|e| (e.from, e.to));
     Graph {
         nodes,
@@ -288,10 +321,13 @@ fn node(
             .map(|s| s.meta.harness)
             .or(l.map(|l| l.harness))
             .unwrap_or_default();
+        let set = l.and_then(|l| l.set_name.as_deref());
         let sub = if repo.is_empty() {
-            harness.tag().to_string()
+            set.map(|s| format!("{} · set {s}", harness.label()))
+                .unwrap_or_else(|| harness.label().to_string())
         } else {
-            format!("{} · {repo}", harness.tag())
+            set.map(|s| format!("{} · {repo} · set {s}", harness.label()))
+                .unwrap_or_else(|| format!("{} · {repo}", harness.label()))
         };
         let status = match l {
             Some(l) if l.is_busy() => Status::Busy,

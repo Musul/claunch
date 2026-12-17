@@ -520,7 +520,7 @@ impl State {
             })
             .unwrap_or_default();
         let id = session.unwrap_or_else(|| format!("claunch:{}", m.pid));
-        live.entry(id.clone()).or_insert(LiveSession {
+        let session = live.entry(id.clone()).or_insert(LiveSession {
             harness: m.harness,
             pid: m.pid,
             session_id: id,
@@ -530,9 +530,18 @@ impl State {
             name: Some(m.title).filter(|t| !t.is_empty()),
             started_ms: m.started_ms,
             processes: m.processes,
-            set_name: m.set_name,
+            set_name: m.set_name.clone(),
             ..Default::default()
         });
+        if session.set_name.is_none() {
+            session.set_name = m.set_name;
+        }
+        if session.coordination_run_id.is_none() {
+            session.coordination_run_id = m.coordination_run_id;
+        }
+        if session.coordination_member_id.is_none() {
+            session.coordination_member_id = m.coordination_member_id;
+        }
     }
 
     /// Sesión de cada aviso sin id (sesiones nuevas de un harness que no deja

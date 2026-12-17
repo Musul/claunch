@@ -240,6 +240,9 @@ pub struct SetEntry {
     /// Carpeta de arranque si no es la raíz (subcarpeta o worktree).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
+    /// Rama local a la que queda anclada esta conversación dentro del set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
     pub session: SessionRef,
     /// Harness de la sesión; sin indicar, Claude Code.
     #[serde(default, skip_serializing_if = "Harness::is_claude")]
@@ -600,6 +603,7 @@ mod tests {
                 SetEntry {
                     repo: r"c:\r\app".into(),
                     cwd: None,
+                    branch: None,
                     session: SessionRef::Latest,
                     harness: Harness::Claude,
                     title: Some("App".into()),
@@ -612,6 +616,7 @@ mod tests {
                 SetEntry {
                     repo: r"c:\r\vm".into(),
                     cwd: Some(r"c:\r\vm\infra".into()),
+                    branch: Some("release".into()),
                     session: SessionRef::Id("0f6c2b1e-5d4a-4c3b-9a8e-7d6f5e4c3b2a".into()),
                     harness: Harness::Codex,
                     title: None,

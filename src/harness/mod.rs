@@ -79,7 +79,6 @@ pub struct Info {
     /// Acepta un nombre al crear la sesión.
     pub name: bool,
     /// Puede crear la sesión en un git worktree nuevo.
-    pub worktree: bool,
     pub model: ModelInput,
     /// Modos de permisos; el primero, de valor vacío, es «por defecto».
     pub permissions: &'static [Perm],

@@ -3,9 +3,12 @@
 
 mod claude_settings;
 mod config;
+mod coordination;
 mod data;
+mod git;
 mod handoff;
 mod harness;
+mod integrations;
 mod launch;
 mod log;
 mod mcp;
@@ -31,6 +34,11 @@ uso:
                                 sesiones indexadas, su repo y estado en vivo
   claunch sets [--json]          sets configurados y sus entradas
   claunch mcp serve --stdio      servidor MCP local (herramientas de consulta)
+  claunch integrations [install|status]
+                                instala o inspecciona MCP y skills en los arneses
+  claunch coordination proposals
+  claunch coordination [approve|reject] <id>
+                                revisa propuestas de coordinación (decisión humana)
   claunch bypass [status|on|off] [--yes]
                                 bypass global de permisos de Claude (~/.claude/settings.json)
   claunch usage [--json] [--agy]
@@ -70,6 +78,8 @@ fn main() -> ExitCode {
         Some("sessions") => report(ui::sessions(rest)),
         Some("sets") => report(ui::sets(rest)),
         Some("mcp") => mcp::cli(rest),
+        Some("integrations") => integrations::cli(rest),
+        Some("coordination") => coordination::cli(rest),
         Some("usage") => data::limits::cli(rest),
         Some("snapshot") => report(ui::snapshot(rest)),
         Some("demo") => report(ui::run_demo()),

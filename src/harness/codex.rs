@@ -35,7 +35,6 @@ pub const INFO: Info = Info {
     color: "#7FC4C0",
     fork: true,
     name: false,
-    worktree: false,
     model: ModelInput::Free("gpt-5.5"),
     permissions: &[
         Perm {

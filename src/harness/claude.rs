@@ -25,7 +25,6 @@ pub const INFO: Info = Info {
     color: "#D97757",
     fork: true,
     name: true,
-    worktree: true,
     model: ModelInput::Choice(&["", "fable", "opus", "sonnet", "haiku"]),
     permissions: &[
         Perm {
