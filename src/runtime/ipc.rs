@@ -151,6 +151,16 @@ pub fn serve() -> anyhow::Result<()> {
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
     listener.set_nonblocking(true)?;
     let stopping = Arc::new(AtomicBool::new(false));
+    let monitor_stopping = Arc::clone(&stopping);
+    let monitor = std::thread::spawn(move || {
+        while !monitor_stopping.load(Ordering::Acquire) {
+            crate::data::monitor_processes_once();
+            let until = Instant::now() + Duration::from_millis(500);
+            while !monitor_stopping.load(Ordering::Acquire) && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+    });
     while !stopping.load(Ordering::Acquire) {
         match listener.accept() {
             Ok((stream, _)) => {
@@ -167,6 +177,7 @@ pub fn serve() -> anyhow::Result<()> {
             Err(err) => crate::warn_log!("supervisor IPC accept: {err}"),
         }
     }
+    let _ = monitor.join();
     let _ = std::fs::remove_file(path);
     Ok(())
 }

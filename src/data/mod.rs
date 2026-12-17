@@ -466,11 +466,16 @@ impl State {
             .into_iter()
             .filter(|m| self.cfg.home(m.harness).is_some())
             .collect();
-        let process_snapshot = procs::list();
-        let now = crate::util::now_ms();
-        for marker in &mut markers {
-            if refresh_process_inventory(marker, &process_snapshot, now) {
-                live::save(&self.cfg.markers, marker);
+        // El supervisor persistente actualiza los árboles aunque esta TUI no
+        // esté abierta. Conservamos el sondeo en el cliente como fallback si
+        // el supervisor no está disponible (Windows o error de IPC).
+        if !crate::runtime::client::monitoring_active() {
+            let process_snapshot = procs::list();
+            let now = crate::util::now_ms();
+            for marker in &mut markers {
+                if refresh_process_inventory(marker, &process_snapshot, now) {
+                    live::save(&self.cfg.markers, marker);
+                }
             }
         }
         // Procesos que abrió claunch: ni ellos ni sus descendientes son externos.
@@ -719,6 +724,27 @@ fn refresh_process_inventory(
         crate::warn_log!("process-history: no se pudo guardar el inventario: {err:#}");
     }
     changed
+}
+
+/// Una pasada de supervisión, ejecutada por el daemon Unix en segundo plano.
+/// El inventario contiene identidad y nombre; nunca lee ni guarda argv.
+pub(crate) fn monitor_processes_once() {
+    let dir = live::markers_dir();
+    let mut markers = live::scan_markers(&dir);
+    if markers.is_empty() {
+        return;
+    }
+    let snapshot = procs::list();
+    if snapshot.is_empty() {
+        // Un fallo o una plataforma sin inventario no demuestra terminación.
+        return;
+    }
+    let now = crate::util::now_ms();
+    for marker in &mut markers {
+        if refresh_process_inventory(marker, &snapshot, now) {
+            live::save(&dir, marker);
+        }
+    }
 }
 
 /// Subagente activo: su `.jsonl` cambió hace menos de esto.

@@ -10,9 +10,10 @@ claunch supervisor start
 claunch supervisor stop
 ```
 
-El CLI y MCP lo inician al guardar eventos si aún no está activo. `serve` inicia
-el proceso en primer plano para diagnóstico. `stop` cierra el listener de forma
-ordenada; el siguiente cliente puede volver a iniciarlo.
+El CLI y MCP lo inician al guardar eventos si aún no está activo; `claunch run`
+también lo inicia al abrir una sesión administrada. `serve` inicia el proceso en
+primer plano para diagnóstico. `stop` cierra el listener de forma ordenada; el
+siguiente cliente puede volver a iniciarlo.
 
 ## IPC y almacenamiento
 
@@ -33,8 +34,12 @@ ordenada; el siguiente cliente puede volver a iniciarlo.
 ## Alcance actual
 
 El daemon persiste eventos de procesos observados y se mantiene separado de la
-TUI. Todavía no administra ejecuciones de comandos, captura salida, tareas,
-permisos, conversaciones ni jobs remotos; tampoco implementa el IPC de named
-pipes de Windows. Esas partes siguen pendientes en F1/F2. El rastreo actual
-parte de sondeos del árbol de procesos, así que comandos más breves que el
-intervalo de sondeo pueden no aparecer.
+TUI. Mientras haya marcadores de sesiones abiertas, sondea el árbol local cada
+500 ms y archiva las transiciones aunque la TUI esté cerrada. Si el daemon no
+está disponible, la TUI conserva su sondeo como alternativa. Todavía no
+administra ejecuciones de comandos, captura salida, tareas, permisos,
+conversaciones ni jobs remotos; tampoco implementa el IPC de named pipes de
+Windows. Esas partes siguen pendientes en F1/F2. El rastreo actual parte de
+sondeos del árbol de procesos, así que comandos más breves que el intervalo
+pueden no aparecer; tampoco descubre procesos iniciados fuera del árbol
+administrado ni garantiza observar todos los comandos del arnés.

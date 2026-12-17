@@ -16,6 +16,12 @@ mod ipc {
     pub fn ping() -> anyhow::Result<Option<u32>> {
         Ok(None)
     }
+    pub fn monitoring_active() -> bool {
+        false
+    }
+    pub fn ensure_monitoring() -> anyhow::Result<()> {
+        anyhow::bail!("la supervisión persistente aún no está disponible en esta plataforma")
+    }
 }
 #[cfg(unix)]
 mod store;
@@ -62,6 +68,24 @@ pub fn cli(args: &[String]) -> ExitCode {
 
 pub(crate) mod client {
     use crate::data::process_history::ProcessEvent;
+
+    pub fn monitoring_active() -> bool {
+        #[cfg(unix)]
+        {
+            return super::ipc::ping().is_ok_and(|pid| pid.is_some());
+        }
+        #[cfg(not(unix))]
+        false
+    }
+
+    pub fn ensure_monitoring() -> anyhow::Result<()> {
+        #[cfg(unix)]
+        {
+            return super::ipc::start();
+        }
+        #[cfg(not(unix))]
+        anyhow::bail!("la supervisión persistente aún no está disponible en esta plataforma")
+    }
 
     #[cfg(unix)]
     pub fn append_events(events: &[ProcessEvent]) -> anyhow::Result<()> {
