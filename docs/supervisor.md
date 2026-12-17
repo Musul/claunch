@@ -42,4 +42,6 @@ conversaciones ni jobs remotos; tampoco implementa el IPC de named pipes de
 Windows. Esas partes siguen pendientes en F1/F2. El rastreo actual parte de
 sondeos del árbol de procesos, así que comandos más breves que el intervalo
 pueden no aparecer; tampoco descubre procesos iniciados fuera del árbol
-administrado ni garantiza observar todos los comandos del arnés.
+administrado ni garantiza observar todos los comandos del arnés. El proceso raíz
+del arnés se apunta al lanzarlo y su exit code se toma del `wait` local; la
+captura de hijos muy breves sigue sujeta al intervalo de sondeo.

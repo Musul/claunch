@@ -247,6 +247,25 @@ pub fn publish(
         .ok()
         .map(|p| p.to_string_lossy().into_owned())
         .filter(|real| crate::paths::key(Path::new(real)) != crate::paths::key(&spec.cwd));
+    let root_process = process_started(pid).map(|proc_start| TrackedProcess {
+        pid,
+        parent_pid: std::process::id(),
+        name: spec
+            .program
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| spec.program.to_string_lossy().into_owned()),
+        started_ms,
+        proc_start,
+        first_seen_ms: started_ms,
+        last_seen_ms: started_ms,
+        state: "running".into(),
+        ended_ms: None,
+        exit_code: None,
+        set_name: spec.set_name.clone(),
+        coordination_run_id: spec.coordination.as_ref().map(|i| i.run_id.clone()),
+        coordination_member_id: spec.coordination.as_ref().map(|i| i.member_id.clone()),
+    });
     let marker = Marker {
         harness: spec.harness,
         pid,
@@ -259,7 +278,7 @@ pub fn publish(
         set_name: spec.set_name.clone(),
         coordination_run_id: spec.coordination.as_ref().map(|i| i.run_id.clone()),
         coordination_member_id: spec.coordination.as_ref().map(|i| i.member_id.clone()),
-        processes: Vec::new(),
+        processes: root_process.into_iter().collect(),
         started_ms,
     };
     let path = dir.join(format!("{pid}.json"));
