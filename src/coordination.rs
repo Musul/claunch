@@ -11,6 +11,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::data::process_history::ProcessEvent;
 use crate::harness::Harness;
 use crate::paths;
 
@@ -74,6 +75,41 @@ pub fn map_links(since_ms: i64) -> Vec<MapLink> {
     })
     .and_then(|rows| rows.collect::<Result<Vec<_>, _>>())
     .unwrap_or_default()
+}
+
+/// Publica un cambio de proceso observado en el buzón privado del miembro que
+/// inició la sesión. El evento nunca incluye argv ni salida de herramientas.
+pub fn publish_runtime_event(event: &ProcessEvent) -> anyhow::Result<bool> {
+    let (Some(run_id), Some(member_id)) = (
+        event.coordination_run_id.as_deref(),
+        event.coordination_member_id.as_deref(),
+    ) else {
+        return Ok(false);
+    };
+    let store = Store::open()?;
+    let exists: bool = store.conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM set_member WHERE id=?1 AND run_id=?2)",
+        params![member_id, run_id],
+        |row| row.get(0),
+    )?;
+    if !exists {
+        return Ok(false);
+    }
+    let payload = serde_json::to_string(event)?;
+    let inserted = store.conn.execute(
+        "INSERT OR IGNORE INTO runtime_event(event_key,run_id,member_id,kind,payload,occurred_ms,observed_ms)
+         VALUES (?1,?2,?3,?4,?5,?6,?7)",
+        params![
+            event.event_id,
+            run_id,
+            member_id,
+            event.kind,
+            payload,
+            event.occurred_ms,
+            event.observed_ms
+        ],
+    )?;
+    Ok(inserted > 0)
 }
 
 pub struct Store {
@@ -153,6 +189,17 @@ impl Store {
                 created_ms INTEGER NOT NULL,
                 UNIQUE(run_id, sender_id, idempotency_key)
             );
+            CREATE TABLE IF NOT EXISTS runtime_event (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                event_key TEXT NOT NULL UNIQUE,
+                run_id TEXT NOT NULL REFERENCES set_run(id) ON DELETE CASCADE,
+                member_id TEXT NOT NULL REFERENCES set_member(id) ON DELETE CASCADE,
+                kind TEXT NOT NULL,
+                payload TEXT NOT NULL,
+                occurred_ms INTEGER NOT NULL,
+                observed_ms INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS runtime_event_member_cursor ON runtime_event(run_id,member_id,id);
             CREATE TABLE IF NOT EXISTS routed_message (
                 id TEXT PRIMARY KEY,
                 from_run TEXT NOT NULL REFERENCES set_run(id),
@@ -313,6 +360,7 @@ impl Store {
             "coordination_skills_list" => self.skills_list(&member),
             "coordination_skill_read" => self.skill_read(&member, args),
             "coordination_messages_read" => self.messages_read(&member, args),
+            "coordination_runtime_events_read" => self.runtime_events_read(&member, args),
             "coordination_message_send" => self.message_send(&member, args),
             "coordination_tasks_list" => self.tasks_list(&member),
             "coordination_task_create" => self.task_create(&member, args),
@@ -793,6 +841,32 @@ impl Store {
             .and_then(|m| m.get("id").and_then(Value::as_i64))
             .unwrap_or(after);
         Ok(json!({"messages":messages,"next_after_id":next}))
+    }
+
+    fn runtime_events_read(&self, member: &Member, args: &Value) -> anyhow::Result<Value> {
+        let after = args
+            .get("after_id")
+            .and_then(Value::as_i64)
+            .unwrap_or(0)
+            .max(0);
+        let limit = args
+            .get("limit")
+            .and_then(Value::as_u64)
+            .unwrap_or(50)
+            .clamp(1, 200) as i64;
+        let mut stmt = self.conn.prepare(
+            "SELECT id,payload FROM runtime_event WHERE run_id=?1 AND member_id=?2 AND id>?3 ORDER BY id LIMIT ?4",
+        )?;
+        let rows = stmt.query_map(params![member.run_id, member.id, after, limit], |row| {
+            let payload: String = row.get(1)?;
+            Ok(json!({"id":row.get::<_,i64>(0)?,"event":serde_json::from_str::<Value>(&payload).unwrap_or(Value::Null)}))
+        })?;
+        let events = rows.collect::<Result<Vec<_>, _>>()?;
+        let next = events
+            .last()
+            .and_then(|value| value.get("id").and_then(Value::as_i64))
+            .unwrap_or(after);
+        Ok(json!({"events":events,"next_after_id":next}))
     }
 
     fn message_send(&mut self, member: &Member, args: &Value) -> anyhow::Result<Value> {

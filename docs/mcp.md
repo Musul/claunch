@@ -22,6 +22,7 @@ Pi no está habilitado para coordinación automática.
 | `sets_list` | Ninguno | Sets configurados y entradas sin abrirlos (`sets --json`). |
 | `usage_get` | `refresh_antigravity` opcional | Límites y consumo (`usage --json`). Si se activa, pregunta explícitamente a Antigravity y puede tardar. |
 | `coordination_context` | Ninguno | Identidad acotada, miembro y sesión vinculada (si se conoce), rol, repo, tareas e instrucciones del set actual. |
+| `coordination_runtime_events_read` | `after_id`, `limit` opcionales | Eventos durables de procesos locales vinculados a este miembro: inicio/fin, exit code disponible, separación y recuperación. El cursor permite releer sin duplicar; argv y salida no se incluyen. |
 | `coordination_skills_list`, `coordination_skill_read` | `skill_id` devuelto por la lista | Descubre y lee skills disponibles en los directorios locales del usuario y del repo para el arnés autenticado (por ejemplo, contexto de `mac-build`). El contenido se devuelve como referencia; no se instala ni ejecuta. |
 | `coordination_set_propose` | Nombre, miembros `{repo, harness, branch?, title?}`, clave idempotente | Solo el principal propone un set nuevo. No cambia la configuración hasta la aprobación humana con `claunch coordination approve <id>`; al abrirlo, la primera conversación reanudada queda como principal; si todas son nuevas, lo será la primera. |
 | `coordination_proposals_list` | Ninguno | Lee propuestas y decisiones de la ejecución del set actual. |
@@ -46,9 +47,11 @@ prompts ni salidas de herramientas.
 
 `process_history.events` asigna un `event_id` y secuencia por sesión; incluye
 inicio, finalización, separación del árbol del arnés y reingreso, con hora,
-identidad PID/arranque, resultado disponible y set/miembro de origen. Son eventos
-que el agente consulta al listar sesiones; todavía no hay suscripción push. En
-Unix, el historial se replica al supervisor persistente local; ver
+identidad PID/arranque, resultado disponible y set/miembro de origen. Los
+eventos de procesos del miembro también quedan en su bandeja privada y se leen
+con `coordination_runtime_events_read`; es una consulta con cursor, no una
+suscripción push. En Unix, el historial se replica al supervisor persistente
+local; ver
 [`supervisor.md`](supervisor.md).
 
 El catálogo de skills solo recorre las carpetas estándar del usuario y del repo,

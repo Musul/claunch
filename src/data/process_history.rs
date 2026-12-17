@@ -180,6 +180,11 @@ pub fn archive(marker: &Marker) -> anyhow::Result<()> {
     {
         crate::warn_log!("process-history: no se pudieron replicar eventos al supervisor: {err:#}");
     }
+    for event in &appended {
+        if let Err(err) = crate::coordination::publish_runtime_event(event) {
+            crate::warn_log!("process-history: no se pudo notificar evento al miembro: {err:#}");
+        }
+    }
     Ok(())
 }
 
