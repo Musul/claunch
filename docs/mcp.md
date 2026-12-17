@@ -47,7 +47,9 @@ prompts ni salidas de herramientas.
 `process_history.events` asigna un `event_id` y secuencia por sesión; incluye
 inicio, finalización, separación del árbol del arnés y reingreso, con hora,
 identidad PID/arranque, resultado disponible y set/miembro de origen. Son eventos
-que el agente consulta al listar sesiones; todavía no hay suscripción push.
+que el agente consulta al listar sesiones; todavía no hay suscripción push. En
+Unix, el historial se replica al supervisor persistente local; ver
+[`supervisor.md`](supervisor.md).
 
 El catálogo de skills solo recorre las carpetas estándar del usuario y del repo,
 no sigue enlaces simbólicos y expone ids opacos, no rutas para lectura arbitraria.

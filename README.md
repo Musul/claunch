@@ -234,6 +234,9 @@ claunch agents               # agentes detectados: ejecutable, datos y sesiones 
 claunch sessions --json      # sesiones, repo, rama y estado (--harness / --repo / --limit)
 claunch sets --json          # sets configurados; solo lectura
 claunch mcp serve --stdio    # herramientas MCP de consulta y coordinación
+claunch supervisor status   # estado del supervisor local
+claunch supervisor start    # lo inicia en segundo plano
+claunch supervisor stop     # lo cierra sin borrar sus eventos
 claunch usage                # límites y consumo de hoy de todos los agentes (--agy pregunta también a Antigravity)
 claunch usage --json         # lo mismo en JSON, un objeto por agente (formato nuevo de la 0.5: docs/limites.md)
 claunch demo                 # la interfaz con datos de ejemplo (para mostrarla)
@@ -247,6 +250,8 @@ claunch setup --uninstall    # borra los perfiles de Windows Terminal
 `claunch sessions --json`, `claunch sets --json` y `claunch mcp serve --stdio`
 permiten consultar sesiones, sets, arneses y límites; en sets activos, el MCP
 también enruta tareas y consultas. Ver [docs/mcp.md](docs/mcp.md).
+El supervisor Unix conserva eventos de proceso aunque cierres la interfaz;
+consulta el alcance actual en [docs/supervisor.md](docs/supervisor.md).
 
 ### Pantallas
 
@@ -554,4 +559,4 @@ Para ensayar sin publicar (p. ej. tras tocar `release.yml`): Actions → release
 - `install.ps1` / `install.sh`: instaladores de un comando (Windows / Linux).
 - `assets/`: icono del ejecutable (`claunch.ico`, `claunch.res`) y el script que los genera; `build.rs` lo enlaza en Windows.
 - `legacy/cc.sh`: la función `cc` de Git Bash anterior.
-- `docs/`: capturas (`img/`), agentes compatibles (`agentes.md`), límites (`limites.md`), traspaso (`traspaso.md`), sesiones abiertas fuera (`sesiones-externas.md`), diagnóstico del problema de `/resume` y memoria asociada.
+- `docs/`: capturas (`img/`), agentes compatibles (`agentes.md`), límites (`limites.md`), traspaso (`traspaso.md`), sesiones abiertas fuera (`sesiones-externas.md`), supervisor (`supervisor.md`), diagnóstico del problema de `/resume` y memoria asociada.

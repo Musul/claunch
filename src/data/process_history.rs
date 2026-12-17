@@ -28,6 +28,8 @@ struct History {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProcessEvent {
+    #[serde(default = "event_schema_version")]
+    pub schema_version: u16,
     pub event_id: String,
     pub sequence: u64,
     pub kind: String,
@@ -42,6 +44,10 @@ pub struct ProcessEvent {
     pub occurred_ms: i64,
     pub observed_ms: i64,
     pub exit_code: Option<i32>,
+}
+
+fn event_schema_version() -> u16 {
+    1
 }
 
 fn path(harness: Harness, session_id: &str) -> PathBuf {
@@ -146,6 +152,7 @@ pub fn archive(marker: &Marker) -> anyhow::Result<()> {
     for (offset, e) in new_events.iter_mut().enumerate() {
         e.sequence = next.saturating_add(offset as u64);
     }
+    let appended = new_events.clone();
     history.events.extend(new_events);
     let mut processes: HashMap<(u32, String), TrackedProcess> = prior;
     for process in &marker.processes {
@@ -167,6 +174,12 @@ pub fn archive(marker: &Marker) -> anyhow::Result<()> {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
     }
+    #[cfg(unix)]
+    if !appended.is_empty()
+        && let Err(err) = crate::runtime::client::append_events(&appended)
+    {
+        crate::warn_log!("process-history: no se pudieron replicar eventos al supervisor: {err:#}");
+    }
     Ok(())
 }
 
@@ -179,6 +192,7 @@ fn event(
     occurred_ms: i64,
 ) -> ProcessEvent {
     ProcessEvent {
+        schema_version: 1,
         event_id: uuid::Uuid::new_v4().to_string(),
         sequence: 0,
         kind: kind.to_string(),
@@ -208,14 +222,39 @@ pub fn load(
     session_id: &str,
 ) -> (Vec<TrackedProcess>, Option<String>, Vec<ProcessEvent>) {
     let path = path(harness, session_id);
-    let Ok(bytes) = std::fs::read(path) else {
-        return (Vec::new(), None, Vec::new());
-    };
-    match serde_json::from_slice::<History>(&bytes) {
-        Ok(history) => (history.processes, history.set_name, history.events),
+    let mut history = match std::fs::read(&path) {
+        Ok(bytes) => match serde_json::from_slice::<History>(&bytes) {
+            Ok(history) => history,
+            Err(err) => {
+                crate::warn_log!("process-history: historial ilegible: {err}");
+                History::default()
+            }
+        },
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => History::default(),
         Err(err) => {
-            crate::warn_log!("process-history: historial ilegible: {err}");
-            (Vec::new(), None, Vec::new())
+            crate::warn_log!("process-history: no se pudo leer {}: {err}", path.display());
+            History::default()
+        }
+    };
+    let mut sequences: std::collections::HashSet<(String, u64)> = history
+        .events
+        .iter()
+        .map(|e| (e.session_id.clone(), e.sequence))
+        .collect();
+    let supervisor_db = crate::paths::data_dir()
+        .join("runtime")
+        .join("supervisor.sqlite3");
+    if path.exists() || supervisor_db.exists() {
+        for event in crate::runtime::client::list_events(session_id, 0, 500) {
+            if sequences.insert((event.session_id.clone(), event.sequence)) {
+                history.events.push(event);
+            }
         }
     }
+    history.events.sort_by_key(|e| e.sequence);
+    if history.events.len() > 2_000 {
+        let drop = history.events.len() - 2_000;
+        history.events.drain(..drop);
+    }
+    (history.processes, history.set_name, history.events)
 }

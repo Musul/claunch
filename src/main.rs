@@ -13,6 +13,7 @@ mod launch;
 mod log;
 mod mcp;
 mod paths;
+mod runtime;
 mod setup;
 mod terminal;
 mod ui;
@@ -34,6 +35,8 @@ uso:
                                 sesiones indexadas, su repo y estado en vivo
   claunch sets [--json]          sets configurados y sus entradas
   claunch mcp serve --stdio      servidor MCP local (consulta y coordinación)
+  claunch supervisor [status|start|stop|serve]
+                                núcleo persistente local (IPC y registro de eventos)
   claunch integrations [install|status]
                                 instala o inspecciona MCP y skills en los arneses
   claunch coordination proposals
@@ -78,6 +81,7 @@ fn main() -> ExitCode {
         Some("sessions") => report(ui::sessions(rest)),
         Some("sets") => report(ui::sets(rest)),
         Some("mcp") => mcp::cli(rest),
+        Some("supervisor") => runtime::cli(rest),
         Some("integrations") => integrations::cli(rest),
         Some("coordination") => coordination::cli(rest),
         Some("usage") => data::limits::cli(rest),
