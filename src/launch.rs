@@ -661,6 +661,9 @@ fn run_spec(spec: &RunSpec, set_title: bool, markers: &Path) -> anyhow::Result<i
     // ficha con el set de origen. Para otros harness también aporta liveness.
     let marker = crate::data::live::publish(markers, spec, child.id(), started_ms);
     let status = child.wait();
+    if let Some(m) = marker.as_deref() {
+        crate::data::live::finish_marker(m, status.as_ref().ok().and_then(|s| s.code()));
+    }
     if let Some(m) = marker {
         let _ = std::fs::remove_file(m);
     }

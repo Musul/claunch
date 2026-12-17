@@ -1875,23 +1875,35 @@ fn draw_map_detail(
                     dim(),
                 )));
             }
-            if let Some(l) = node.session_id.as_deref().and_then(|id| app.live.get(id))
-                && !l.processes.is_empty()
-            {
-                let running = l.processes.iter().filter(|p| p.state == "running").count();
-                let ended = l.processes.iter().filter(|p| p.state == "ended").count();
-                let detached = l.processes.iter().filter(|p| p.state == "detached").count();
-                lines.push(Line::from(Span::styled(
-                    format!(
-                        "Procesos · {running} activos · {ended} finalizados · {detached} separados"
-                    ),
-                    bold(TEXT_DIM),
-                )));
-                for proc in l.processes.iter().filter(|p| p.state == "running").take(3) {
+            if let Some(id) = node.session_id.as_deref() {
+                let live = app.live.get(id);
+                let archived = app.catalog.session(id);
+                let processes = live
+                    .map(|l| l.processes.as_slice())
+                    .filter(|ps| !ps.is_empty())
+                    .or_else(|| archived.map(|s| s.processes.as_slice()))
+                    .unwrap_or_default();
+                if !processes.is_empty() {
+                    let running = processes.iter().filter(|p| p.state == "running").count();
+                    let ended = processes.iter().filter(|p| p.state == "ended").count();
+                    let detached = processes.iter().filter(|p| p.state == "detached").count();
                     lines.push(Line::from(Span::styled(
-                        format!("↳ {} · pid {}", proc.name, proc.pid),
-                        dim(),
+                        format!(
+                            "Procesos · {running} activos · {ended} finalizados · {detached} separados"
+                        ),
+                        bold(TEXT_DIM),
                     )));
+                    for proc in processes.iter().rev().take(3) {
+                        let set = proc
+                            .set_name
+                            .as_deref()
+                            .or_else(|| live.and_then(|l| l.set_name.as_deref()));
+                        let set = set.map(|name| format!(" · set {name}")).unwrap_or_default();
+                        lines.push(Line::from(Span::styled(
+                            format!("↳ {} · pid {} · {}{}", proc.name, proc.pid, proc.state, set),
+                            dim(),
+                        )));
+                    }
                 }
             }
             if node.last_ms > 0 {

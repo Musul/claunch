@@ -18,7 +18,7 @@ Pi no está habilitado para coordinación automática.
 | Herramienta | Argumentos | Resultado |
 |---|---|---|
 | `agents_list` | Ninguno | Arneses, configuración, sesiones contadas y disponibilidad (`agents --json`). |
-| `sessions_list` | `harness`, `repo`, `limit` opcionales | Sesiones indexadas, repo, rama y estado; incluye el inventario observado de procesos y el set de origen; omite prompts y argumentos (`sessions --json`). |
+| `sessions_list` | `harness`, `repo`, `limit` opcionales | Sesiones indexadas, repo, rama y estado; incluye inventario durable de procesos observados por sesión/set; omite prompts, argumentos y salida de procesos (`sessions --json`). |
 | `sets_list` | Ninguno | Sets configurados y entradas sin abrirlos (`sets --json`). |
 | `usage_get` | `refresh_antigravity` opcional | Límites y consumo (`usage --json`). Si se activa, pregunta explícitamente a Antigravity y puede tardar. |
 | `coordination_context` | Ninguno | Identidad acotada, miembro y sesión vinculada (si se conoce), rol, repo, tareas e instrucciones del set actual. |

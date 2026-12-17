@@ -6,6 +6,7 @@ pub mod external;
 pub mod graph;
 pub mod limits;
 pub mod live;
+pub mod process_history;
 mod procs;
 pub mod prompt_index;
 pub mod repos;
@@ -44,6 +45,9 @@ pub struct Session {
     pub worktree: Option<String>,
     /// Origen y destinos de traspaso (ver `handoff::decorate`).
     pub handoff: crate::handoff::Marks,
+    /// Último inventario durable de procesos observados bajo esta sesión.
+    pub processes: Vec<live::TrackedProcess>,
+    pub process_set_name: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -117,6 +121,7 @@ impl Catalog {
             repo.sessions.push(sessions.len());
             repo.last_activity_ms = repo.last_activity_ms.max(m.mtime_ms);
             let launch_cwd = m.harness.launch_cwd(Path::new(cwd));
+            let (processes, process_set_name) = process_history::load(m.harness, &m.id);
             sessions.push(Session {
                 cwd_exists: launch_cwd.is_dir(),
                 launch_cwd,
@@ -125,6 +130,8 @@ impl Catalog {
                 subpath: p.subpath.clone(),
                 worktree: p.worktree.clone(),
                 handoff: Default::default(),
+                processes,
+                process_set_name,
             });
         }
 
@@ -668,12 +675,21 @@ fn refresh_process_inventory(
             last_seen_ms: now,
             state: "running".into(),
             ended_ms: None,
+            exit_code: None,
+            set_name: marker.set_name.clone(),
+            coordination_run_id: marker.coordination_run_id.clone(),
+            coordination_member_id: marker.coordination_member_id.clone(),
         });
         item.parent_pid = proc.ppid;
         item.name.clone_from(&proc.name);
         item.last_seen_ms = now;
         item.state = "running".into();
         item.ended_ms = None;
+        item.set_name.clone_from(&marker.set_name);
+        item.coordination_run_id
+            .clone_from(&marker.coordination_run_id);
+        item.coordination_member_id
+            .clone_from(&marker.coordination_member_id);
         marker.processes.push(item);
     }
     for ((pid, proc_start), mut item) in prior {

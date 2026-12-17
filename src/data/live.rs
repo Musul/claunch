@@ -67,10 +67,19 @@ pub struct TrackedProcess {
     pub proc_start: String,
     pub first_seen_ms: i64,
     pub last_seen_ms: i64,
-    /// `running` o `ended` (ya no aparece bajo la sesión en un escaneo).
+    /// `running`, `ended` o `detached` (sigue vivo fuera del árbol del arnés).
     pub state: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ended_ms: Option<i64>,
+    /// Código de salida cuando claunch pudo esperar al proceso raíz.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub set_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coordination_run_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coordination_member_id: Option<String>,
 }
 
 impl LiveSession {
@@ -319,7 +328,11 @@ pub fn scan_markers(dir: &Path) -> Vec<Marker> {
         };
         match serde_json::from_str::<Marker>(&text) {
             Ok(m) if process_alive(m.pid, m.proc_start.as_deref()) => out.push(m),
-            Ok(_) => {
+            Ok(mut marker) => {
+                complete_processes(&mut marker, None);
+                if let Err(err) = crate::data::process_history::archive(&marker) {
+                    crate::warn_log!("live: no se pudo archivar procesos de sesión: {err:#}");
+                }
                 let _ = std::fs::remove_file(&path);
             }
             // Ilegible (truncado, o de una versión que esta no entiende): se
@@ -337,6 +350,58 @@ pub fn scan_markers(dir: &Path) -> Vec<Marker> {
     }
     out.sort_by_key(|m| (m.started_ms, m.pid));
     out
+}
+
+/// Finaliza y archiva el inventario antes de borrar el marcador al terminar el
+/// proceso raíz. Los procesos descendientes que siguen vivos quedan separados.
+pub fn finish_marker(path: &Path, exit_code: Option<i32>) {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return;
+    };
+    let Ok(mut marker) = serde_json::from_str::<Marker>(&text) else {
+        return;
+    };
+    complete_processes(&mut marker, exit_code);
+    if let Err(err) = write_marker(path, &marker) {
+        crate::warn_log!(
+            "live: no se pudo cerrar marcador {}: {err:#}",
+            path.display()
+        );
+    }
+    if let Err(err) = crate::data::process_history::archive(&marker) {
+        crate::warn_log!("live: no se pudo archivar procesos: {err:#}");
+    }
+}
+
+fn complete_processes(marker: &mut Marker, exit_code: Option<i32>) {
+    let now = crate::util::now_ms();
+    for process in &mut marker.processes {
+        let is_root = process.pid == marker.pid
+            && marker
+                .proc_start
+                .as_deref()
+                .is_none_or(|start| start == process.proc_start);
+        let alive = process_alive(process.pid, Some(&process.proc_start));
+        process.state = if is_root || !alive {
+            "ended"
+        } else {
+            "detached"
+        }
+        .into();
+        if process.state == "ended" {
+            process.ended_ms.get_or_insert(now);
+        }
+        if is_root {
+            process.exit_code = exit_code;
+        }
+        process.set_name.clone_from(&marker.set_name);
+        process
+            .coordination_run_id
+            .clone_from(&marker.coordination_run_id);
+        process
+            .coordination_member_id
+            .clone_from(&marker.coordination_member_id);
+    }
 }
 
 /// Hora de creación de un proceso en el formato que valida [`process_alive`]
