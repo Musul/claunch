@@ -23,6 +23,8 @@ Pi no está habilitado para coordinación automática.
 | `usage_get` | `refresh_antigravity` opcional | Límites y consumo (`usage --json`). Si se activa, pregunta explícitamente a Antigravity y puede tardar. |
 | `coordination_context` | Ninguno | Identidad acotada, miembros, tareas e instrucciones del set actual. |
 | `coordination_skills_list`, `coordination_skill_read` | `skill_id` devuelto por la lista | Descubre y lee skills disponibles en los directorios locales del usuario y del repo para el arnés autenticado (por ejemplo, contexto de `mac-build`). El contenido se devuelve como referencia; no se instala ni ejecuta. |
+| `coordination_set_propose` | Nombre, miembros `{repo, harness, branch?, title?}`, clave idempotente | Solo el principal propone un set nuevo. No cambia la configuración hasta la aprobación humana con `claunch coordination approve <id>`; el primer miembro será principal al abrirlo. |
+| `coordination_proposals_list` | Ninguno | Lee propuestas y decisiones de la ejecución del set actual. |
 | `coordination_message_send`, `coordination_task_create` | Miembro destinatario o responsable, texto, clave idempotente | Guarda y entrega el trabajo como sub sesión del arnés destino; si está ocupado, lo deja en cola. |
 | `coordination_sets_list`, `coordination_cross_set_send` | `target_run_id`, pregunta y clave idempotente | Dirige una consulta al principal de otro set y activa una sub sesión cuando queda libre. |
 | `coordination_cross_set_inbox`, `coordination_cross_set_reply` | `request_id` y respuesta | Lee y responde consultas entre sets; la respuesta también activa o encola una sub sesión del solicitante. |
@@ -60,6 +62,13 @@ genérica para un cliente que acepta servidores MCP stdio:
   }
 }
 ```
+
+Codex filtra las variables de entorno de sus servidores MCP stdio. `claunch
+integrations install` agrega `CLAUNCH_COORDINATION_TOKEN`, `CLAUNCH_SET_RUN_ID`
+y `CLAUNCH_SET_MEMBER_ID` a `env_vars` para que el proceso MCP reciba la
+identidad efímera del miembro. Los valores de esos tokens nunca se escriben en
+`config.toml`. Después de reparar o instalar la integración, reinicia Codex y
+abre el miembro desde el set para que su proceso herede la identidad correcta.
 
 En clientes que usan `mcp_servers`, conserva la misma ruta y argumentos bajo ese
 nombre. Si claunch no está en el `PATH` del agente, configura la ruta absoluta al

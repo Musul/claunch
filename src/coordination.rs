@@ -130,6 +130,7 @@ impl Store {
                 run_id TEXT NOT NULL REFERENCES set_run(id) ON DELETE CASCADE,
                 author_id TEXT NOT NULL REFERENCES set_member(id),
                 idempotency_key TEXT NOT NULL,
+                kind TEXT NOT NULL DEFAULT 'change',
                 title TEXT NOT NULL,
                 body TEXT NOT NULL,
                 status TEXT NOT NULL,
@@ -189,6 +190,17 @@ impl Store {
             CREATE INDEX IF NOT EXISTS message_cursor ON message(run_id, id);
             CREATE INDEX IF NOT EXISTS task_member ON task(run_id, assignee_id, status);",
         )?;
+        let has_kind: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('proposal') WHERE name='kind')",
+            [],
+            |r| r.get(0),
+        )?;
+        if !has_kind {
+            conn.execute(
+                "ALTER TABLE proposal ADD COLUMN kind TEXT NOT NULL DEFAULT 'change'",
+                [],
+            )?;
+        }
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -293,6 +305,7 @@ impl Store {
             "coordination_task_create" => self.task_create(&member, args),
             "coordination_task_update" => self.task_update(&member, args),
             "coordination_proposal_create" => self.proposal_create(&member, args),
+            "coordination_set_propose" => self.set_propose(&member, args),
             "coordination_proposals_list" => self.proposals_list(&member),
             "coordination_sets_list" => self.sets_list(&member),
             "coordination_cross_set_send" => self.cross_set_send(&member, args),
@@ -905,8 +918,8 @@ impl Store {
         let body = required_text(args, "proposal", MAX_TASK)?;
         let idem = required_text(args, "idempotency_key", 120)?;
         self.conn.execute(
-            "INSERT OR IGNORE INTO proposal(id,run_id,author_id,idempotency_key,title,body,status,created_ms)
-             VALUES (?1,?2,?3,?4,?5,?6,'pending',?7)",
+            "INSERT OR IGNORE INTO proposal(id,run_id,author_id,idempotency_key,kind,title,body,status,created_ms)
+             VALUES (?1,?2,?3,?4,'change',?5,?6,'pending',?7)",
             params![uuid::Uuid::new_v4().to_string(), member.run_id, member.id, idem, title, body, crate::util::now_ms()],
         )?;
         let id: String = self.conn.query_row(
@@ -917,13 +930,121 @@ impl Store {
         Ok(json!({"proposal_id":id,"status":"pending"}))
     }
 
+    fn set_propose(&self, member: &Member, args: &Value) -> anyhow::Result<Value> {
+        if member.role != "lead" {
+            bail!("solo el principal puede proponer un set nuevo");
+        }
+        let name = required_text(args, "name", 100)?;
+        let idem = required_text(args, "idempotency_key", 120)?;
+        let entries = args
+            .get("members")
+            .and_then(Value::as_array)
+            .filter(|xs| !xs.is_empty() && xs.len() <= 12)
+            .ok_or_else(|| anyhow::anyhow!("members debe contener entre 1 y 12 miembros"))?;
+        let mut set_entries = Vec::with_capacity(entries.len());
+        let mut occupied = std::collections::HashSet::new();
+        for (index, value) in entries.iter().enumerate() {
+            let Some(object) = value.as_object() else {
+                bail!("members[{index}] debe ser un objeto");
+            };
+            let repo = object
+                .get("repo")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && s.len() <= 4096)
+                .ok_or_else(|| anyhow::anyhow!("members[{index}].repo inválido"))?;
+            let path = std::fs::canonicalize(repo)
+                .with_context(|| format!("no se encuentra el repo propuesto: {repo}"))?;
+            if !path.is_dir() || !path.join(".git").exists() {
+                bail!(
+                    "{} no parece ser la raíz de un repositorio Git",
+                    path.display()
+                );
+            }
+            let harness_id = object
+                .get("harness")
+                .and_then(Value::as_str)
+                .unwrap_or("claude");
+            let harness = Harness::parse(harness_id)
+                .ok_or_else(|| anyhow::anyhow!("arnés desconocido en members[{index}]"))?;
+            let branch = object
+                .get("branch")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            if let Some(branch) = &branch {
+                let branches = crate::git::local_branches(&path)?;
+                if !branches.iter().any(|b| b == branch) {
+                    bail!(
+                        "la rama `{branch}` no existe localmente en {}",
+                        path.display()
+                    );
+                }
+            }
+            let key = format!(
+                "{}\0{}",
+                crate::paths::key(&path),
+                branch.as_deref().unwrap_or("")
+            );
+            if !occupied.insert(key) {
+                bail!(
+                    "el set repite el mismo repo y rama; usa ramas distintas para aislar miembros"
+                );
+            }
+            let title = object
+                .get("title")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| {
+                    format!(
+                        "{} · {}",
+                        harness.tag(),
+                        path.file_name().unwrap_or_default().to_string_lossy()
+                    )
+                });
+            if title.len() > 200 {
+                bail!("members[{index}].title supera 200 bytes");
+            }
+            set_entries.push(crate::config::SetEntry {
+                repo: path.to_string_lossy().into_owned(),
+                cwd: None,
+                branch,
+                session: crate::config::SessionRef::New,
+                harness,
+                title: Some(title),
+                tab_color: None,
+                options: Default::default(),
+            });
+        }
+        let set = crate::config::SessionSet {
+            name: name.clone(),
+            entries: set_entries,
+            ..Default::default()
+        };
+        let body = serde_json::to_string(&set)?;
+        self.conn.execute(
+            "INSERT OR IGNORE INTO proposal(id,run_id,author_id,idempotency_key,kind,title,body,status,created_ms)
+             VALUES (?1,?2,?3,?4,'set',?5,?6,'pending',?7)",
+            params![uuid::Uuid::new_v4().to_string(), member.run_id, member.id, idem, format!("Crear set: {name}"), body, crate::util::now_ms()],
+        )?;
+        let id: String = self.conn.query_row(
+            "SELECT id FROM proposal WHERE run_id=?1 AND author_id=?2 AND idempotency_key=?3",
+            params![member.run_id, member.id, idem],
+            |r| r.get(0),
+        )?;
+        Ok(json!({"proposal_id":id,"status":"pending","set_name":name,"members":set.entries.len()}))
+    }
+
     fn proposals_list(&self, member: &Member) -> anyhow::Result<Value> {
         let mut stmt = self.conn.prepare(
-            "SELECT p.id,p.title,p.body,p.status,p.author_id,m.name,p.decided_by,p.created_ms,p.decided_ms
+            "SELECT p.id,p.title,p.body,p.status,p.author_id,m.name,p.decided_by,p.created_ms,p.decided_ms,p.kind
              FROM proposal p JOIN set_member m ON m.id=p.author_id WHERE p.run_id=?1 ORDER BY p.created_ms,p.id",
         )?;
         let rows = stmt.query_map([&member.run_id], |r| Ok(json!({
-            "proposal_id":r.get::<_,String>(0)?,"title":r.get::<_,String>(1)?,"proposal":r.get::<_,String>(2)?,
+            "proposal_id":r.get::<_,String>(0)?,"title":r.get::<_,String>(1)?,"proposal":r.get::<_,String>(2)?,"kind":r.get::<_,String>(9)?,
             "status":r.get::<_,String>(3)?,"author_member_id":r.get::<_,String>(4)?,"author":r.get::<_,String>(5)?,
             "decided_by":r.get::<_,Option<String>>(6)?,"created_ms":r.get::<_,i64>(7)?,"decided_ms":r.get::<_,Option<i64>>(8)?
         })))?;
@@ -958,7 +1079,7 @@ pub fn cli(args: &[String]) -> std::process::ExitCode {
 fn pending_proposals() -> anyhow::Result<()> {
     let store = Store::open()?;
     let mut stmt = store.conn.prepare(
-        "SELECT p.id,r.name,p.title,m.name,p.body,p.created_ms FROM proposal p
+        "SELECT p.id,r.name,p.title,m.name,p.body,p.created_ms,p.kind FROM proposal p
          JOIN set_run r ON r.id=p.run_id JOIN set_member m ON m.id=p.author_id
          WHERE p.status='pending' ORDER BY p.created_ms,p.id",
     )?;
@@ -970,12 +1091,13 @@ fn pending_proposals() -> anyhow::Result<()> {
             r.get::<_, String>(3)?,
             r.get::<_, String>(4)?,
             r.get::<_, i64>(5)?,
+            r.get::<_, String>(6)?,
         ))
     })?;
     let mut count = 0;
     for row in rows {
-        let (id, set, title, author, body, created) = row?;
-        println!("{id}\t{set}\t{title}\t{author}\t{created}\n{body}\n");
+        let (id, set, title, author, body, created, kind) = row?;
+        println!("{id}\t{set}\t{kind}\t{title}\t{author}\t{created}\n{body}\n");
         count += 1;
     }
     if count == 0 {
@@ -986,6 +1108,40 @@ fn pending_proposals() -> anyhow::Result<()> {
 
 fn human_decide(id: &str, decision: &str) -> anyhow::Result<()> {
     let store = Store::open()?;
+    if decision == "approved" {
+        let proposal: Option<(String, String)> = store
+            .conn
+            .query_row(
+                "SELECT kind,body FROM proposal WHERE id=?1 AND status='pending'",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        if let Some((kind, body)) = proposal
+            && kind == "set"
+        {
+            let set: crate::config::SessionSet = serde_json::from_str(&body)
+                .context("el plan de set guardado en la propuesta es inválido")?;
+            validate_proposed_set(&set)?;
+            let (mut config, error) = crate::config::Config::load();
+            if let Some(error) = error {
+                bail!(
+                    "no se puede aprobar el set porque la configuración no se pudo leer: {error}"
+                );
+            }
+            if let Some(existing) = config.sets.iter().find(|s| s.name == set.name) {
+                if existing != &set {
+                    bail!(
+                        "ya existe un set llamado `{}` con otra definición",
+                        set.name
+                    );
+                }
+            } else {
+                config.sets.push(set.clone());
+                config.save()?;
+            }
+        }
+    }
     let changed = store.conn.execute(
         "UPDATE proposal SET status=?1,decided_ms=?2 WHERE id=?3 AND status='pending'",
         params![decision, crate::util::now_ms(), id],
@@ -994,6 +1150,42 @@ fn human_decide(id: &str, decision: &str) -> anyhow::Result<()> {
         bail!("propuesta inexistente o ya decidida: {id}");
     }
     println!("Propuesta {id}: {decision}.");
+    Ok(())
+}
+
+fn validate_proposed_set(set: &crate::config::SessionSet) -> anyhow::Result<()> {
+    if set.name.trim().is_empty()
+        || set.name.len() > 100
+        || set.entries.is_empty()
+        || set.entries.len() > 12
+    {
+        bail!("el set aprobado debe tener un nombre y entre 1 y 12 miembros");
+    }
+    let mut occupied = std::collections::HashSet::new();
+    for entry in &set.entries {
+        let repo = std::fs::canonicalize(&entry.repo)
+            .with_context(|| format!("no se encuentra el repo: {}", entry.repo))?;
+        if !repo.is_dir() || !repo.join(".git").exists() {
+            bail!("{} ya no es una raíz de repositorio Git", repo.display());
+        }
+        if entry.session != crate::config::SessionRef::New {
+            bail!("los sets propuestos solo pueden crear conversaciones nuevas");
+        }
+        if let Some(branch) = &entry.branch {
+            let branches = crate::git::local_branches(&repo)?;
+            if !branches.iter().any(|candidate| candidate == branch) {
+                bail!("la rama `{branch}` ya no existe en {}", repo.display());
+            }
+        }
+        let key = format!(
+            "{}\0{}",
+            crate::paths::key(&repo),
+            entry.branch.as_deref().unwrap_or("")
+        );
+        if !occupied.insert(key) {
+            bail!("dos miembros compartirían el mismo repo y rama");
+        }
+    }
     Ok(())
 }
 

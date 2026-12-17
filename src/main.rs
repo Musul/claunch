@@ -33,7 +33,7 @@ uso:
   claunch sessions [--json] [--harness ID] [--repo NOMBRE] [--limit N]
                                 sesiones indexadas, su repo y estado en vivo
   claunch sets [--json]          sets configurados y sus entradas
-  claunch mcp serve --stdio      servidor MCP local (herramientas de consulta)
+  claunch mcp serve --stdio      servidor MCP local (consulta y coordinación)
   claunch integrations [install|status]
                                 instala o inspecciona MCP y skills en los arneses
   claunch coordination proposals

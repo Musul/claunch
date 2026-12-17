@@ -1,12 +1,12 @@
 # Plan de evolución de claunch: chat, orquestación y continuidad
 
-Fecha: 2026-12-14. Estado: planificación para revisión e implementación por fases.
+Fecha: 2026-12-17. Estado: implementación incremental; el progreso de cada frente se registra en la sección 11.
 
 Este documento define el resultado buscado, la arquitectura propuesta, las reglas
-operativas y la evidencia necesaria para dar cada etapa por terminada. No activa
-orquestación, traducción, servicios remotos ni modificaciones en los arneses.
-Todos los comandos, herramientas MCP y claves de configuración nuevos que aparecen
-abajo son propuestas; todavía no forman parte de la interfaz pública de claunch.
+operativas y la evidencia necesaria para dar cada etapa por terminada. Algunas
+funciones ya forman parte de claunch, y otras siguen siendo propuestas. La sección
+11 y la documentación enlazada identifican lo implementado; aprobar este plan no
+autoriza por sí solo servicios remotos, traducción externa ni acciones de agentes.
 
 ## 1. Objetivo y alcance
 
@@ -775,7 +775,7 @@ fallback PTY no se contabiliza como chat estructurado terminado.
 | Panel comparativo de límites | Implementado; tabla por arnés para ventanas de 5 horas, semanal y mensual cuando la fuente las soporta, más detalle sin repetir las mismas ventanas. | `src/ui/limits_view.rs`; `docs/limites.md`. |
 | CLI de sesiones y sets en JSON | Implementado para consultar inventario desde scripts y agentes. | `claunch sessions --json`, `claunch sets --json` en `src/main.rs`. |
 | Estimación de contexto al editar sets | Implementada por miembro y acumulada: instrucciones `CLAUDE.md`/equivalentes, metadatos de skills, contenido de skills bajo demanda y servidores MCP configurados. Es una aproximación local; no inicia servidores ni suma prompt base, historial o código. | `src/data/context_estimate.rs`, editor de sets en `src/ui/app.rs` y `src/ui/draw.rs`. |
-| MCP stdio de consulta y coordinación | Implementado. La identidad temporal emitida al abrir un set restringe las acciones al miembro y set; permite tareas, mensajes, consultas entre sets, skills locales como contexto y delegaciones condicionadas a autorización explícita. Las propuestas de contratos requieren aprobación humana. | `src/mcp.rs`, `src/coordination.rs`, `src/data/context_estimate.rs`, `docs/mcp.md`, `skills/claunch-coordination/SKILL.md`. |
+| MCP stdio de consulta y coordinación | Parcialmente implementado. La identidad temporal limita las acciones al set y miembro; permite tareas, mensajes, consultas entre sets, skills locales como contexto, delegaciones explícitas y propuestas de sets nuevos. Una aprobación humana guarda la definición; el usuario todavía abre el set manualmente. Falta el ciclo visual de propuesta, revisión y ejecución de planes desde el chat central. | `src/mcp.rs`, `src/coordination.rs`, `src/data/context_estimate.rs`, `docs/mcp.md`, `skills/claunch-coordination/SKILL.md`. |
 | Sets multi-repo y ramas aisladas | Implementado en configuración y editor: cada entrada puede fijar una rama local; al abrir se prepara/reutiliza su worktree. Las conversaciones existentes conservan la rama observada. | `src/config.rs`, `src/git.rs`, `src/launch.rs`, editor de sets y `README.md`. |
 | Inventario inicial de procesos | El marcador de cada sesión guarda PID, PPID, nombre e identidad estable de procesos observados bajo el arnés; al desaparecer se marca finalizado y al salir del árbol pero seguir vivo, separado. Incluye el nombre del set. No recoge argv ni salida del proceso. | `src/data/live.rs`, `src/data/mod.rs`, `src/launch.rs`; vista de mapa y `sessions --json`. |
 | Chat central, supervisor persistente, ejecución durable, derivación automática por umbral, recuperación tras caída y política/traducción de idioma | Pendiente; son los siguientes frentes del programa. La coordinación MCP actual no sustituye el chat central ni la supervisión durable descrita en este plan. | F1–F3, F5–F7 y sus criterios de aceptación. |

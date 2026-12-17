@@ -13,6 +13,8 @@ Para consultar instrucciones operativas locales, usa `coordination_skills_list` 
 
 El miembro con rol `lead` coordina el resultado. Revisa los miembros/repositorios autorizados, divide el objetivo en tareas concretas y asigna cada una con `coordination_task_create`. Solo asigna trabajo a miembros incluidos en `coordination_context`. Explica contratos entre proyectos, APIs, nombres de campos y decisiones compartidas antes de que las sesiones implementen interfaces dependientes. Mantén una tarea de integración para revisar que las partes encajen.
 
+Si hace falta un set nuevo, prepara una propuesta completa con `coordination_set_propose`: el primer miembro será principal; cada repo debe ser una raíz Git existente y cada rama indicada debe existir localmente. La herramienta solo guarda una propuesta. Espera a que la persona la revise con `claunch coordination proposals` y la apruebe; entonces el set queda en config y la persona puede abrirlo con `claunch open <nombre>`. No intentes editar la configuración directamente.
+
 ## Miembros
 
 Lee `coordination_tasks_list` y el buzón con `coordination_messages_read`, guardando el cursor `next_after_id` durante la sesión. Trabaja solo en el repositorio de tu propio contexto. Actualiza tus tareas a `in_progress`, `blocked` o `done` con `coordination_task_update`; escribe una nota breve con archivos cambiados, decisiones, comandos de verificación y bloqueos. Anuncia decisiones compartidas y bloqueos con `coordination_message_send`.

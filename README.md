@@ -110,6 +110,9 @@ sets pueden consultarse entre sí sin compartir historiales privados.
 `coordination_delegate` puede abrir una sub sesión de Claude Code, Codex,
 OpenCode o Antigravity, pero la skill exige una instrucción explícita del
 usuario, una rama local elegida de la lista y un repo ya incluido en el set.
+El principal puede proponer un set nuevo con `coordination_set_propose`; claunch
+no lo guarda hasta que la persona revise la propuesta y apruebe su id. El primer
+miembro queda como principal al abrir el set guardado.
 El MCP también puede listar y entregar como contexto las skills disponibles
 para cada miembro (incluida `mac-build` cuando está instalada en sus carpetas
 de skills); claunch no las instala ni ejecuta por el agente.
