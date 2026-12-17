@@ -17,7 +17,9 @@ Si hace falta un set nuevo, prepara una propuesta completa con `coordination_set
 
 ## Miembros
 
-Lee `coordination_tasks_list` y el buzón con `coordination_messages_read`, guardando el cursor `next_after_id` durante la sesión. Trabaja solo en el repositorio de tu propio contexto. Actualiza tus tareas a `in_progress`, `blocked` o `done` con `coordination_task_update`; escribe una nota breve con archivos cambiados, decisiones, comandos de verificación y bloqueos. Anuncia decisiones compartidas y bloqueos con `coordination_message_send`.
+Lee `coordination_tasks_list`, el buzón con `coordination_messages_read` y los eventos operativos con `coordination_runtime_events_read` al iniciar y durante cada turno; conserva por separado los cursores `next_after_id`. Los eventos operativos pueden indicar que un proceso local terminó (con código de salida cuando está disponible), se separó del árbol del agente o volvió a aparecer. Revisa esa evidencia antes de volver a ejecutar un comando para evitar duplicar trabajo. Un proceso `detached` sigue vivo fuera del árbol observado; no lo declares caído ni lo reinicies sin reconciliar su identidad. Estos eventos no incluyen argv ni salida de comandos.
+
+Trabaja solo en el repositorio de tu propio contexto. Actualiza tus tareas a `in_progress`, `blocked` o `done` con `coordination_task_update`; escribe una nota breve con archivos cambiados, decisiones, comandos de verificación y bloqueos. Anuncia decisiones compartidas y bloqueos con `coordination_message_send`.
 
 Si no tienes tarea asignada, informa al principal con un mensaje y espera instrucciones. Antes de cambiar un contrato usado por otro repositorio, registra una propuesta con `coordination_proposal_create` y espera a que la persona la apruebe. Las propuestas se revisan con `claunch coordination proposals` y la persona decide con `claunch coordination approve <proposal_id>` o `claunch coordination reject <proposal_id>`. Los agentes no pueden decidir propuestas. No edites el árbol de trabajo, historial privado o credenciales de otra sesión.
 
