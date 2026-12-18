@@ -111,7 +111,7 @@ scripts; `--installed` da solo los nombres de los instalados, sin indexar nada).
   primer prompt.
 - **Lanzamiento**: nueva `codex`, reanudar `codex resume <id>`, fork
   `codex fork <id>`. Codex no deja fijar el id ni el nombre de una sesión nueva.
-- **Opciones**: modelo (`--model`, texto libre) y permisos:
+- **Opciones**: selector de modelo (catálogo local, historial y sugerencias) y permisos:
 
   | Modo | Flags |
   |---|---|

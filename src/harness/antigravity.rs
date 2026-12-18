@@ -42,13 +42,33 @@ pub const INFO: Info = Info {
     name: false,
     worktree: false,
     // Un id de `agy models` (depende de la cuenta); `--model` acepta cualquiera.
-    model: ModelInput::Free("gemini-3.8-flash-high"),
+    model: ModelInput::Suggested("gemini-3.8-flash-high"),
     permissions: &[
-        Perm { value: "", label: "por defecto", hint: "" },
-        Perm { value: "accept-edits", label: "accept-edits", hint: "acepta las ediciones, pregunta por los comandos" },
-        Perm { value: "auto", label: "auto", hint: "edita en el proyecto y ejecuta comandos en sandbox" },
-        Perm { value: "plan", label: "plan", hint: "modo plan" },
-        Perm { value: "bypass", label: "bypass", hint: "sin preguntas de permisos" },
+        Perm {
+            value: "",
+            label: "por defecto",
+            hint: "",
+        },
+        Perm {
+            value: "accept-edits",
+            label: "accept-edits",
+            hint: "acepta las ediciones, pregunta por los comandos",
+        },
+        Perm {
+            value: "auto",
+            label: "auto",
+            hint: "edita en el proyecto y ejecuta comandos en sandbox",
+        },
+        Perm {
+            value: "plan",
+            label: "plan",
+            hint: "modo plan",
+        },
+        Perm {
+            value: "bypass",
+            label: "bypass",
+            hint: "sin preguntas de permisos",
+        },
     ],
 };
 
@@ -93,7 +113,10 @@ fn preflight_in(program: &Path, args: &mut Vec<String>, scratch: &Path) -> Optio
         return None;
     }
     let updated = home().join("bin");
-    if program.parent().is_some_and(|dir| crate::paths::key(dir) == crate::paths::key(&updated)) {
+    if program
+        .parent()
+        .is_some_and(|dir| crate::paths::key(dir) == crate::paths::key(&updated))
+    {
         return None;
     }
     drop_mode(args, &help_of(program, scratch)?)
@@ -103,7 +126,11 @@ fn preflight_in(program: &Path, args: &mut Vec<String>, scratch: &Path) -> Optio
 /// parece la de `agy` (un comando propio que lo envuelve) no decide nada.
 fn drop_mode(args: &mut Vec<String>, help: &str) -> Option<String> {
     // El flag tal cual: `--model` empieza igual que `--mode`.
-    let names = |flag: &str| help.match_indices(flag).any(|(i, _)| !help[i + flag.len()..].starts_with(|c: char| c.is_ascii_alphanumeric() || c == '-'));
+    let names = |flag: &str| {
+        help.match_indices(flag).any(|(i, _)| {
+            !help[i + flag.len()..].starts_with(|c: char| c.is_ascii_alphanumeric() || c == '-')
+        })
+    };
     if names("--mode") || !names("--conversation") {
         return None;
     }
@@ -127,19 +154,33 @@ fn help_of(program: &Path, scratch: &Path) -> Option<String> {
     static CALLS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     let n = CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let path = scratch.join(format!("agy-help-{}-{n}.txt", std::process::id()));
-    let created = std::fs::create_dir_all(scratch).and_then(|()| std::fs::OpenOptions::new().write(true).create_new(true).open(&path));
+    let created = std::fs::create_dir_all(scratch).and_then(|()| {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+    });
     let Ok(out) = created else {
         // Sin dónde dejar la salida no se comprueba nada: que al menos conste.
         warn_once(&path, "no se pudo comprobar `--mode`: no se puede escribir");
         return None;
     };
-    let spawned = out.try_clone().and_then(|err| Command::new(program).arg("--help").stdin(Stdio::null()).stdout(out).stderr(err).spawn());
+    let spawned = out.try_clone().and_then(|err| {
+        Command::new(program)
+            .arg("--help")
+            .stdin(Stdio::null())
+            .stdout(out)
+            .stderr(err)
+            .spawn()
+    });
     let finished = spawned.ok().is_some_and(|mut child| {
         let deadline = Instant::now() + TIMEOUT;
         loop {
             match child.try_wait() {
                 Ok(Some(_)) => return true,
-                Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(25)),
+                Ok(None) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(25))
+                }
                 _ => {
                     let _ = child.kill();
                     let _ = child.wait();
@@ -155,7 +196,11 @@ fn help_of(program: &Path, scratch: &Path) -> Option<String> {
 
 /// Las bases de índice que existan (CLI y aplicación).
 pub fn units(home: &Path) -> Vec<PathBuf> {
-    DATA_DIRS.iter().map(|d| home.join(d).join(SUMMARIES)).filter(|p| p.is_file()).collect()
+    DATA_DIRS
+        .iter()
+        .map(|d| home.join(d).join(SUMMARIES))
+        .filter(|p| p.is_file())
+        .collect()
 }
 
 /// No hay datos que cruzar entre las dos bases: no hace nada.
@@ -171,11 +216,18 @@ pub fn args(mode: &Mode, opts: &LaunchOptions) -> (Vec<String>, Option<String>) 
             Some(id.clone())
         }
     };
-    if let Some(m) = opts.model.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
+    if let Some(m) = opts
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+    {
         a.extend(["--model".to_string(), m.to_string()]);
     }
     match opts.permission_mode.as_deref() {
-        Some(p @ ("accept-edits" | "auto" | "plan")) => a.extend(["--mode".to_string(), p.to_string()]),
+        Some(p @ ("accept-edits" | "auto" | "plan")) => {
+            a.extend(["--mode".to_string(), p.to_string()])
+        }
         Some("bypass") => a.push("--dangerously-skip-permissions".to_string()),
         _ => {}
     }
@@ -234,7 +286,10 @@ fn cell_int(r: &Row, i: usize) -> i64 {
     match r.get_ref(i) {
         Ok(ValueRef::Integer(n)) => n,
         Ok(ValueRef::Real(f)) => f as i64,
-        Ok(ValueRef::Text(b)) => std::str::from_utf8(b).ok().and_then(|s| s.trim().parse().ok()).unwrap_or(0),
+        Ok(ValueRef::Text(b)) => std::str::from_utf8(b)
+            .ok()
+            .and_then(|s| s.trim().parse().ok())
+            .unwrap_or(0),
         _ => 0,
     }
 }
@@ -252,9 +307,20 @@ fn read_rows(conn: &Connection) -> rusqlite::Result<Vec<SummaryRow>> {
     if !cols.iter().any(|c| c == "conversation_id") {
         return Err(rusqlite::Error::InvalidQuery);
     }
-    let select: Vec<String> =
-        WANTED.iter().map(|w| if cols.iter().any(|c| c == w) { format!("\"{w}\"") } else { format!("NULL AS \"{w}\"") }).collect();
-    let mut stmt = conn.prepare(&format!("SELECT {} FROM conversation_summaries", select.join(", ")))?;
+    let select: Vec<String> = WANTED
+        .iter()
+        .map(|w| {
+            if cols.iter().any(|c| c == w) {
+                format!("\"{w}\"")
+            } else {
+                format!("NULL AS \"{w}\"")
+            }
+        })
+        .collect();
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {} FROM conversation_summaries",
+        select.join(", ")
+    ))?;
     let rows = stmt.query_map([], |r| {
         Ok(SummaryRow {
             id: cell_text(r, 0),
@@ -335,14 +401,19 @@ fn archived(conn: &Connection, unit: &Path) -> Arc<HashSet<String>> {
             // Un fallo (bloqueo, esquema distinto) no se guarda en la caché: se reintenta en la siguiente
             // pasada y mientras tanto vale lo último que se supo (si no, las archivadas reaparecerían un momento).
             Err(_) => {
-                let last = ARCHIVED.lock().ok().and_then(|c| c.as_ref()?.get(unit).map(|e| e.2.clone()));
+                let last = ARCHIVED
+                    .lock()
+                    .ok()
+                    .and_then(|c| c.as_ref()?.get(unit).map(|e| e.2.clone()));
                 return last.unwrap_or_else(|| Arc::new(set));
             }
         }
     }
     let set = Arc::new(set);
     if let Ok(mut cache) = ARCHIVED.lock() {
-        cache.get_or_insert_with(HashMap::new).insert(unit.to_path_buf(), (now, Instant::now(), set.clone()));
+        cache
+            .get_or_insert_with(HashMap::new)
+            .insert(unit.to_path_buf(), (now, Instant::now(), set.clone()));
     }
     set
 }
@@ -366,10 +437,18 @@ fn recovered(unit: &Path) {
 /// Indexa las conversaciones de una base de índice. Si no se puede leer,
 /// conserva las del escaneo anterior de esa carpeta.
 pub fn index(_home: &Path, unit: &Path, prev: &Prev) -> Vec<(PathBuf, SessionMeta)> {
-    let Some(dir) = unit.parent() else { return Vec::new() };
-    let dir_name = dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let Some(dir) = unit.parent() else {
+        return Vec::new();
+    };
+    let dir_name = dir
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
     let keep = || -> Vec<(PathBuf, SessionMeta)> {
-        prev.iter().filter(|(_, m)| m.harness == Harness::Antigravity && m.file.starts_with(dir)).map(|(k, m)| (k.clone(), m.clone())).collect()
+        prev.iter()
+            .filter(|(_, m)| m.harness == Harness::Antigravity && m.file.starts_with(dir))
+            .map(|(k, m)| (k.clone(), m.clone()))
+            .collect()
     };
     let Ok(conn) = open_readonly(unit) else {
         warn_once(unit, "no se pudo abrir");
@@ -386,8 +465,11 @@ pub fn index(_home: &Path, unit: &Path, prev: &Prev) -> Vec<(PathBuf, SessionMet
     recovered(unit);
     let children = child_ids(&conn);
     let archived = archived(&conn, unit);
-    let old: HashMap<&str, &SessionMeta> =
-        prev.values().filter(|m| m.harness == Harness::Antigravity && m.file.starts_with(dir)).map(|m| (m.id.as_str(), m)).collect();
+    let old: HashMap<&str, &SessionMeta> = prev
+        .values()
+        .filter(|m| m.harness == Harness::Antigravity && m.file.starts_with(dir))
+        .map(|m| (m.id.as_str(), m))
+        .collect();
 
     let mut out = Vec::with_capacity(rows.len());
     for row in rows {
@@ -407,7 +489,10 @@ pub fn index(_home: &Path, unit: &Path, prev: &Prev) -> Vec<(PathBuf, SessionMet
             || children.contains(&row.id)
             || archived.contains(&row.id);
         let fp = fingerprint(&row, kind, hidden);
-        let size = file.as_ref().and_then(|f| std::fs::metadata(f).ok()).map_or(0, |m| m.len());
+        let size = file
+            .as_ref()
+            .and_then(|f| std::fs::metadata(f).ok())
+            .map_or(0, |m| m.len());
         let key = PathBuf::from(&row.id);
         if let Some(p) = old.get(row.id.as_str()).filter(|p| p.fingerprint == fp) {
             let mut m = (*p).clone();
@@ -418,7 +503,16 @@ pub fn index(_home: &Path, unit: &Path, prev: &Prev) -> Vec<(PathBuf, SessionMet
             out.push((key, m));
             continue;
         }
-        let origin = Origin { dir_name: &dir_name, unit, file, size, kind, hidden, fp, old: old.get(row.id.as_str()).copied() };
+        let origin = Origin {
+            dir_name: &dir_name,
+            unit,
+            file,
+            size,
+            kind,
+            hidden,
+            fp,
+            old: old.get(row.id.as_str()).copied(),
+        };
         out.push((key, build(&row, &origin)));
     }
     out
@@ -428,7 +522,10 @@ pub fn index(_home: &Path, unit: &Path, prev: &Prev) -> Vec<(PathBuf, SessionMet
 /// 1 = db, 2 = pb). El id sale de una base ajena: solo se usa si es un nombre
 /// de archivo simple.
 fn conversation_file(dir: &Path, id: &str) -> (Option<PathBuf>, u8) {
-    if !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+    if !id
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
         return (None, 0);
     }
     let base = dir.join("conversations");
@@ -445,7 +542,16 @@ fn conversation_file(dir: &Path, id: &str) -> (Option<PathBuf>, u8) {
 /// oculto), no hay que releer nada. El 0 queda reservado para «reintentar».
 fn fingerprint(r: &SummaryRow, kind: u8, hidden: bool) -> u64 {
     let mut h = Fnv::new();
-    for s in [&r.id, &r.title, &r.preview, &r.modified, &r.uris, &r.status, &r.source, &r.app_dir] {
+    for s in [
+        &r.id,
+        &r.title,
+        &r.preview,
+        &r.modified,
+        &r.uris,
+        &r.status,
+        &r.source,
+        &r.app_dir,
+    ] {
         h.bytes(s.as_bytes());
     }
     h.bytes(&r.raw);
@@ -502,19 +608,37 @@ fn build(r: &SummaryRow, o: &Origin) -> SessionMeta {
 
     // Carpeta de trabajo: la primera de `workspace_uris`; si falta, la del resumen.
     m.cwd = first_workspace(&r.uris).or_else(|| pb_str(raw, &[9, 1]).and_then(|u| uri_to_path(&u)));
-    set_text(&mut m.ai_title, r.title.lines().find(|l| !l.trim().is_empty()).map(str::to_string));
-    let preview = if r.preview.is_empty() { pb_str(raw, &[1]).unwrap_or_default() } else { r.preview.clone() };
+    set_text(
+        &mut m.ai_title,
+        r.title
+            .lines()
+            .find(|l| !l.trim().is_empty())
+            .map(str::to_string),
+    );
+    let preview = if r.preview.is_empty() {
+        pb_str(raw, &[1]).unwrap_or_default()
+    } else {
+        r.preview.clone()
+    };
     m.first_prompt = clean_prompt(unwrap_request(&preview));
-    m.git_branch = pb_str(raw, &[9, 4]).map(|b| collapse(&b)).filter(|b| !b.is_empty() && b != "HEAD");
+    m.git_branch = pb_str(raw, &[9, 4])
+        .map(|b| collapse(&b))
+        .filter(|b| !b.is_empty() && b != "HEAD");
     m.started_ms = pb_secs(raw, &[7, 1]);
     // `CASCADE_RUN_STATUS_RUNNING` / `_BUSY`; por si algún día se guarda el número del enum (2 y 4).
     let status = r.status.trim().to_ascii_uppercase();
-    m.busy = status.contains("RUNNING") || status.contains("BUSY") || status == "2" || status == "4";
+    m.busy =
+        status.contains("RUNNING") || status.contains("BUSY") || status == "2" || status == "4";
 
     // Última actividad: la fila; si no, el resumen; si no, el archivo.
     m.mtime_ms = parse_time(&r.modified)
         .or_else(|| pb_secs(raw, &[3, 1]))
-        .or_else(|| o.file.as_ref().and_then(|f| std::fs::metadata(f).ok()).map(|md| mtime_ms(&md)))
+        .or_else(|| {
+            o.file
+                .as_ref()
+                .and_then(|f| std::fs::metadata(f).ok())
+                .map(|md| mtime_ms(&md))
+        })
         .unwrap_or(0);
 
     // Lo que solo está en la conversación (solo `.db`, solo si la fila cambió).
@@ -584,27 +708,56 @@ struct Conversation {
 fn read_conversation(path: &Path) -> Option<Conversation> {
     let conn = open_readonly(path).ok()?;
     // Abrir no basta: un archivo que no es SQLite solo falla al consultar.
-    conn.query_row("SELECT count(*) FROM sqlite_master", [], |r| r.get::<_, i64>(0)).ok()?;
-    let mut c = Conversation { source: None, steps: 0, prompts: 0, last_prompt: None, model: None };
+    conn.query_row("SELECT count(*) FROM sqlite_master", [], |r| {
+        r.get::<_, i64>(0)
+    })
+    .ok()?;
+    let mut c = Conversation {
+        source: None,
+        steps: 0,
+        prompts: 0,
+        last_prompt: None,
+        model: None,
+    };
     if has_table(&conn, "trajectory_meta") {
-        c.source = conn.query_row("SELECT source FROM trajectory_meta LIMIT 1", [], |r| r.get::<_, i64>(0)).ok();
+        c.source = conn
+            .query_row("SELECT source FROM trajectory_meta LIMIT 1", [], |r| {
+                r.get::<_, i64>(0)
+            })
+            .ok();
     }
     if has_table(&conn, "steps") {
-        c.steps = conn.query_row("SELECT count(*) FROM steps", [], |r| r.get(0)).unwrap_or(0);
-        c.prompts = conn.query_row("SELECT count(*) FROM steps WHERE step_type = 14", [], |r| r.get::<_, u32>(0)).unwrap_or(0);
+        c.steps = conn
+            .query_row("SELECT count(*) FROM steps", [], |r| r.get(0))
+            .unwrap_or(0);
+        c.prompts = conn
+            .query_row("SELECT count(*) FROM steps WHERE step_type = 14", [], |r| {
+                r.get::<_, u32>(0)
+            })
+            .unwrap_or(0);
         if c.prompts > 0 {
             let payload = conn
-                .query_row("SELECT step_payload FROM steps WHERE step_type = 14 ORDER BY idx DESC LIMIT 1", [], |r| Ok(blob(r.get_ref(0)?)))
+                .query_row(
+                    "SELECT step_payload FROM steps WHERE step_type = 14 ORDER BY idx DESC LIMIT 1",
+                    [],
+                    |r| Ok(blob(r.get_ref(0)?)),
+                )
                 .ok()
                 .flatten();
-            c.last_prompt = payload.as_deref().and_then(|p| pb_str(p, &[19, 2])).and_then(|t| clean_prompt(unwrap_request(&t)));
+            c.last_prompt = payload
+                .as_deref()
+                .and_then(|p| pb_str(p, &[19, 2]))
+                .and_then(|t| clean_prompt(unwrap_request(&t)));
         }
     }
     c.model = last_blob(&conn, "executor_metadata").and_then(|b| pb_str(&b, &[10, 1, 28]));
     if c.model.is_none() {
         c.model = last_blob(&conn, "gen_metadata").and_then(|b| pb_str(&b, &[1, 19]));
     }
-    c.model = c.model.map(|m| m.trim().to_string()).filter(|m| !m.is_empty() && m.len() <= 80 && m.chars().all(|ch| !ch.is_control()));
+    c.model = c
+        .model
+        .map(|m| m.trim().to_string())
+        .filter(|m| !m.is_empty() && m.len() <= 80 && m.chars().all(|ch| !ch.is_control()));
     Some(c)
 }
 
@@ -620,7 +773,13 @@ fn last_blob(conn: &Connection, table: &str) -> Option<Vec<u8>> {
     if !has_table(conn, table) {
         return None;
     }
-    conn.query_row(&format!("SELECT data FROM \"{table}\" ORDER BY idx DESC LIMIT 1"), [], |r| Ok(blob(r.get_ref(0)?))).ok().flatten()
+    conn.query_row(
+        &format!("SELECT data FROM \"{table}\" ORDER BY idx DESC LIMIT 1"),
+        [],
+        |r| Ok(blob(r.get_ref(0)?)),
+    )
+    .ok()
+    .flatten()
 }
 
 /// El IDE envuelve el mensaje en `<USER_REQUEST>`: se queda con el interior.
@@ -644,13 +803,23 @@ fn parse_time(s: &str) -> Option<i64> {
     let s = s.trim();
     let ms = if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) {
         let n: i64 = s.parse().ok()?;
-        if n >= 100_000_000_000 { n } else { n.checked_mul(1000)? }
+        if n >= 100_000_000_000 {
+            n
+        } else {
+            n.checked_mul(1000)?
+        }
     } else {
         let iso = s.replacen(' ', "T", 1);
         match iso.parse::<jiff::Timestamp>() {
             Ok(t) => t.as_millisecond(),
             // Sin zona: se toma como UTC.
-            Err(_) => iso.parse::<jiff::civil::DateTime>().ok()?.to_zoned(jiff::tz::TimeZone::UTC).ok()?.timestamp().as_millisecond(),
+            Err(_) => iso
+                .parse::<jiff::civil::DateTime>()
+                .ok()?
+                .to_zoned(jiff::tz::TimeZone::UTC)
+                .ok()?
+                .timestamp()
+                .as_millisecond(),
         }
     };
     (ms > 0).then_some(ms)
@@ -731,7 +900,11 @@ fn uri_to_path(uri: &str) -> Option<String> {
         }
         Some(s)
     } else if p.starts_with('/') {
-        Some(if p.len() > 1 { p.trim_end_matches('/').to_string() } else { p })
+        Some(if p.len() > 1 {
+            p.trim_end_matches('/').to_string()
+        } else {
+            p
+        })
     } else {
         None
     }
@@ -830,7 +1003,8 @@ pub(crate) fn pb_get<'a>(b: &'a [u8], path: &[u64]) -> Option<Val<'a>> {
 /// Texto de un campo (recortado: son datos ajenos y pueden ser enormes).
 fn pb_str(b: &[u8], path: &[u64]) -> Option<String> {
     match pb_get(b, path)? {
-        Val::Bytes(s) => Some(String::from_utf8_lossy(&s[..s.len().min(4096)]).into_owned()).filter(|s| !s.trim().is_empty()),
+        Val::Bytes(s) => Some(String::from_utf8_lossy(&s[..s.len().min(4096)]).into_owned())
+            .filter(|s| !s.trim().is_empty()),
         Val::Varint(_) => None,
     }
 }
@@ -842,7 +1016,6 @@ fn pb_secs(b: &[u8], path: &[u64]) -> Option<i64> {
         _ => None,
     }
 }
-
 
 #[cfg(test)]
 mod tests {
@@ -878,9 +1051,23 @@ mod tests {
     }
 
     /// `raw_summary` con la forma real: preview, pasos, fechas y espacio de trabajo con rama.
-    fn raw_summary(preview: &str, steps: u64, modified: u64, created: u64, uri: &str, branch: Option<&str>) -> Vec<u8> {
+    fn raw_summary(
+        preview: &str,
+        steps: u64,
+        modified: u64,
+        created: u64,
+        uri: &str,
+        branch: Option<&str>,
+    ) -> Vec<u8> {
         let mut ws = f_bytes(1, uri.as_bytes());
-        ws.extend(f_bytes(3, &[f_bytes(1, b"demo/repo"), f_bytes(2, b"https://example.invalid/demo/repo")].concat()));
+        ws.extend(f_bytes(
+            3,
+            &[
+                f_bytes(1, b"demo/repo"),
+                f_bytes(2, b"https://example.invalid/demo/repo"),
+            ]
+            .concat(),
+        ));
         if let Some(b) = branch {
             ws.extend(f_bytes(4, b.as_bytes()));
         }
@@ -953,7 +1140,11 @@ mod tests {
     impl Fx {
         fn new(name: &str) -> Fx {
             static N: AtomicU32 = AtomicU32::new(0);
-            let home = std::env::temp_dir().join("claunch-tests").join(format!("agy-{name}-{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
+            let home = std::env::temp_dir().join("claunch-tests").join(format!(
+                "agy-{name}-{}-{}",
+                std::process::id(),
+                N.fetch_add(1, Ordering::Relaxed)
+            ));
             let _ = std::fs::remove_dir_all(&home);
             std::fs::create_dir_all(&home).unwrap();
             Fx { home }
@@ -972,7 +1163,14 @@ mod tests {
         fn summaries(&self, name: &str) -> Connection {
             let unit = self.dir(name).join(SUMMARIES);
             let c = Connection::open(unit).unwrap();
-            let has: bool = c.query_row("SELECT count(*) FROM sqlite_master WHERE name = 'conversation_summaries'", [], |r| r.get::<_, i64>(0)).unwrap() > 0;
+            let has: bool = c
+                .query_row(
+                    "SELECT count(*) FROM sqlite_master WHERE name = 'conversation_summaries'",
+                    [],
+                    |r| r.get::<_, i64>(0),
+                )
+                .unwrap()
+                > 0;
             if !has {
                 c.execute_batch(SUMMARIES_DDL).unwrap();
             }
@@ -980,7 +1178,9 @@ mod tests {
         }
 
         fn run(&self, name: &str, prev: &Prev) -> Prev {
-            index(&self.home, &self.unit(name), prev).into_iter().collect()
+            index(&self.home, &self.unit(name), prev)
+                .into_iter()
+                .collect()
         }
     }
 
@@ -991,7 +1191,11 @@ mod tests {
     }
 
     fn put(c: &Connection, s: &Spec) {
-        c.execute("DELETE FROM conversation_summaries WHERE conversation_id = ?1", [&s.id]).unwrap();
+        c.execute(
+            "DELETE FROM conversation_summaries WHERE conversation_id = ?1",
+            [&s.id],
+        )
+        .unwrap();
         c.execute(
             "INSERT INTO conversation_summaries (conversation_id, title, preview, step_count, last_modified_time, workspace_uris, status, \
              parent_conversation_id, nesting_depth, agent_name, app_data_dir, raw_summary) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
@@ -1001,7 +1205,13 @@ mod tests {
     }
 
     /// Crea `conversations/<id>.db` con pasos: (tipo, texto del prompt).
-    fn conversation(dir: &Path, id: &str, source: i64, steps: &[(i64, &str)], model: Option<&str>) -> PathBuf {
+    fn conversation(
+        dir: &Path,
+        id: &str,
+        source: i64,
+        steps: &[(i64, &str)],
+        model: Option<&str>,
+    ) -> PathBuf {
         let path = dir.join("conversations").join(format!("{id}.db"));
         let _ = std::fs::remove_file(&path);
         let c = Connection::open(&path).unwrap();
@@ -1012,13 +1222,22 @@ mod tests {
              CREATE TABLE gen_metadata (idx integer, data blob, PRIMARY KEY (idx));",
         )
         .unwrap();
-        c.execute("INSERT INTO trajectory_meta VALUES ('t', ?1, 4, ?2)", rusqlite::params![id, source]).unwrap();
+        c.execute(
+            "INSERT INTO trajectory_meta VALUES ('t', ?1, 4, ?2)",
+            rusqlite::params![id, source],
+        )
+        .unwrap();
         for (i, (ty, text)) in steps.iter().enumerate() {
-            c.execute("INSERT INTO steps (idx, step_type, step_payload) VALUES (?1, ?2, ?3)", rusqlite::params![i as i64, ty, payload(text)]).unwrap();
+            c.execute(
+                "INSERT INTO steps (idx, step_type, step_payload) VALUES (?1, ?2, ?3)",
+                rusqlite::params![i as i64, ty, payload(text)],
+            )
+            .unwrap();
         }
         if let Some(m) = model {
             let data = f_bytes(10, &f_bytes(1, &f_bytes(28, m.as_bytes())));
-            c.execute("INSERT INTO executor_metadata VALUES (0, ?1)", [data]).unwrap();
+            c.execute("INSERT INTO executor_metadata VALUES (0, ?1)", [data])
+                .unwrap();
         }
         path
     }
@@ -1028,7 +1247,8 @@ mod tests {
     const ID3: &str = "33333333-2222-4333-8444-555555555555";
 
     fn get<'a>(p: &'a Prev, id: &str) -> &'a SessionMeta {
-        p.get(&PathBuf::from(id)).unwrap_or_else(|| panic!("falta {id}"))
+        p.get(&PathBuf::from(id))
+            .unwrap_or_else(|| panic!("falta {id}"))
     }
 
     // ------------------------------------------------------------ descubrimiento
@@ -1040,7 +1260,10 @@ mod tests {
         drop(fx.summaries("antigravity"));
         assert_eq!(units(&fx.home), [fx.unit("antigravity")]);
         drop(fx.summaries("antigravity-cli"));
-        assert_eq!(units(&fx.home), [fx.unit("antigravity-cli"), fx.unit("antigravity")]);
+        assert_eq!(
+            units(&fx.home),
+            [fx.unit("antigravity-cli"), fx.unit("antigravity")]
+        );
         // Una carpeta sin índice no cuenta.
         std::fs::create_dir_all(fx.home.join("antigravity-ide")).unwrap();
         assert_eq!(units(&fx.home).len(), 2);
@@ -1053,13 +1276,25 @@ mod tests {
         let c = fx.summaries("antigravity-cli");
         let mut s = Spec::new(ID1);
         let uri = "file:///c%3A/Users/demo/proyecto%20uno";
-        s.raw = Some(raw_summary("Arregla el test del login", 42, 1_790_000_000, 1_789_990_000, uri, Some("feat/login")));
+        s.raw = Some(raw_summary(
+            "Arregla el test del login",
+            42,
+            1_790_000_000,
+            1_789_990_000,
+            uri,
+            Some("feat/login"),
+        ));
         put(&c, &s);
         let wrapped = "<USER_REQUEST>
 Ahora el de registro
 </USER_REQUEST>
 <ADDITIONAL_METADATA>x</ADDITIONAL_METADATA>";
-        let steps = [(14, "Arregla el test del login"), (15, "respuesta"), (14, wrapped), (132, "")];
+        let steps = [
+            (14, "Arregla el test del login"),
+            (15, "respuesta"),
+            (14, wrapped),
+            (132, ""),
+        ];
         let file = conversation(&dir, ID1, 17, &steps, Some("gemini-3.8-flash-high"));
 
         let r = fx.run("antigravity-cli", &Prev::new());
@@ -1078,7 +1313,10 @@ Ahora el de registro
         assert_eq!(m.model.as_deref(), Some("gemini-3.8-flash-high"));
         assert_eq!(m.started_ms, Some(1_789_990_000_000));
         // La fecha de la fila (con décimas) manda sobre la del resumen.
-        assert_eq!(m.mtime_ms, parse_time("2026-10-01 22:33:25.1234567+00:00").unwrap());
+        assert_eq!(
+            m.mtime_ms,
+            parse_time("2026-10-01 22:33:25.1234567+00:00").unwrap()
+        );
         assert_eq!(m.mtime_ms, 1_790_894_005_123);
         assert!(m.has_messages && !m.hidden && !m.busy);
         assert_eq!(Harness::Antigravity.index_key(m), PathBuf::from(ID1));
@@ -1102,7 +1340,11 @@ Ahora el de registro
         conversation(&dir, ID1, 1, &[(14, "hola")], None);
         conversation(&dir, ID2, 22, &[(14, "hola")], None);
         // `.pb` con basura: si se abriera como SQLite o se leyera, no daría nada útil.
-        std::fs::write(dir.join("conversations").join(format!("{ID3}.pb")), [0xde, 0xad, 0xbe, 0xef, 7, 7, 7]).unwrap();
+        std::fs::write(
+            dir.join("conversations").join(format!("{ID3}.pb")),
+            [0xde, 0xad, 0xbe, 0xef, 7, 7, 7],
+        )
+        .unwrap();
 
         let r = fx.run("antigravity", &Prev::new());
         assert_eq!(get(&r, ID1).entrypoint.as_deref(), Some("desktop"));
@@ -1113,7 +1355,10 @@ Ahora el de registro
         assert!(pb.file.ends_with(format!("{ID3}.pb")));
         assert_eq!(pb.prompts, 0);
         assert!(pb.has_messages, "tiene pasos aunque no se puedan leer");
-        assert_eq!(pb.first_prompt.as_deref(), Some("Arregla el test del login"));
+        assert_eq!(
+            pb.first_prompt.as_deref(),
+            Some("Arregla el test del login")
+        );
     }
 
     #[test]
@@ -1135,11 +1380,20 @@ Ahora el de registro
     #[test]
     fn uri_variants_become_paths() {
         let cases = [
-            ("file:///c:/Users/demo/proyecto", "C:\\Users\\demo\\proyecto"),
-            ("file:///c%3A/Users/demo/proyecto%20uno", "C:\\Users\\demo\\proyecto uno"),
+            (
+                "file:///c:/Users/demo/proyecto",
+                "C:\\Users\\demo\\proyecto",
+            ),
+            (
+                "file:///c%3A/Users/demo/proyecto%20uno",
+                "C:\\Users\\demo\\proyecto uno",
+            ),
             ("file:///C%3a/Users/demo", "C:\\Users\\demo"),
             ("file://C:/Users/demo/", "C:\\Users\\demo"),
-            ("file:///g:/Shared%20drives/Equipo", "G:\\Shared drives\\Equipo"),
+            (
+                "file:///g:/Shared%20drives/Equipo",
+                "G:\\Shared drives\\Equipo",
+            ),
             ("file:///c:/", "C:\\"),
             ("file:///home/u/proj%20x", "/home/u/proj x"),
             ("file:///home/u/100%25done", "/home/u/100%done"),
@@ -1158,23 +1412,52 @@ Ahora el de registro
         for (uri, want) in cases {
             assert_eq!(uri_to_path(uri).as_deref(), Some(want), "{uri}");
         }
-        for bad in ["", "   ", "vscode-remote://ssh/x", "/home/u", "file:relativa", "file://", "http://x/y", "fi"] {
+        for bad in [
+            "",
+            "   ",
+            "vscode-remote://ssh/x",
+            "/home/u",
+            "file:relativa",
+            "file://",
+            "http://x/y",
+            "fi",
+        ] {
             assert_eq!(uri_to_path(bad), None, "{bad:?}");
         }
     }
 
     #[test]
     fn cwd_comes_from_the_first_workspace_or_from_the_summary() {
-        assert_eq!(first_workspace(r#"["file:///home/a", "file:///home/b"]"#).as_deref(), Some("/home/a"));
-        assert_eq!(first_workspace(r#"[null, "file:///home/b"]"#).as_deref(), Some("/home/b"));
-        for bad in ["", "[]", "no es json", r#"{"a":1}"#, r#"[1, 2]"#, r#"["vscode://x"]"#] {
+        assert_eq!(
+            first_workspace(r#"["file:///home/a", "file:///home/b"]"#).as_deref(),
+            Some("/home/a")
+        );
+        assert_eq!(
+            first_workspace(r#"[null, "file:///home/b"]"#).as_deref(),
+            Some("/home/b")
+        );
+        for bad in [
+            "",
+            "[]",
+            "no es json",
+            r#"{"a":1}"#,
+            r#"[1, 2]"#,
+            r#"["vscode://x"]"#,
+        ] {
             assert_eq!(first_workspace(bad), None, "{bad:?}");
         }
         let fx = Fx::new("cwd");
         let c = fx.summaries("antigravity-cli");
         let mut a = Spec::new(ID1);
         a.uris = String::new();
-        a.raw = Some(raw_summary("p", 1, 1_790_000_000, 1_790_000_000, "file:///home/u/desde-resumen", None));
+        a.raw = Some(raw_summary(
+            "p",
+            1,
+            1_790_000_000,
+            1_790_000_000,
+            "file:///home/u/desde-resumen",
+            None,
+        ));
         let mut b = Spec::new(ID2);
         b.uris = "[]".into();
         let mut d = Spec::new(ID3);
@@ -1197,8 +1480,23 @@ Ahora el de registro
         let fx = Fx::new("excl");
         let dir = fx.dir("antigravity-cli");
         let c = fx.summaries("antigravity-cli");
-        let ids: Vec<String> = (1..=9).map(|n| format!("{n}{n}111111-2222-4333-8444-555555555555")).collect();
-        let [own, mirror, placeholder, child, nested, listed_child, with_agent, subagent, empty_dir] = &ids[..] else { panic!() };
+        let ids: Vec<String> = (1..=9)
+            .map(|n| format!("{n}{n}111111-2222-4333-8444-555555555555"))
+            .collect();
+        let [
+            own,
+            mirror,
+            placeholder,
+            child,
+            nested,
+            listed_child,
+            with_agent,
+            subagent,
+            empty_dir,
+        ] = &ids[..]
+        else {
+            panic!()
+        };
 
         put(&c, &Spec::new(own));
         let mut s = Spec::new(mirror);
@@ -1216,7 +1514,11 @@ Ahora el de registro
         s.nesting = 2;
         put(&c, &s);
         put(&c, &Spec::new(listed_child));
-        c.execute("INSERT INTO conversation_parents VALUES (?1, ?2)", [listed_child, own]).unwrap();
+        c.execute(
+            "INSERT INTO conversation_parents VALUES (?1, ?2)",
+            [listed_child, own],
+        )
+        .unwrap();
         // Una sesión lanzada con `--agent` es del usuario: se lista.
         let mut s = Spec::new(with_agent);
         s.agent = "reviewer".into();
@@ -1229,16 +1531,26 @@ Ahora el de registro
         put(&c, &s);
 
         let r = fx.run("antigravity-cli", &Prev::new());
-        let visible = |id: &String| r.get(&PathBuf::from(id)).is_some_and(|m| !m.hidden && m.has_messages && m.cwd.is_some());
+        let visible = |id: &String| {
+            r.get(&PathBuf::from(id))
+                .is_some_and(|m| !m.hidden && m.has_messages && m.cwd.is_some())
+        };
         assert!(visible(own));
         assert!(visible(with_agent));
         assert!(visible(empty_dir));
-        assert!(!r.contains_key(&PathBuf::from(mirror)), "las filas espejo no se indexan");
+        assert!(
+            !r.contains_key(&PathBuf::from(mirror)),
+            "las filas espejo no se indexan"
+        );
         assert!(!r.contains_key(&PathBuf::from(placeholder)));
         for hidden in [child, nested, listed_child, subagent] {
             assert!(get(&r, hidden).hidden, "{hidden}");
         }
-        assert_eq!(get(&r, with_agent).agent_name, None, "agent_name pisaría el título");
+        assert_eq!(
+            get(&r, with_agent).agent_name,
+            None,
+            "agent_name pisaría el título"
+        );
     }
 
     #[test]
@@ -1262,8 +1574,16 @@ Ahora el de registro
         let c = fx.summaries("antigravity-cli");
         put(&c, &Spec::new(ID1));
         put(&c, &Spec::new(ID2));
-        c.execute("UPDATE conversation_summaries SET battle_id = 'b1' WHERE conversation_id = ?1", [ID1]).unwrap();
-        c.execute("UPDATE conversation_summaries SET killed = 1 WHERE conversation_id = ?1", [ID2]).unwrap();
+        c.execute(
+            "UPDATE conversation_summaries SET battle_id = 'b1' WHERE conversation_id = ?1",
+            [ID1],
+        )
+        .unwrap();
+        c.execute(
+            "UPDATE conversation_summaries SET killed = 1 WHERE conversation_id = ?1",
+            [ID2],
+        )
+        .unwrap();
         let r = fx.run("antigravity-cli", &Prev::new());
         assert!(get(&r, ID1).hidden && get(&r, ID2).hidden);
     }
@@ -1291,7 +1611,10 @@ Ahora el de registro
         assert_eq!(get(&r, ID2).title(), "Arregla el test del login");
         assert_eq!(get(&r, ID3).title(), "(sin título)");
         // La vista previa con el envoltorio del IDE se limpia.
-        assert_eq!(unwrap_request("<USER_REQUEST>\nhaz esto\n</USER_REQUEST>\n<ADDITIONAL_METADATA>x"), "\nhaz esto\n");
+        assert_eq!(
+            unwrap_request("<USER_REQUEST>\nhaz esto\n</USER_REQUEST>\n<ADDITIONAL_METADATA>x"),
+            "\nhaz esto\n"
+        );
         assert_eq!(unwrap_request("<USER_REQUEST>sin cierre"), "sin cierre");
         assert_eq!(unwrap_request("texto"), "texto");
     }
@@ -1303,7 +1626,20 @@ Ahora el de registro
         let c = fx.summaries("antigravity-cli");
         put(&c, &Spec::new(ID1));
         put(&c, &Spec::new(ID2));
-        conversation(&dir, ID1, 17, &[(14, "a"), (15, "b"), (101, "sistema"), (14, "c"), (14, "d"), (17, "error")], None);
+        conversation(
+            &dir,
+            ID1,
+            17,
+            &[
+                (14, "a"),
+                (15, "b"),
+                (101, "sistema"),
+                (14, "c"),
+                (14, "d"),
+                (17, "error"),
+            ],
+            None,
+        );
         conversation(&dir, ID2, 17, &[(15, "solo respuestas"), (132, "")], None);
         let r = fx.run("antigravity-cli", &Prev::new());
         assert_eq!(get(&r, ID1).prompts, 3);
@@ -1322,7 +1658,8 @@ Ahora el de registro
         {
             let rw = Connection::open(&path).unwrap();
             let data = f_bytes(1, &f_bytes(19, b"gemini-3.8-flash"));
-            rw.execute("INSERT INTO gen_metadata VALUES (0, ?1)", [data]).unwrap();
+            rw.execute("INSERT INTO gen_metadata VALUES (0, ?1)", [data])
+                .unwrap();
         }
         let r = fx.run("antigravity-cli", &Prev::new());
         assert_eq!(get(&r, ID1).model.as_deref(), Some("gemini-3.8-flash"));
@@ -1332,7 +1669,11 @@ Ahora el de registro
     fn busy_follows_the_stored_status() {
         let fx = Fx::new("busy");
         let c = fx.summaries("antigravity-cli");
-        for (id, st) in [(ID1, "CASCADE_RUN_STATUS_RUNNING"), (ID2, "CASCADE_RUN_STATUS_BUSY"), (ID3, "CASCADE_RUN_STATUS_IDLE")] {
+        for (id, st) in [
+            (ID1, "CASCADE_RUN_STATUS_RUNNING"),
+            (ID2, "CASCADE_RUN_STATUS_BUSY"),
+            (ID3, "CASCADE_RUN_STATUS_IDLE"),
+        ] {
             let mut s = Spec::new(id);
             s.status = st.into();
             put(&c, &s);
@@ -1403,11 +1744,18 @@ Ahora el de registro
         assert_eq!(get(&r1, ID1).prompts, 0);
         // Aparece el archivo de la conversación sin que la fila cambie.
         conversation(&dir, ID1, 17, &[(14, "a"), (14, "b")], Some("m1"));
-        c.execute("DELETE FROM conversation_summaries WHERE conversation_id = ?1", [ID2]).unwrap();
+        c.execute(
+            "DELETE FROM conversation_summaries WHERE conversation_id = ?1",
+            [ID2],
+        )
+        .unwrap();
         let r2 = fx.run("antigravity-cli", &r1);
         assert_eq!(get(&r2, ID1).prompts, 2);
         assert!(get(&r2, ID1).size > 0);
-        assert!(!r2.contains_key(&PathBuf::from(ID2)), "una fila borrada desaparece");
+        assert!(
+            !r2.contains_key(&PathBuf::from(ID2)),
+            "una fila borrada desaparece"
+        );
     }
 
     // ------------------------------------------------------------ entradas rotas
@@ -1421,7 +1769,14 @@ Ahora el de registro
         let mut a = Spec::new(ID1);
         a.raw = None;
         let mut b = Spec::new(ID2);
-        let full = raw_summary("p", 3, 1_790_000_000, 1_789_000_000, "file:///home/u/x", Some("main"));
+        let full = raw_summary(
+            "p",
+            3,
+            1_790_000_000,
+            1_789_000_000,
+            "file:///home/u/x",
+            Some("main"),
+        );
         b.raw = Some(full[..full.len() - 9].to_vec());
         let mut d = Spec::new(ID3);
         d.modified = "no es una fecha".into();
@@ -1430,7 +1785,11 @@ Ahora el de registro
             put(&c, s);
         }
         // Conversaciones ilegibles: basura en lugar de SQLite.
-        std::fs::write(dir.join("conversations").join(format!("{ID1}.db")), b"esto no es sqlite, ni de lejos").unwrap();
+        std::fs::write(
+            dir.join("conversations").join(format!("{ID1}.db")),
+            b"esto no es sqlite, ni de lejos",
+        )
+        .unwrap();
         let r = fx.run("antigravity-cli", &Prev::new());
         assert_eq!(r.len(), 3);
         let m = get(&r, ID1);
@@ -1460,7 +1819,11 @@ Ahora el de registro
         prev.extend(fx.run("antigravity", &Prev::new()));
         assert_eq!(prev.len(), 2);
 
-        std::fs::write(fx.unit("antigravity-cli"), b"basura que no es una base de datos").unwrap();
+        std::fs::write(
+            fx.unit("antigravity-cli"),
+            b"basura que no es una base de datos",
+        )
+        .unwrap();
         let kept = fx.run("antigravity-cli", &prev);
         assert_eq!(kept.len(), 1, "solo las de esa carpeta");
         assert_eq!(kept[&PathBuf::from(ID1)], prev[&PathBuf::from(ID1)]);
@@ -1497,7 +1860,10 @@ Ahora el de registro
         // Sin tabla de resúmenes: se avisa y no hay sesiones.
         let fx = Fx::new("schema2");
         fx.dir("antigravity-cli");
-        Connection::open(fx.unit("antigravity-cli")).unwrap().execute_batch("CREATE TABLE otra (x)").unwrap();
+        Connection::open(fx.unit("antigravity-cli"))
+            .unwrap()
+            .execute_batch("CREATE TABLE otra (x)")
+            .unwrap();
         assert!(fx.run("antigravity-cli", &Prev::new()).is_empty());
     }
 
@@ -1505,7 +1871,12 @@ Ahora el de registro
 
     #[test]
     fn protobuf_reader_survives_truncation_and_garbage() {
-        let msg = [f_bytes(1, b"hola"), f_bytes(9, &[f_bytes(1, b"uri"), f_bytes(4, b"rama")].concat()), f_num(2, 42)].concat();
+        let msg = [
+            f_bytes(1, b"hola"),
+            f_bytes(9, &[f_bytes(1, b"uri"), f_bytes(4, b"rama")].concat()),
+            f_num(2, 42),
+        ]
+        .concat();
         assert_eq!(pb_str(&msg, &[1]).as_deref(), Some("hola"));
         assert_eq!(pb_str(&msg, &[9, 4]).as_deref(), Some("rama"));
         assert_eq!(pb_str(&msg, &[9, 1]).as_deref(), Some("uri"));
@@ -1519,7 +1890,15 @@ Ahora el de registro
         assert_eq!(pb_str(&msg[..8], &[1]).as_deref(), Some("hola"));
         assert!(pb_get(&msg[..14], &[9, 4]).is_none());
         // Basura: longitudes enormes, varints interminables, campo 0, tipos de grupo.
-        for junk in [&[0x0a, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01][..], &[0x80; 30][..], &[0x00, 0x01][..], &[0x0b, 0x0c][..], &[][..]] {
+        for junk in [
+            &[
+                0x0a, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01,
+            ][..],
+            &[0x80; 30][..],
+            &[0x00, 0x01][..],
+            &[0x0b, 0x0c][..],
+            &[][..],
+        ] {
             assert!(pb_get(junk, &[1]).is_none());
         }
         // Campos repetidos: sigue buscando hasta dar con la ruta completa.
@@ -1527,18 +1906,33 @@ Ahora el de registro
         assert_eq!(pb_str(&rep, &[9, 4]).as_deref(), Some("b"));
         // Fechas absurdas no valen.
         assert_eq!(pb_secs(&f_bytes(7, &f_num(1, 5)), &[7, 1]), None);
-        assert_eq!(pb_secs(&f_bytes(7, &f_num(1, 1_790_000_000)), &[7, 1]), Some(1_790_000_000_000));
+        assert_eq!(
+            pb_secs(&f_bytes(7, &f_num(1, 1_790_000_000)), &[7, 1]),
+            Some(1_790_000_000_000)
+        );
     }
 
     #[test]
     fn parses_index_dates() {
-        assert_eq!(parse_time("2026-10-01 22:33:25.1234567+00:00"), Some(1_790_894_005_123));
+        assert_eq!(
+            parse_time("2026-10-01 22:33:25.1234567+00:00"),
+            Some(1_790_894_005_123)
+        );
         assert_eq!(parse_time("2026-10-01T22:33:25Z"), Some(1_790_894_005_000));
         assert_eq!(parse_time("2026-10-01 22:33:25"), Some(1_790_894_005_000));
-        assert_eq!(parse_time("2026-10-02 00:33:25+02:00"), Some(1_790_894_005_000));
+        assert_eq!(
+            parse_time("2026-10-02 00:33:25+02:00"),
+            Some(1_790_894_005_000)
+        );
         assert_eq!(parse_time("1790894005"), Some(1_790_894_005_000));
         assert_eq!(parse_time("1790894005123"), Some(1_790_894_005_123));
-        for bad in ["", "ayer", "0001-01-01 00:00:00+00:00", "0", "99999999999999999999"] {
+        for bad in [
+            "",
+            "ayer",
+            "0001-01-01 00:00:00+00:00",
+            "0",
+            "99999999999999999999",
+        ] {
             assert_eq!(parse_time(bad), None, "{bad:?}");
         }
     }
@@ -1571,10 +1965,19 @@ Ahora el de registro
 
     #[test]
     fn args_for_new_resume_and_fork() {
-        assert_eq!(args(&Mode::New, &LaunchOptions::default()), (Vec::<String>::new(), None));
-        assert_eq!(args(&Mode::Resume("abc".into()), &LaunchOptions::default()), (s(&["--conversation", "abc"]), Some("abc".into())));
+        assert_eq!(
+            args(&Mode::New, &LaunchOptions::default()),
+            (Vec::<String>::new(), None)
+        );
+        assert_eq!(
+            args(&Mode::Resume("abc".into()), &LaunchOptions::default()),
+            (s(&["--conversation", "abc"]), Some("abc".into()))
+        );
         // No hay fork: se reanuda (y el nombre y el worktree se ignoran).
-        assert_eq!(args(&Mode::Fork("abc".into()), &opts(None, None)), (s(&["--conversation", "abc"]), Some("abc".into())));
+        assert_eq!(
+            args(&Mode::Fork("abc".into()), &opts(None, None)),
+            (s(&["--conversation", "abc"]), Some("abc".into()))
+        );
         assert_eq!(args(&Mode::New, &opts(None, None)).0, Vec::<String>::new());
     }
 
@@ -1582,18 +1985,44 @@ Ahora el de registro
     fn args_translate_model_and_permissions() {
         let (a, _) = args(&Mode::New, &opts(Some("claude-sonnet-4-6"), Some("plan")));
         assert_eq!(a, s(&["--model", "claude-sonnet-4-6", "--mode", "plan"]));
-        let (a, id) = args(&Mode::Resume("x".into()), &opts(Some(" gemini-3.8-flash-low "), Some("accept-edits")));
-        assert_eq!(a, s(&["--conversation", "x", "--model", "gemini-3.8-flash-low", "--mode", "accept-edits"]));
+        let (a, id) = args(
+            &Mode::Resume("x".into()),
+            &opts(Some(" gemini-3.8-flash-low "), Some("accept-edits")),
+        );
+        assert_eq!(
+            a,
+            s(&[
+                "--conversation",
+                "x",
+                "--model",
+                "gemini-3.8-flash-low",
+                "--mode",
+                "accept-edits"
+            ])
+        );
         assert_eq!(id.as_deref(), Some("x"));
-        assert_eq!(args(&Mode::New, &opts(None, Some("auto"))).0, s(&["--mode", "auto"]));
-        assert_eq!(args(&Mode::New, &opts(None, Some("bypass"))).0, s(&["--dangerously-skip-permissions"]));
+        assert_eq!(
+            args(&Mode::New, &opts(None, Some("auto"))).0,
+            s(&["--mode", "auto"])
+        );
+        assert_eq!(
+            args(&Mode::New, &opts(None, Some("bypass"))).0,
+            s(&["--dangerously-skip-permissions"])
+        );
         // Vacío o desconocido: nada.
         for p in ["", "acceptEdits", "bypassPermissions", "otra"] {
-            assert!(args(&Mode::New, &opts(Some(""), Some(p))).0.is_empty(), "{p}");
+            assert!(
+                args(&Mode::New, &opts(Some(""), Some(p))).0.is_empty(),
+                "{p}"
+            );
         }
         // Cada modo del Info se traduce a algo (salvo el primero).
         for perm in INFO.permissions.iter().skip(1) {
-            assert!(!args(&Mode::New, &opts(None, Some(perm.value))).0.is_empty(), "{}", perm.value);
+            assert!(
+                !args(&Mode::New, &opts(None, Some(perm.value))).0.is_empty(),
+                "{}",
+                perm.value
+            );
         }
     }
 
@@ -1612,9 +2041,19 @@ Ahora el de registro
         for id in [ID1, ID2, ID3] {
             put(&c, &Spec::new(id));
         }
-        conversation(&dir, ID1, 17, &[(14, "uno"), (15, "r"), (14, "dos")], Some("m1"));
+        conversation(
+            &dir,
+            ID1,
+            17,
+            &[(14, "uno"), (15, "r"), (14, "dos")],
+            Some("m1"),
+        );
         // Conversación ilegible (huella 0, se reintenta) y subagente.
-        std::fs::write(dir.join("conversations").join(format!("{ID2}.db")), b"basura").unwrap();
+        std::fs::write(
+            dir.join("conversations").join(format!("{ID2}.db")),
+            b"basura",
+        )
+        .unwrap();
         conversation(&dir, ID3, 16, &[(14, "sub")], None);
         let r1 = fx.run("antigravity-cli", &Prev::new());
         let r2 = fx.run("antigravity-cli", &r1);
@@ -1642,14 +2081,24 @@ Ahora el de registro
             let mut s = Spec::new(id);
             s.modified = "2026-10-03 08:00:00+00:00".into();
             put(&c, &s);
-            std::fs::write(dir.join("conversations").join(format!("{id}.db")), b"bloqueado").unwrap();
+            std::fs::write(
+                dir.join("conversations").join(format!("{id}.db")),
+                b"bloqueado",
+            )
+            .unwrap();
         }
         let r2 = fx.run("antigravity-cli", &r1);
         let m = get(&r2, ID1);
-        assert_eq!((m.prompts, m.last_prompt.as_deref(), m.model.as_deref()), (2, Some("dos"), Some("m1")));
+        assert_eq!(
+            (m.prompts, m.last_prompt.as_deref(), m.model.as_deref()),
+            (2, Some("dos"), Some("m1"))
+        );
         assert_eq!(m.entrypoint.as_deref(), Some("cli"));
         assert_eq!(m.fingerprint, 0);
-        assert!(get(&r2, ID2).hidden, "un subagente no aparece en la lista por un fallo pasajero");
+        assert!(
+            get(&r2, ID2).hidden,
+            "un subagente no aparece en la lista por un fallo pasajero"
+        );
         assert_eq!(fx.run("antigravity-cli", &r2), r2);
     }
 
@@ -1671,8 +2120,16 @@ Ahora el de registro
         let r = fx.run("antigravity-cli", &Prev::new());
         assert_eq!(r.len(), 2);
         let m = get(&r, ID1);
-        assert!(m.ai_title.as_deref().is_some_and(|t| t.chars().count() <= 285));
-        assert!(m.first_prompt.as_deref().is_some_and(|t| t.chars().count() <= 285));
+        assert!(
+            m.ai_title
+                .as_deref()
+                .is_some_and(|t| t.chars().count() <= 285)
+        );
+        assert!(
+            m.first_prompt
+                .as_deref()
+                .is_some_and(|t| t.chars().count() <= 285)
+        );
         let m = get(&r, ID2);
         assert!(m.busy, "el estado numérico 4 es BUSY");
         assert!(m.has_messages && m.cwd.is_some());
@@ -1691,11 +2148,21 @@ Ahora el de registro
         drop(fx.summaries("antigravity-cli"));
         assert!(fx.run("antigravity-cli", &Prev::new()).is_empty());
         // Base inexistente.
-        assert!(index(&fx.home, &fx.home.join("nada").join(SUMMARIES), &Prev::new()).is_empty());
+        assert!(
+            index(
+                &fx.home,
+                &fx.home.join("nada").join(SUMMARIES),
+                &Prev::new()
+            )
+            .is_empty()
+        );
         // La tabla existe pero sin la columna del id.
         let fx = Fx::new("empty3");
         fx.dir("antigravity-cli");
-        Connection::open(fx.unit("antigravity-cli")).unwrap().execute_batch("CREATE TABLE conversation_summaries (x)").unwrap();
+        Connection::open(fx.unit("antigravity-cli"))
+            .unwrap()
+            .execute_batch("CREATE TABLE conversation_summaries (x)")
+            .unwrap();
         assert!(fx.run("antigravity-cli", &Prev::new()).is_empty());
         // Un índice cuyas tablas auxiliares están rotas (FTS sin las columnas esperadas) sigue listando.
         let fx = Fx::new("empty4");
@@ -1726,9 +2193,15 @@ Ahora el de registro
             rw.execute_batch(ddl).unwrap();
         };
         // Sin `trajectory_meta` ni metadatos: solo pasos.
-        make(ID1, "CREATE TABLE steps (idx integer PRIMARY KEY, step_type integer); INSERT INTO steps VALUES (0, 14), (1, 14), (2, 15);");
+        make(
+            ID1,
+            "CREATE TABLE steps (idx integer PRIMARY KEY, step_type integer); INSERT INTO steps VALUES (0, 14), (1, 14), (2, 15);",
+        );
         // Sin `step_payload`: se cuentan los prompts pero no hay texto.
-        make(ID2, "CREATE TABLE steps (idx integer PRIMARY KEY, step_type integer, otra blob); INSERT INTO steps VALUES (0, 14, x'00');");
+        make(
+            ID2,
+            "CREATE TABLE steps (idx integer PRIMARY KEY, step_type integer, otra blob); INSERT INTO steps VALUES (0, 14, x'00');",
+        );
         // Sin pasos ni nada.
         make(ID3, "CREATE TABLE otra (x)");
         let r = fx.run("antigravity-cli", &Prev::new());
@@ -1737,16 +2210,29 @@ Ahora el de registro
         assert_eq!(get(&r, ID2).prompts, 1);
         assert_eq!(get(&r, ID3).prompts, 0);
         for id in [ID1, ID2, ID3] {
-            assert!(get(&r, id).fingerprint > 0, "una base legible no se reintenta");
+            assert!(
+                get(&r, id).fingerprint > 0,
+                "una base legible no se reintenta"
+            );
             assert!(get(&r, id).has_messages);
         }
     }
 
     #[test]
     fn a_remote_workspace_before_a_local_one_does_not_hide_the_session() {
-        assert_eq!(first_workspace(r#"["vscode-remote://ssh-remote+x/home/u", "file:///home/u/p"]"#).as_deref(), Some("/home/u/p"));
-        assert_eq!(uri_to_path("file:///home/u/~tilde/"), Some("/home/u/~tilde".into()));
-        assert_eq!(uri_to_path("file:///home/u/a%20b%2Fc"), Some("/home/u/a b/c".into()));
+        assert_eq!(
+            first_workspace(r#"["vscode-remote://ssh-remote+x/home/u", "file:///home/u/p"]"#)
+                .as_deref(),
+            Some("/home/u/p")
+        );
+        assert_eq!(
+            uri_to_path("file:///home/u/~tilde/"),
+            Some("/home/u/~tilde".into())
+        );
+        assert_eq!(
+            uri_to_path("file:///home/u/a%20b%2Fc"),
+            Some("/home/u/a b/c".into())
+        );
     }
 
     #[test]
@@ -1773,7 +2259,16 @@ Ahora el de registro
     fn mode_is_dropped_only_for_an_agy_that_lacks_it() {
         let old = "Usage: agy [flags]\n  --add-dir  -c, --continue  --conversation string  --dangerously-skip-permissions  --model string  --sandbox";
         let new = "Usage: agy [flags]\n  --conversation string  --mode string   (accept-edits, auto, plan)  --model string";
-        let args = || vec!["--conversation".to_string(), "abc".into(), "--mode".into(), "plan".into(), "--model".into(), "m".into()];
+        let args = || {
+            vec![
+                "--conversation".to_string(),
+                "abc".into(),
+                "--mode".into(),
+                "plan".into(),
+                "--model".into(),
+                "m".into(),
+            ]
+        };
 
         let mut a = args();
         let note = drop_mode(&mut a, old).expect("el agy antiguo no admite --mode");
@@ -1792,28 +2287,44 @@ Ahora el de registro
 
         // Sin `--mode`, o con el ejecutable de su actualizador, ni se pregunta:
         // la carpeta para la salida de `--help` ni se crea.
-        let scratch = std::env::temp_dir().join("claunch-tests").join(format!("agy-preflight-{}", std::process::id()));
+        let scratch = std::env::temp_dir()
+            .join("claunch-tests")
+            .join(format!("agy-preflight-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&scratch);
         let mut a = vec!["--model".to_string(), "m".into()];
-        assert_eq!(preflight_in(Path::new("claunch-no-existe-agy"), &mut a, &scratch), None);
+        assert_eq!(
+            preflight_in(Path::new("claunch-no-existe-agy"), &mut a, &scratch),
+            None
+        );
         let mut a = args();
-        assert_eq!(preflight_in(&home().join("bin").join("agy"), &mut a, &scratch), None);
+        assert_eq!(
+            preflight_in(&home().join("bin").join("agy"), &mut a, &scratch),
+            None
+        );
         assert!(!scratch.exists());
         // Un programa que no arranca no decide nada, y no deja restos.
-        assert_eq!(preflight_in(Path::new("claunch-no-existe-agy"), &mut a, &scratch), None);
+        assert_eq!(
+            preflight_in(Path::new("claunch-no-existe-agy"), &mut a, &scratch),
+            None
+        );
         assert_eq!(a, args());
         assert_eq!(std::fs::read_dir(&scratch).unwrap().count(), 0);
         // Sin carpeta donde escribir (aquí, un archivo en su lugar) tampoco.
         let file = scratch.join("ocupado");
         std::fs::write(&file, "x").unwrap();
-        assert_eq!(preflight_in(Path::new("claunch-no-existe-agy"), &mut a, &file), None);
+        assert_eq!(
+            preflight_in(Path::new("claunch-no-existe-agy"), &mut a, &file),
+            None
+        );
         assert_eq!(a, args());
         let _ = std::fs::remove_dir_all(&scratch);
     }
 
     #[test]
     fn help_is_read_from_the_program_or_given_up() {
-        let scratch = std::env::temp_dir().join("claunch-tests").join(format!("agy-help-{}", std::process::id()));
+        let scratch = std::env::temp_dir()
+            .join("claunch-tests")
+            .join(format!("agy-help-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&scratch);
         assert_eq!(help_of(Path::new("claunch-no-existe-agy"), &scratch), None);
         // Un programa real que entiende `--help`: este mismo binario de tests.

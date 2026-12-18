@@ -52,6 +52,15 @@ De dónde sale cada historial:
   claunch (`%LOCALAPPDATA%\claunch`, `~/.local/share/claunch` o
   `CLAUNCH_DATA_DIR`) y `<token>` 32 caracteres hexadecimales. Una carpeta por
   traspaso: Claude recibe `--add-dir` solo de esa carpeta, no de las demás.
+- `<datos>/handoff/<token>/checkpoint.json` registra la sesión y arnés de
+  origen, destino, rama/modelo, fechas, conteos del historial y `git status`
+  observado al exportar. Si encuentra un único marcador vivo de claunch para
+  esa conversación, añade el inventario reciente de sus procesos (PID, nombre,
+  estado y horas), sin argv ni salidas. El snapshot puede faltar en sesiones
+  externas, ambiguas o sin inventario vigente. Si el origen pertenece a un set
+  activo y su conversación está vinculada de forma inequívoca, añade también
+  sus tareas abiertas asignadas, sin mensajes ni datos de otros miembros. El
+  primer prompt indica al destino que lo lea junto con el historial.
 - En Linux la carpeta se crea con permisos 0700 y el archivo con 0600 (también el
   spec de arranque de `<datos>/launch/`, que lleva el primer prompt).
 - Las carpetas se borran solas a los **30 días** (al abrir claunch).

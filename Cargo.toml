@@ -8,6 +8,7 @@ publish = false
 
 [dependencies]
 anyhow = "1.0.104"
+base64 = "0.22.1"
 dirs = "7.0.0"
 jiff = "0.2.39"
 memchr = "2.8.3"

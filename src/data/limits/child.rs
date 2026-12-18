@@ -69,7 +69,10 @@ static RUNNING: Running = Running::new();
 
 impl Running {
     const fn new() -> Running {
-        Running { next: AtomicU32::new(0), children: Mutex::new(Vec::new()) }
+        Running {
+            next: AtomicU32::new(0),
+            children: Mutex::new(Vec::new()),
+        }
     }
 
     /// Sin envenenamiento: un pánico en otro sitio no debe dejar hijos sueltos.
@@ -106,7 +109,10 @@ pub fn stop_all() {
 pub(super) fn program(cmd: &[String]) -> Option<(PathBuf, Vec<String>)> {
     let first = cmd.first()?;
     match crate::paths::resolve_npm_shim(Path::new(first)).filter(|v| !v.is_empty()) {
-        Some(real) => Some((PathBuf::from(&real[0]), real[1..].iter().chain(&cmd[1..]).cloned().collect())),
+        Some(real) => Some((
+            PathBuf::from(&real[0]),
+            real[1..].iter().chain(&cmd[1..]).cloned().collect(),
+        )),
         None => Some((PathBuf::from(first), cmd[1..].to_vec())),
     }
 }
@@ -151,14 +157,22 @@ fn private(_opts: &mut OpenOptions) {}
 /// Borra las salidas viejas que pudieran quedar de un corte a media consulta
 /// (en Windows, un apagado brusco antes de que se cerrara el archivo).
 fn sweep(scratch: &Path) {
-    let Ok(rd) = std::fs::read_dir(scratch) else { return };
+    let Ok(rd) = std::fs::read_dir(scratch) else {
+        return;
+    };
     let now = SystemTime::now();
     for e in rd.flatten() {
         let name = e.file_name();
-        if !name.to_str().is_some_and(|n| n.starts_with(PREFIX) && n.ends_with(SUFFIX)) {
+        if !name
+            .to_str()
+            .is_some_and(|n| n.starts_with(PREFIX) && n.ends_with(SUFFIX))
+        {
             continue;
         }
-        let old = e.metadata().and_then(|m| m.modified()).is_ok_and(|t| now.duration_since(t).is_ok_and(|d| d > STALE));
+        let old = e
+            .metadata()
+            .and_then(|m| m.modified())
+            .is_ok_and(|t| now.duration_since(t).is_ok_and(|d| d > STALE));
         if old {
             let _ = std::fs::remove_file(e.path());
         }
@@ -168,17 +182,34 @@ fn sweep(scratch: &Path) {
 /// Ejecuta `program args` en `cwd` con `stdin` nulo y espera como mucho
 /// `timeout`. La salida pasa por un archivo de `scratch` (una carpeta de
 /// claunch) que no se queda en disco.
-pub(super) fn run(program: &Path, args: &[String], cwd: &Path, scratch: &Path, timeout: Duration) -> Result<Output, Error> {
+pub(super) fn run(
+    program: &Path,
+    args: &[String],
+    cwd: &Path,
+    scratch: &Path,
+    timeout: Duration,
+) -> Result<Output, Error> {
     run_in(&RUNNING, program, args, cwd, scratch, timeout)
 }
 
 /// [`run`] apuntando el hijo en `running` (las pruebas usan uno propio).
-fn run_in(running: &Running, program: &Path, args: &[String], cwd: &Path, scratch: &Path, timeout: Duration) -> Result<Output, Error> {
+fn run_in(
+    running: &Running,
+    program: &Path,
+    args: &[String],
+    cwd: &Path,
+    scratch: &Path,
+    timeout: Duration,
+) -> Result<Output, Error> {
     sweep(scratch);
     let mut file = output_file(scratch).map_err(Error::Io)?;
     let out = file.try_clone().map_err(Error::Io)?;
     let mut cmd = Command::new(program);
-    cmd.args(args).current_dir(cwd).stdin(Stdio::null()).stdout(out).stderr(Stdio::null());
+    cmd.args(args)
+        .current_dir(cwd)
+        .stdin(Stdio::null())
+        .stdout(out)
+        .stderr(Stdio::null());
     detach(&mut cmd);
     let result = match cmd.spawn() {
         Ok(child) => {
@@ -190,10 +221,15 @@ fn run_in(running: &Running, program: &Path, args: &[String], cwd: &Path, scratc
     };
     // El hijo escribió por un duplicado que comparte la posición: se lee desde el principio.
     let mut text = Vec::new();
-    let _ = file.seek(SeekFrom::Start(0)).and_then(|_| file.read_to_end(&mut text));
+    let _ = file
+        .seek(SeekFrom::Start(0))
+        .and_then(|_| file.read_to_end(&mut text));
     drop(file);
     let status = result?;
-    Ok(Output { code: status.code(), stdout: String::from_utf8_lossy(&text).into_owned() })
+    Ok(Output {
+        code: status.code(),
+        stdout: String::from_utf8_lossy(&text).into_owned(),
+    })
 }
 
 /// Espera al hijo mirando cada 50 ms; al vencer el plazo lo mata y lo recoge.
@@ -204,7 +240,9 @@ fn wait(running: &Running, child: Child, timeout: Duration) -> Result<ExitStatus
     let deadline = Instant::now() + timeout;
     loop {
         let mut children = running.lock();
-        let Some(i) = children.iter().position(|(k, _)| *k == key) else { return Err(Error::Stopped) };
+        let Some(i) = children.iter().position(|(k, _)| *k == key) else {
+            return Err(Error::Stopped);
+        };
         match children[i].1.try_wait() {
             Ok(Some(status)) => {
                 children.swap_remove(i);
@@ -258,7 +296,9 @@ mod tests {
     use super::*;
 
     fn scratch(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join("claunch-tests").join(format!("limites-hijo-{name}-{}", std::process::id()));
+        let dir = std::env::temp_dir()
+            .join("claunch-tests")
+            .join(format!("limites-hijo-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         dir
     }
@@ -286,15 +326,41 @@ mod tests {
         let dir = scratch("plazo");
         let (p, a) = slow();
         let t = Instant::now();
-        let r = run(Path::new(p), &a, &std::env::temp_dir(), &dir, Duration::from_secs(1));
+        let r = run(
+            Path::new(p),
+            &a,
+            &std::env::temp_dir(),
+            &dir,
+            Duration::from_secs(1),
+        );
         assert!(matches!(r, Err(Error::Timeout)), "{:?}", r.err());
-        assert!(t.elapsed() < Duration::from_millis(2_800), "{:?}", t.elapsed());
+        assert!(
+            t.elapsed() < Duration::from_millis(2_800),
+            "{:?}",
+            t.elapsed()
+        );
         let (p, a) = echo();
-        let out = run(Path::new(p), &a, &std::env::temp_dir(), &dir, Duration::from_secs(10)).unwrap();
+        let out = run(
+            Path::new(p),
+            &a,
+            &std::env::temp_dir(),
+            &dir,
+            Duration::from_secs(10),
+        )
+        .unwrap();
         assert_eq!((out.code, out.stdout.trim()), (Some(0), "hola"));
         // Los archivos de salida no se quedan.
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
-        assert!(matches!(run(Path::new("no-existe-claunch-xyz"), &[], &std::env::temp_dir(), &dir, Duration::from_secs(1)), Err(Error::Spawn(_))));
+        assert!(matches!(
+            run(
+                Path::new("no-existe-claunch-xyz"),
+                &[],
+                &std::env::temp_dir(),
+                &dir,
+                Duration::from_secs(1)
+            ),
+            Err(Error::Spawn(_))
+        ));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -307,7 +373,16 @@ mod tests {
         let (p, a) = slow();
         let t = Instant::now();
         std::thread::scope(|s| {
-            let query = s.spawn(|| run_in(&running, Path::new(p), &a, &std::env::temp_dir(), &dir, Duration::from_secs(60)));
+            let query = s.spawn(|| {
+                run_in(
+                    &running,
+                    Path::new(p),
+                    &a,
+                    &std::env::temp_dir(),
+                    &dir,
+                    Duration::from_secs(60),
+                )
+            });
             while running.lock().is_empty() {
                 assert!(t.elapsed() < Duration::from_secs(10), "el hijo no arrancó");
                 std::thread::sleep(Duration::from_millis(10));
@@ -315,7 +390,11 @@ mod tests {
             running.stop();
             assert!(matches!(query.join().unwrap(), Err(Error::Stopped)));
         });
-        assert!(t.elapsed() < Duration::from_millis(2_800), "{:?}", t.elapsed());
+        assert!(
+            t.elapsed() < Duration::from_millis(2_800),
+            "{:?}",
+            t.elapsed()
+        );
         assert!(running.lock().is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -331,7 +410,13 @@ mod tests {
         }
         // claunch suelta su archivo (como si saliera) y el hijo sigue escribiendo un rato.
         let (p, a) = slow();
-        let mut child = Command::new(p).args(&a).stdin(Stdio::null()).stdout(file.try_clone().unwrap()).stderr(Stdio::null()).spawn().unwrap();
+        let mut child = Command::new(p)
+            .args(&a)
+            .stdin(Stdio::null())
+            .stdout(file.try_clone().unwrap())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
         drop(file);
         child.wait().unwrap();
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
@@ -342,13 +427,22 @@ mod tests {
     fn old_leftovers_are_swept_and_nothing_else() {
         let dir = scratch("barrido");
         std::fs::create_dir_all(&dir).unwrap();
-        let (old, fresh, other) = (dir.join("consulta-1-0.out"), dir.join("consulta-2-0.out"), dir.join("opencode.json"));
+        let (old, fresh, other) = (
+            dir.join("consulta-1-0.out"),
+            dir.join("consulta-2-0.out"),
+            dir.join("opencode.json"),
+        );
         let an_hour_ago = SystemTime::now() - Duration::from_secs(3600);
         for p in [&old, &fresh, &other] {
             std::fs::write(p, "x").unwrap();
         }
         for p in [&old, &other] {
-            File::options().write(true).open(p).unwrap().set_modified(an_hour_ago).unwrap();
+            File::options()
+                .write(true)
+                .open(p)
+                .unwrap()
+                .set_modified(an_hour_ago)
+                .unwrap();
         }
         sweep(&dir);
         assert!(!old.exists() && fresh.exists() && other.exists());
@@ -359,7 +453,10 @@ mod tests {
     fn shims_fall_back_to_the_command_as_is() {
         let cmd = vec!["opencode".to_string(), "--print-logs".to_string()];
         let (p, a) = program(&cmd).unwrap();
-        assert_eq!((p, a), (PathBuf::from("opencode"), vec!["--print-logs".to_string()]));
+        assert_eq!(
+            (p, a),
+            (PathBuf::from("opencode"), vec!["--print-logs".to_string()])
+        );
         assert!(program(&[]).is_none());
     }
 }

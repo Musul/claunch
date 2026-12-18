@@ -42,17 +42,31 @@ pub fn render(t: &Transcript, o: &Origin, dest: Harness, now_ms: i64) -> String 
     yaml(&mut out, "  rama", o.branch);
     yaml(&mut out, "  modelo", o.model);
     yaml(&mut out, "  creada", o.created_ms.and_then(iso).as_deref());
-    yaml(&mut out, "  ultima_actividad", o.last_ms.and_then(iso).as_deref());
+    yaml(
+        &mut out,
+        "  ultima_actividad",
+        o.last_ms.and_then(iso).as_deref(),
+    );
     yaml(&mut out, "exportado", iso(now_ms).as_deref());
-    out.push_str(&format!("turnos: {}\nherramientas: {}\n", t.human_turns(), t.tools()));
+    out.push_str(&format!(
+        "turnos: {}\nherramientas: {}\n",
+        t.human_turns(),
+        t.tools()
+    ));
     out.push_str("omitido: razonamiento, salidas de herramientas, contexto inyectado, subagentes, ramas abandonadas\n");
     if let Some(p) = &t.partial {
         yaml(&mut out, "incompleto", Some(p));
     }
     out.push_str("---\n\n");
     out.push_str(&format!("# Traspaso · {agent} → {}\n\n", dest.label()));
-    let branch = o.branch.map(|b| format!(" (rama `{b}`)")).unwrap_or_default();
-    out.push_str(&format!("Historial de una sesión de {agent} en `{}`{branch}, exportado por claunch.\n", o.folder));
+    let branch = o
+        .branch
+        .map(|b| format!(" (rama `{b}`)"))
+        .unwrap_or_default();
+    out.push_str(&format!(
+        "Historial de una sesión de {agent} en `{}`{branch}, exportado por claunch.\n",
+        o.folder
+    ));
     out.push_str("Incluye los mensajes del usuario, las respuestas del agente, una línea por herramienta y las respuestas del usuario a las preguntas del agente.\n");
     if let Some(p) = &t.partial {
         out.push_str(&format!("Ojo: {p}.\n"));
@@ -63,13 +77,24 @@ pub fn render(t: &Transcript, o: &Origin, dest: Harness, now_ms: i64) -> String 
         match &turn.user {
             Some(text) => {
                 n += 1;
-                let ts = turn.ts_ms.and_then(iso).map(|t| format!(" · {t}")).unwrap_or_default();
-                out.push_str(&format!("<!-- turno {n} · usuario{ts} -->\n## Turno {n} — Usuario\n{}\n", text.trim()));
+                let ts = turn
+                    .ts_ms
+                    .and_then(iso)
+                    .map(|t| format!(" · {t}"))
+                    .unwrap_or_default();
+                out.push_str(&format!(
+                    "<!-- turno {n} · usuario{ts} -->\n## Turno {n} — Usuario\n{}\n",
+                    text.trim()
+                ));
             }
             None => out.push_str("<!-- antes del primer mensaje del usuario -->\n"),
         }
         if !turn.items.is_empty() {
-            let label = if n == 0 { "antes".to_string() } else { n.to_string() };
+            let label = if n == 0 {
+                "antes".to_string()
+            } else {
+                n.to_string()
+            };
             out.push_str(&format!("\n<!-- turno {label} · agente -->\n### {agent}\n"));
             agent_block(&mut out, turn);
         }
@@ -80,19 +105,34 @@ pub fn render(t: &Transcript, o: &Origin, dest: Harness, now_ms: i64) -> String 
 /// Campo YAML como cadena JSON entre comillas (válida en YAML), o nada si falta.
 fn yaml(out: &mut String, key: &str, value: Option<&str>) {
     if let Some(v) = value.map(str::trim).filter(|v| !v.is_empty()) {
-        out.push_str(&format!("{key}: {}\n", serde_json::to_string(v).unwrap_or_default()));
+        out.push_str(&format!(
+            "{key}: {}\n",
+            serde_json::to_string(v).unwrap_or_default()
+        ));
     }
 }
 
 /// Fecha ISO 8601 en UTC, al segundo.
 pub fn iso(ms: i64) -> Option<String> {
-    jiff::Timestamp::from_second(ms.div_euclid(1000)).ok().map(|t| t.to_string())
+    jiff::Timestamp::from_second(ms.div_euclid(1000))
+        .ok()
+        .map(|t| t.to_string())
 }
 
 fn agent_block(out: &mut String, turn: &Turn) {
     // Herramientas que se pueden resumir: las que no llevan respuestas del usuario.
-    let plain: Vec<usize> = turn.items.iter().enumerate().filter(|(_, i)| matches!(i, Item::Tool(t) if t.answers.is_empty())).map(|(i, _)| i).collect();
-    let hidden: Vec<usize> = if plain.len() > COLLAPSE_OVER { plain[KEEP_EACH_END..plain.len() - KEEP_EACH_END].to_vec() } else { Vec::new() };
+    let plain: Vec<usize> = turn
+        .items
+        .iter()
+        .enumerate()
+        .filter(|(_, i)| matches!(i, Item::Tool(t) if t.answers.is_empty()))
+        .map(|(i, _)| i)
+        .collect();
+    let hidden: Vec<usize> = if plain.len() > COLLAPSE_OVER {
+        plain[KEEP_EACH_END..plain.len() - KEEP_EACH_END].to_vec()
+    } else {
+        Vec::new()
+    };
     let mut summarized = false;
     // Tras una línea de lista, un párrafo necesita una línea en blanco o
     // Markdown lo pegaría al último elemento.
@@ -117,7 +157,11 @@ fn agent_block(out: &mut String, turn: &Turn) {
                 in_list = false;
             }
             Item::Tool(t) => {
-                let arg = if t.arg.is_empty() { String::new() } else { format!(" {}", t.arg) };
+                let arg = if t.arg.is_empty() {
+                    String::new()
+                } else {
+                    format!(" {}", t.arg)
+                };
                 out.push_str(&clip(&format!("- `{}`{arg}", t.name), TOOL_LINE));
                 out.push('\n');
                 for a in &t.answers {
@@ -175,24 +219,41 @@ mod tests {
     #[test]
     fn header_turn_comments_and_answers() {
         let mut t = Transcript::default();
-        t.user("El test del login falla, ¿lo miras?", Some(1_795_000_000_000));
+        t.user(
+            "El test del login falla, ¿lo miras?",
+            Some(1_795_000_000_000),
+        );
         t.tool("Read", "src/auth/login.rs", Some("a"));
-        t.tool("AskUserQuestion", "¿Arreglo también el de caducidad?", Some("q"));
+        t.tool(
+            "AskUserQuestion",
+            "¿Arreglo también el de caducidad?",
+            Some("q"),
+        );
         t.answer(Some("q"), vec!["Sí, los dos".into()]);
         t.text("Ya está corregido.");
         t.mark(COMPACTED);
         t.user("## no es un título", None);
         let md = render(&t, &origin(), Harness::Codex, 1_795_001_000_000);
-        assert!(md.starts_with("---\nclaunch: traspaso/1\norigen:\n  agente: \"Claude Code\"\n"), "{md}");
+        assert!(
+            md.starts_with("---\nclaunch: traspaso/1\norigen:\n  agente: \"Claude Code\"\n"),
+            "{md}"
+        );
         // Los valores van entre comillas: un título con «:» o comillas no rompe el YAML.
         assert!(md.contains("  titulo: \"Arreglar \\\"el\\\" login: ya\"\n"));
         assert!(md.contains("turnos: 2\nherramientas: 2\n") && !md.contains("modelo:"));
         assert!(md.contains("# Traspaso · Claude Code → Codex"));
-        assert!(md.contains("<!-- turno 1 · usuario · 2026-") && md.contains("## Turno 1 — Usuario\nEl test del login falla, ¿lo miras?\n"));
-        assert!(md.contains("<!-- turno 1 · agente -->\n### Claude Code\n- `Read` src/auth/login.rs\n"));
+        assert!(
+            md.contains("<!-- turno 1 · usuario · 2026-")
+                && md.contains("## Turno 1 — Usuario\nEl test del login falla, ¿lo miras?\n")
+        );
+        assert!(
+            md.contains("<!-- turno 1 · agente -->\n### Claude Code\n- `Read` src/auth/login.rs\n")
+        );
         assert!(md.contains("- `AskUserQuestion` ¿Arreglo también el de caducidad?\n  - ↳ el usuario respondió: «Sí, los dos»\n"));
         assert!(md.contains("Ya está corregido.") && md.contains(COMPACTED));
-        assert!(md.contains("<!-- turno 2 · usuario -->\n## Turno 2 — Usuario\n## no es un título"));
+        assert!(
+            md.contains("<!-- turno 2 · usuario -->\n## Turno 2 — Usuario\n## no es un título")
+        );
     }
 
     #[test]
@@ -200,7 +261,11 @@ mod tests {
         let mut t = Transcript::default();
         t.user("muchas herramientas", None);
         for i in 0..31 {
-            t.tool(if i % 2 == 0 { "Read" } else { "Edit" }, &format!("a{i}.rs"), Some(&format!("t{i}")));
+            t.tool(
+                if i % 2 == 0 { "Read" } else { "Edit" },
+                &format!("a{i}.rs"),
+                Some(&format!("t{i}")),
+            );
             if i == 15 {
                 t.tool("AskUserQuestion", "¿Sigo?", Some("q"));
                 t.answer(Some("q"), vec!["sigue".into()]);
@@ -210,12 +275,20 @@ mod tests {
         let shown = md.lines().filter(|l| l.starts_with("- `")).count();
         // 12 al principio, 12 al final y la pregunta (que nunca se resume).
         assert_eq!(shown, 25, "{md}");
-        assert!(md.contains("- … y 7 más (Edit ×4, Read ×3)") || md.contains("- … y 7 más (Read ×4, Edit ×3)"), "{md}");
+        assert!(
+            md.contains("- … y 7 más (Edit ×4, Read ×3)")
+                || md.contains("- … y 7 más (Read ×4, Edit ×3)"),
+            "{md}"
+        );
         assert!(md.contains("«sigue»"));
         // Las líneas de herramienta no pasan de ~120 caracteres.
         let mut long = Transcript::default();
         long.user("x", None);
         long.tool("Bash", &"a".repeat(500), None);
-        assert!(render(&long, &origin(), Harness::Pi, 0).lines().all(|l| l.chars().count() <= 200));
+        assert!(
+            render(&long, &origin(), Harness::Pi, 0)
+                .lines()
+                .all(|l| l.chars().count() <= 200)
+        );
     }
 }

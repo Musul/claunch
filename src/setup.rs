@@ -27,11 +27,17 @@ const SCHEME: &str = "claunch";
 #[cfg_attr(not(windows), allow(dead_code))]
 const LEGACY_SCHEME: &str = "Claude Warm";
 
-const EXE: &str = if cfg!(windows) { "claunch.exe" } else { "claunch" };
+const EXE: &str = if cfg!(windows) {
+    "claunch.exe"
+} else {
+    "claunch"
+};
 
 #[cfg(windows)]
 fn fragment_dir() -> PathBuf {
-    dirs::data_local_dir().unwrap_or_else(paths::home).join(r"Microsoft\Windows Terminal\Fragments\claunch")
+    dirs::data_local_dir()
+        .unwrap_or_else(paths::home)
+        .join(r"Microsoft\Windows Terminal\Fragments\claunch")
 }
 
 fn install_dir() -> PathBuf {
@@ -39,7 +45,11 @@ fn install_dir() -> PathBuf {
 }
 
 pub fn main(args: &[String]) -> ExitCode {
-    let result = if args.iter().any(|a| a == "--uninstall") { uninstall() } else { install() };
+    let result = if args.iter().any(|a| a == "--uninstall") {
+        uninstall()
+    } else {
+        install()
+    };
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
@@ -53,24 +63,34 @@ pub fn main(args: &[String]) -> ExitCode {
 fn uninstall() -> anyhow::Result<()> {
     let dir = fragment_dir();
     if dir.exists() {
-        std::fs::remove_dir_all(&dir).with_context(|| format!("no se pudo borrar {}", dir.display()))?;
+        std::fs::remove_dir_all(&dir)
+            .with_context(|| format!("no se pudo borrar {}", dir.display()))?;
         println!("✓ fragmento de Windows Terminal borrado: {}", dir.display());
     } else {
         println!("· no había fragmento en {}", dir.display());
     }
-    println!("  El ejecutable en {} se conserva; bórralo a mano si quieres.", install_dir().display());
+    println!(
+        "  El ejecutable en {} se conserva; bórralo a mano si quieres.",
+        install_dir().display()
+    );
     Ok(())
 }
 
 #[cfg(not(windows))]
 fn uninstall() -> anyhow::Result<()> {
     println!("· en Linux claunch no crea perfiles: no hay nada más que borrar.");
-    println!("  El ejecutable {} se conserva; bórralo a mano si quieres.", install_dir().join(EXE).display());
+    println!(
+        "  El ejecutable {} se conserva; bórralo a mano si quieres.",
+        install_dir().join(EXE).display()
+    );
     Ok(())
 }
 
 fn install() -> anyhow::Result<()> {
     let dst = install_binary()?;
+    crate::integrations::install_for(&dst).context(
+        "ejecutable instalado, pero no se pudo completar la integración con los arneses",
+    )?;
     #[cfg(windows)]
     wt_profiles(&dst)?;
     #[cfg(not(windows))]
@@ -83,7 +103,8 @@ fn install() -> anyhow::Result<()> {
 
 /// Copia el ejecutable actual a `~/.local/bin` (si no se ejecuta ya desde ahí).
 fn install_binary() -> anyhow::Result<PathBuf> {
-    let src = std::env::current_exe()?;
+    let src = paths::claunch_executable()
+        .context("no se pudo resolver un ejecutable vigente de claunch")?;
     let dir = install_dir();
     let dst = dir.join(EXE);
     std::fs::create_dir_all(&dir)?;
@@ -110,7 +131,8 @@ fn replace_binary(src: &std::path::Path, dst: &std::path::Path) -> anyhow::Resul
     if dst.exists() {
         let old = dst.with_extension("old.exe");
         let _ = std::fs::remove_file(&old);
-        std::fs::rename(dst, &old).with_context(|| format!("no se pudo apartar {}", dst.display()))?;
+        std::fs::rename(dst, &old)
+            .with_context(|| format!("no se pudo apartar {}", dst.display()))?;
     }
     std::fs::copy(src, dst).with_context(|| format!("no se pudo copiar a {}", dst.display()))?;
     Ok(())
@@ -183,7 +205,11 @@ fn wt_profiles(dst: &std::path::Path) -> anyhow::Result<()> {
     use crate::config::Config;
 
     let bash = paths::find_git_bash(None).context("no encuentro Git Bash")?;
-    let git_root = bash.parent().and_then(|p| p.parent()).map(PathBuf::from).unwrap_or_default();
+    let git_root = bash
+        .parent()
+        .and_then(|p| p.parent())
+        .map(PathBuf::from)
+        .unwrap_or_default();
     let icon = git_root.join(r"mingw64\share\git\git-for-windows.ico");
     let fragment = fragment(&bash, icon.is_file().then_some(icon.as_path()), dst);
     let path = fragment_dir().join("claunch.json");
@@ -201,7 +227,9 @@ fn wt_profiles(dst: &std::path::Path) -> anyhow::Result<()> {
             if old.is_empty() {
                 println!("✓ config.toml: general.wt_profile = perfil «{GIT_BASH_NAME}»");
             } else {
-                println!("✓ config.toml: general.wt_profile pasa del nombre «{old}» al GUID del perfil «{GIT_BASH_NAME}»");
+                println!(
+                    "✓ config.toml: general.wt_profile pasa del nombre «{old}» al GUID del perfil «{GIT_BASH_NAME}»"
+                );
             }
         }
         None => println!("· config.toml ya usa el perfil {}", cfg.general.wt_profile),
@@ -215,10 +243,14 @@ fn wt_profiles(dst: &std::path::Path) -> anyhow::Result<()> {
 /// cambiarlo allí. Paquete estable, Preview e instalación sin paquete.
 #[cfg(windows)]
 fn rename_old_profile() {
-    let Some(local) = dirs::data_local_dir() else { return };
+    let Some(local) = dirs::data_local_dir() else {
+        return;
+    };
     let candidates = [
         local.join(r"Packages\Microsoft.WindowsTerminal_8wekyb3d8bbwe\LocalState\settings.json"),
-        local.join(r"Packages\Microsoft.WindowsTerminalPreview_8wekyb3d8bbwe\LocalState\settings.json"),
+        local.join(
+            r"Packages\Microsoft.WindowsTerminalPreview_8wekyb3d8bbwe\LocalState\settings.json",
+        ),
         local.join(r"Microsoft\Windows Terminal\settings.json"),
     ];
     for path in candidates {
@@ -239,7 +271,10 @@ fn rename_old_profile() {
             }
             Ok(None) => {}
             // Con el archivo en uso u otro fallo no se reintenta: el perfil sigue funcionando con su nombre viejo.
-            Err(e) => println!("  ⚠ Windows Terminal: no se pudo renombrar el perfil en {}: {e:#}", path.display()),
+            Err(e) => println!(
+                "  ⚠ Windows Terminal: no se pudo renombrar el perfil en {}: {e:#}",
+                path.display()
+            ),
         }
     }
 }
@@ -249,7 +284,10 @@ fn rename_old_profile() {
 #[cfg_attr(not(windows), allow(dead_code))]
 fn wt_profile_wants_guid(current: &str) -> bool {
     let current = current.trim();
-    current.is_empty() || OLD_NAME_LITERALS.iter().any(|l| l.trim_matches('"') == current)
+    current.is_empty()
+        || OLD_NAME_LITERALS
+            .iter()
+            .any(|l| l.trim_matches('"') == current)
 }
 
 /// Perfil renombrado en un settings.json.
@@ -273,22 +311,36 @@ fn rename_wt_settings(path: &Path) -> anyhow::Result<Option<Renamed>> {
     };
     // Si es un enlace (hay quien lo tiene en sus dotfiles), escribir sobre él lo
     // cambiaría por un archivo normal: se trabaja con el archivo real.
-    let real = if meta.file_type().is_symlink() { strip_verbatim(std::fs::canonicalize(path)?) } else { path.to_path_buf() };
+    let real = if meta.file_type().is_symlink() {
+        strip_verbatim(std::fs::canonicalize(path)?)
+    } else {
+        path.to_path_buf()
+    };
     let bytes = std::fs::read(&real)?;
-    let (renamed, stale_refs) = match std::str::from_utf8(&bytes).map_or(Rename::Unknown, rename_wt_profile) {
+    let (renamed, stale_refs) = match std::str::from_utf8(&bytes)
+        .map_or(Rename::Unknown, rename_wt_profile)
+    {
         Rename::Done(text, refs) => (text, refs),
         Rename::Nothing => return Ok(None),
-        Rename::Unknown if !mentions_old_profile(&String::from_utf8_lossy(&bytes)) => return Ok(None),
-        Rename::Unknown => anyhow::bail!("no reconozco su formato; cambia a mano el nombre «Claude · Git Bash» por «{GIT_BASH_NAME}»"),
+        Rename::Unknown if !mentions_old_profile(&String::from_utf8_lossy(&bytes)) => {
+            return Ok(None);
+        }
+        Rename::Unknown => anyhow::bail!(
+            "no reconozco su formato; cambia a mano el nombre «Claude · Git Bash» por «{GIT_BASH_NAME}»"
+        ),
     };
-    let name = real.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "settings.json".into());
+    let name = real
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "settings.json".into());
     let date = jiff::Zoned::now().strftime("%Y%m%d").to_string();
     let mut backup = real.with_file_name(format!("{name}.bak-claunch-perfil-{date}"));
     if backup.exists() {
         let time = jiff::Zoned::now().strftime("%H%M%S").to_string();
         backup = real.with_file_name(format!("{name}.bak-claunch-perfil-{date}-{time}"));
     }
-    std::fs::copy(&real, &backup).with_context(|| format!("no se pudo respaldar en {}", backup.display()))?;
+    std::fs::copy(&real, &backup)
+        .with_context(|| format!("no se pudo respaldar en {}", backup.display()))?;
     crate::util::write_atomic(&real, renamed.as_bytes())?;
     Ok(Some(Renamed { backup, stale_refs }))
 }
@@ -297,8 +349,11 @@ fn rename_wt_settings(path: &Path) -> anyhow::Result<Option<Renamed>> {
 /// el nombre viejo en cualquier sitio. Sin eso no hay nada que avisar.
 #[cfg_attr(not(windows), allow(dead_code))]
 fn mentions_old_profile(text: &str) -> bool {
-    text.to_ascii_lowercase().contains(&GIT_BASH_PROFILE.to_ascii_lowercase())
-        && OLD_NAME_LITERALS.iter().any(|l| text.contains(l.trim_matches('"')))
+    text.to_ascii_lowercase()
+        .contains(&GIT_BASH_PROFILE.to_ascii_lowercase())
+        && OLD_NAME_LITERALS
+            .iter()
+            .any(|l| text.contains(l.trim_matches('"')))
 }
 
 /// `canonicalize` devuelve en Windows rutas `\\?\C:\…`: se dejan como las
@@ -313,7 +368,11 @@ fn strip_verbatim(p: PathBuf) -> PathBuf {
 
 /// El nombre de la 0.4 tal como puede estar escrito: WT guarda el punto medio
 /// escapado (`\u00b7`), pero quien edita a mano lo escribe tal cual.
-const OLD_NAME_LITERALS: [&str; 3] = ["\"Claude · Git Bash\"", "\"Claude \\u00b7 Git Bash\"", "\"Claude \\u00B7 Git Bash\""];
+const OLD_NAME_LITERALS: [&str; 3] = [
+    "\"Claude · Git Bash\"",
+    "\"Claude \\u00b7 Git Bash\"",
+    "\"Claude \\u00B7 Git Bash\"",
+];
 
 /// Qué hay que hacer con el texto de un settings.json.
 #[derive(Debug, PartialEq, Eq)]
@@ -334,7 +393,12 @@ enum Rename {
 /// se cuentan pero no se tocan (dec §1: solo ese `name`).
 #[cfg_attr(not(windows), allow(dead_code))]
 fn rename_wt_profile(text: &str) -> Rename {
-    let mut p = Jsonc { s: text.as_bytes(), i: 0, hits: Vec::new(), refs: 0 };
+    let mut p = Jsonc {
+        s: text.as_bytes(),
+        i: 0,
+        hits: Vec::new(),
+        refs: 0,
+    };
     if text.starts_with('\u{feff}') {
         p.i = '\u{feff}'.len_utf8();
     }
@@ -420,7 +484,9 @@ impl Jsonc<'_> {
             // Número, true, false o null: hasta el siguiente separador.
             _ => {
                 let start = self.i;
-                while self.peek().is_some_and(|c| !matches!(c, b',' | b'}' | b']' | b' ' | b'\t' | b'\r' | b'\n' | b'/')) {
+                while self.peek().is_some_and(|c| {
+                    !matches!(c, b',' | b'}' | b']' | b' ' | b'\t' | b'\r' | b'\n' | b'/')
+                }) {
                     self.i += 1;
                 }
                 (self.i > start).then_some(())
@@ -471,7 +537,11 @@ impl Jsonc<'_> {
             let (va, vb) = (start, self.i);
             // Solo las claves de este objeto: las de objetos anidados se miran en su propia llamada.
             match &s[ka + 1..kb - 1] {
-                b"guid" => ours |= vb - va >= 2 && s[va] == b'"' && s[va + 1..vb - 1].eq_ignore_ascii_case(GIT_BASH_PROFILE.as_bytes()),
+                b"guid" => {
+                    ours |= vb - va >= 2
+                        && s[va] == b'"'
+                        && s[va + 1..vb - 1].eq_ignore_ascii_case(GIT_BASH_PROFILE.as_bytes())
+                }
                 b"name" => names.push((va, vb)),
                 b"defaultProfile" | b"profile" if is_old_name(&s[va..vb]) => self.refs += 1,
                 _ => {}
@@ -487,7 +557,8 @@ impl Jsonc<'_> {
             }
         }
         if ours {
-            self.hits.extend(names.into_iter().filter(|&(a, b)| is_old_name(&s[a..b])));
+            self.hits
+                .extend(names.into_iter().filter(|&(a, b)| is_old_name(&s[a..b])));
         }
         Some(())
     }
@@ -521,11 +592,16 @@ mod tests {
     #[test]
     fn renames_only_our_profile_and_keeps_every_other_byte() {
         for (old, new) in [
-            ("\"Claude \\u00b7 Git Bash\"", "\"claunch \\u00b7 Git Bash\""),
+            (
+                "\"Claude \\u00b7 Git Bash\"",
+                "\"claunch \\u00b7 Git Bash\"",
+            ),
             ("\"Claude · Git Bash\"", "\"claunch · Git Bash\""),
         ] {
             let before = settings(old);
-            let Rename::Done(after, 0) = rename_wt_profile(&before) else { panic!("debe renombrar") };
+            let Rename::Done(after, 0) = rename_wt_profile(&before) else {
+                panic!("debe renombrar")
+            };
             assert_eq!(after, settings(new));
             // El otro perfil con el mismo nombre no se toca.
             assert!(after.contains("\"name\": \"Claude · Git Bash\" // otro perfil"));
@@ -538,24 +614,47 @@ mod tests {
     #[test]
     fn leaves_alone_what_is_not_ours_or_not_understood() {
         // Otro nombre puesto por el usuario: se respeta.
-        assert_eq!(rename_wt_profile(&settings("\"Mi Git Bash\"")), Rename::Nothing);
+        assert_eq!(
+            rename_wt_profile(&settings("\"Mi Git Bash\"")),
+            Rename::Nothing
+        );
         // Sin el GUID (solo en un comentario) no hay nada que renombrar.
-        let commented = format!("{{ \"profiles\": [ {{ // \"guid\": \"{OURS}\"\n \"name\": \"Claude · Git Bash\" }} ] }}");
+        let commented = format!(
+            "{{ \"profiles\": [ {{ // \"guid\": \"{OURS}\"\n \"name\": \"Claude · Git Bash\" }} ] }}"
+        );
         assert_eq!(rename_wt_profile(&commented), Rename::Nothing);
-        let block = format!("{{ \"list\": [ {{ /* \"guid\": \"{OURS}\", */ \"name\": \"Claude · Git Bash\" }} ] }}");
+        let block = format!(
+            "{{ \"list\": [ {{ /* \"guid\": \"{OURS}\", */ \"name\": \"Claude · Git Bash\" }} ] }}"
+        );
         assert_eq!(rename_wt_profile(&block), Rename::Nothing);
         // El GUID en un objeto anidado no cuenta para el nombre del de fuera.
-        let nested = format!("{{ \"name\": \"Claude · Git Bash\", \"x\": {{ \"guid\": \"{OURS}\" }} }}");
+        let nested =
+            format!("{{ \"name\": \"Claude · Git Bash\", \"x\": {{ \"guid\": \"{OURS}\" }} }}");
         assert_eq!(rename_wt_profile(&nested), Rename::Nothing);
         // Texto roto o cortado: no se toca, pero se distingue de «nada que cambiar».
         let broken = settings("\"Claude · Git Bash\"");
-        assert_eq!(rename_wt_profile(&broken[..broken.len() - 6]), Rename::Unknown);
-        assert_eq!(rename_wt_profile(&format!("{broken} basura")), Rename::Unknown);
-        assert_eq!(rename_wt_profile(&format!("{broken}/* fin")), Rename::Unknown);
+        assert_eq!(
+            rename_wt_profile(&broken[..broken.len() - 6]),
+            Rename::Unknown
+        );
+        assert_eq!(
+            rename_wt_profile(&format!("{broken} basura")),
+            Rename::Unknown
+        );
+        assert_eq!(
+            rename_wt_profile(&format!("{broken}/* fin")),
+            Rename::Unknown
+        );
         assert_eq!(rename_wt_profile(""), Rename::Unknown);
         // El GUID se compara sin distinguir mayúsculas.
-        let upper = format!("{{\"guid\":\"{}\",\"name\":\"Claude · Git Bash\"}}", OURS.to_uppercase());
-        let expected = format!("{{\"guid\":\"{}\",\"name\":\"claunch · Git Bash\"}}", OURS.to_uppercase());
+        let upper = format!(
+            "{{\"guid\":\"{}\",\"name\":\"Claude · Git Bash\"}}",
+            OURS.to_uppercase()
+        );
+        let expected = format!(
+            "{{\"guid\":\"{}\",\"name\":\"claunch · Git Bash\"}}",
+            OURS.to_uppercase()
+        );
         assert_eq!(rename_wt_profile(&upper), Rename::Done(expected, 0));
     }
 
@@ -566,13 +665,18 @@ mod tests {
              \"actions\": [ {{ \"command\": {{ \"action\": \"newTab\", \"profile\": \"Claude \\u00b7 Git Bash\" }}, \"keys\": \"ctrl+shift+1\" }},\n  \
              {{ \"command\": {{ \"action\": \"newTab\", \"profile\": \"{OURS}\" }} }} ] }}"
         );
-        let Rename::Done(after, refs) = rename_wt_profile(&before) else { panic!("debe renombrar") };
+        let Rename::Done(after, refs) = rename_wt_profile(&before) else {
+            panic!("debe renombrar")
+        };
         assert_eq!(refs, 2);
-        assert_eq!(after, before.replacen(
-            &format!("\"guid\": \"{OURS}\", \"name\": \"Claude"),
-            &format!("\"guid\": \"{OURS}\", \"name\": \"claunch"),
-            1
-        ));
+        assert_eq!(
+            after,
+            before.replacen(
+                &format!("\"guid\": \"{OURS}\", \"name\": \"Claude"),
+                &format!("\"guid\": \"{OURS}\", \"name\": \"claunch"),
+                1
+            )
+        );
     }
 
     #[test]
@@ -588,15 +692,23 @@ mod tests {
 
     #[test]
     fn a_settings_file_that_is_not_understood_is_reported_not_skipped() {
-        let dir = std::env::temp_dir().join("claunch-tests").join(format!("wt-unknown-{}", std::process::id()));
+        let dir = std::env::temp_dir()
+            .join("claunch-tests")
+            .join(format!("wt-unknown-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("settings.json");
         // Comentario sin cerrar al final: WT lo lee, el escáner no.
         let unclosed = format!("{}/* fin", settings("\"Claude · Git Bash\""));
         std::fs::write(&path, &unclosed).unwrap();
-        let err = rename_wt_settings(&path).err().expect("debe avisar").to_string();
-        assert!(err.contains("a mano") && err.contains("claunch · Git Bash"), "{err}");
+        let err = rename_wt_settings(&path)
+            .err()
+            .expect("debe avisar")
+            .to_string();
+        assert!(
+            err.contains("a mano") && err.contains("claunch · Git Bash"),
+            "{err}"
+        );
         // No se toca ni se respalda.
         assert_eq!(std::fs::read_to_string(&path).unwrap(), unclosed);
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
@@ -608,26 +720,44 @@ mod tests {
         // Un archivo que no se entiende pero sin el perfil viejo: nada que avisar.
         std::fs::write(&path, "{ \"profiles\": [ /* sin cerrar").unwrap();
         assert!(rename_wt_settings(&path).unwrap().is_none());
-        std::fs::write(&path, format!("{{ \"guid\": \"{OURS}\", \"name\": \"Mi Git Bash\" /*")).unwrap();
+        std::fs::write(
+            &path,
+            format!("{{ \"guid\": \"{OURS}\", \"name\": \"Mi Git Bash\" /*"),
+        )
+        .unwrap();
         assert!(rename_wt_settings(&path).unwrap().is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn settings_file_is_backed_up_and_rewritten_once() {
-        let dir = std::env::temp_dir().join("claunch-tests").join(format!("wt-rename-{}", std::process::id()));
+        let dir = std::env::temp_dir()
+            .join("claunch-tests")
+            .join(format!("wt-rename-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("settings.json");
-        assert!(rename_wt_settings(&path).unwrap().is_none(), "sin archivo no hace nada");
+        assert!(
+            rename_wt_settings(&path).unwrap().is_none(),
+            "sin archivo no hace nada"
+        );
         let before = settings("\"Claude \\u00b7 Git Bash\"");
         std::fs::write(&path, &before).unwrap();
         let done = rename_wt_settings(&path).unwrap().expect("respaldo");
         let backup = done.backup;
         assert_eq!(done.stale_refs, 0);
-        assert!(backup.file_name().unwrap().to_string_lossy().starts_with("settings.json.bak-claunch-perfil-"));
+        assert!(
+            backup
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("settings.json.bak-claunch-perfil-")
+        );
         assert_eq!(std::fs::read_to_string(&backup).unwrap(), before);
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), settings("\"claunch \\u00b7 Git Bash\""));
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            settings("\"claunch \\u00b7 Git Bash\"")
+        );
         // Idempotente: la segunda vez no cambia nada ni deja otro respaldo.
         assert!(rename_wt_settings(&path).unwrap().is_none());
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
@@ -637,7 +767,9 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_linked_settings_file_stays_a_link() {
-        let dir = std::env::temp_dir().join("claunch-tests").join(format!("wt-link-{}", std::process::id()));
+        let dir = std::env::temp_dir()
+            .join("claunch-tests")
+            .join(format!("wt-link-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("dotfiles")).unwrap();
         let real = dir.join("dotfiles").join("wt.json");
@@ -645,9 +777,17 @@ mod tests {
         let link = dir.join("settings.json");
         std::os::unix::fs::symlink(&real, &link).unwrap();
         let backup = rename_wt_settings(&link).unwrap().expect("respaldo").backup;
-        assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
         assert_eq!(backup.parent(), real.canonicalize().unwrap().parent());
-        assert_eq!(std::fs::read_to_string(&real).unwrap(), settings("\"claunch · Git Bash\""));
+        assert_eq!(
+            std::fs::read_to_string(&real).unwrap(),
+            settings("\"claunch · Git Bash\"")
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -671,7 +811,10 @@ mod tests {
                 (ico[e], &ico[off..off + len])
             })
             .collect();
-        let sizes: Vec<u32> = images.iter().map(|(w, _)| if *w == 0 { 256 } else { u32::from(*w) }).collect();
+        let sizes: Vec<u32> = images
+            .iter()
+            .map(|(w, _)| if *w == 0 { 256 } else { u32::from(*w) })
+            .collect();
         assert_eq!(sizes, [16, 24, 32, 48, 64, 256]);
 
         // .res: primero la entrada vacía de 32 bytes que marca el formato.
@@ -688,7 +831,11 @@ mod tests {
             assert_eq!(i % 4, 0, "entrada desalineada en {i}");
             let (size, header) = (u32_at(res, i) as usize, u32_at(res, i + 4) as usize);
             assert_eq!(header, 32, "cabecera en {i}");
-            assert_eq!((u16_at(res, i + 8), u16_at(res, i + 12)), (0xffff, 0xffff), "tipo e id ordinales en {i}");
+            assert_eq!(
+                (u16_at(res, i + 8), u16_at(res, i + 12)),
+                (0xffff, 0xffff),
+                "tipo e id ordinales en {i}"
+            );
             let (kind, id) = (u16_at(res, i + 10), u16_at(res, i + 14));
             let data = &res[i + header..i + header + size];
             match kind {
@@ -709,19 +856,29 @@ mod tests {
         }
         // El grupo apunta a esos ids con sus tamaños.
         let g = group.expect("falta el RT_GROUP_ICON");
-        assert_eq!((u16_at(g, 0), u16_at(g, 2), u16_at(g, 4) as usize), (0, 1, n));
+        assert_eq!(
+            (u16_at(g, 0), u16_at(g, 2), u16_at(g, 4) as usize),
+            (0, 1, n)
+        );
         assert_eq!(g.len(), 6 + 14 * n);
         for k in 0..n {
             let e = 6 + 14 * k;
             let id = u16_at(g, e + 12);
             assert_eq!(g[e], images[k].0, "ancho de la entrada {k}");
-            assert_eq!(u32_at(g, e + 8) as usize, icons.get(&id).expect("id del grupo sin RT_ICON").len());
+            assert_eq!(
+                u32_at(g, e + 8) as usize,
+                icons.get(&id).expect("id del grupo sin RT_ICON").len()
+            );
         }
     }
 
     #[test]
     fn fragment_names_profiles_and_schemes_without_claude() {
-        let f = fragment(Path::new(r"C:\Git\bin\bash.exe"), None, Path::new(r"C:\u\.local\bin\claunch.exe"));
+        let f = fragment(
+            Path::new(r"C:\Git\bin\bash.exe"),
+            None,
+            Path::new(r"C:\u\.local\bin\claunch.exe"),
+        );
         let profiles = f["profiles"].as_array().unwrap();
         assert_eq!(profiles[0]["guid"], OURS);
         assert_eq!(profiles[0]["name"], "claunch · Git Bash");
@@ -729,7 +886,13 @@ mod tests {
         assert_eq!(profiles[1]["tabColor"], "#F2EEE4");
         assert!(profiles.iter().all(|p| p["colorScheme"] == "claunch"));
         let schemes = f["schemes"].as_array().unwrap();
-        assert_eq!(schemes.iter().map(|s| s["name"].as_str().unwrap()).collect::<Vec<_>>(), ["claunch", "Claude Warm"]);
+        assert_eq!(
+            schemes
+                .iter()
+                .map(|s| s["name"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["claunch", "Claude Warm"]
+        );
         // El alias heredado es el mismo esquema con otro nombre.
         let strip = |s: &serde_json::Value| {
             let mut s = s.clone();
@@ -739,11 +902,23 @@ mod tests {
         assert_eq!(strip(&schemes[0]), strip(&schemes[1]));
         assert_eq!(schemes[0]["background"], "#141414");
         // Los 16 colores ANSI siguen siendo distintos entre sí.
-        let ansi = ["black", "red", "green", "yellow", "blue", "purple", "cyan", "white"];
+        let ansi = [
+            "black", "red", "green", "yellow", "blue", "purple", "cyan", "white",
+        ];
         let mut colors: Vec<String> = ansi
             .iter()
-            .flat_map(|c| [c.to_string(), format!("bright{}{}", c[..1].to_uppercase(), &c[1..])])
-            .map(|k| schemes[0][&k].as_str().unwrap_or_else(|| panic!("falta {k}")).to_string())
+            .flat_map(|c| {
+                [
+                    c.to_string(),
+                    format!("bright{}{}", c[..1].to_uppercase(), &c[1..]),
+                ]
+            })
+            .map(|k| {
+                schemes[0][&k]
+                    .as_str()
+                    .unwrap_or_else(|| panic!("falta {k}"))
+                    .to_string()
+            })
             .collect();
         colors.sort();
         colors.dedup();

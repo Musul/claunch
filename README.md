@@ -74,6 +74,11 @@ El emulador se elige solo: `general.terminal` si lo configuras, luego
 Terminal) y después `x-terminal-emulator`, kitty, Alacritty, WezTerm, Ghostty,
 foot, Terminator o xterm. En Linux no hay opción de shell: la sesión arranca con
 `/bin/sh` y, si `keep_shell_open = true`, al salir del agente queda tu `$SHELL`.
+Para Kitty con tmux, configura `terminal = ["kitty", "tmux"]`: fuera de tmux
+abre Kitty conectada a una sesión tmux de claunch; dentro de tmux reutiliza la
+sesión actual. En el editor de sets, los paneles admiten cuadrícula, columnas,
+filas, panel principal a la izquierda o arriba; puedes ajustar su tamaño y
+reordenar las sesiones para elegir cuál ocupa el panel principal.
 
 ### Opciones del instalador
 
@@ -84,6 +89,56 @@ preguntas; no elige agente por ti: si no tienes ninguno, solo te los lista),
 `sh`: `curl -fsSL … | CLAUNCH_YES=1 sh`.
 
 ## Agentes compatibles
+
+### Coordinar un set entre varios repositorios
+
+`claunch setup` registra automáticamente el MCP local y la skill de
+coordinación en los arneses del usuario. También puedes repetir la instalación
+o consultar su estado:
+
+```sh
+claunch integrations install
+claunch integrations status
+```
+
+Antes de instalar un binario candidato, se puede ejecutar el preflight en un
+HOME y directorio de datos temporales. Comprueba contratos CLI, MCP y supervisor
+local; no instala, no abre chats y no llama APIs remotas:
+
+```sh
+claunch preflight --binary /ruta/al/claunch-candidato
+claunch preflight --binary /ruta/al/claunch-candidato --json
+```
+
+Las integraciones que requieren cuenta o red se muestran como `SKIP`; consulta
+[el alcance y límites del sandbox](docs/preflight.md).
+
+Si solo necesitas reparar Codex (ruta del MCP y reenvío de identidad del set),
+usa `claunch integrations install-codex`; no modifica las integraciones de los
+otros arneses.
+
+Reinicia los arneses abiertos. Al abrir un set, claunch entrega a cada miembro
+una credencial limitada a ese set. En el editor, selecciona una entrada y pulsa
+`p` para designarla como principal; si no eliges ninguna, claunch conserva la
+selección automática (primera conversación reanudada o primera entrada nueva).
+El principal puede asignar tareas a los demás repositorios ya incluidos. claunch activa la
+entrega abriendo sub sesiones ligadas al miembro destino; si está trabajando,
+la solicitud queda en cola hasta que su MCP marque el turno terminado. Los
+sets pueden consultarse entre sí sin compartir historiales privados. Al reabrir una configuración idéntica que ya tiene un run activo, claunch reutiliza sus identidades MCP; si una conversación fijada aún no está en el catálogo, reindexa antes de abrir el set.
+`coordination_delegate` puede abrir una sub sesión de Claude Code, Codex,
+OpenCode o Antigravity, pero la skill exige una instrucción explícita del
+usuario, una rama local elegida de la lista y un repo ya incluido en el set.
+El principal puede proponer un set nuevo con `coordination_set_propose`; claunch
+no lo guarda hasta que la persona revise la propuesta y apruebe su id. La
+propuesta muestra el miembro definido como principal.
+El MCP también puede listar y entregar como contexto las skills disponibles
+para cada miembro (incluida `mac-build` cuando está instalada en sus carpetas
+de skills); claunch no las instala ni ejecuta por el agente.
+Pi queda excluido de la coordinación automática.
+Los contratos que afecten a varios repositorios se envían como propuestas y
+requieren aprobación humana con `claunch coordination proposals` y
+`claunch coordination approve <id>` (o `reject <id>`). La skill portable vive
+en `skills/claunch-coordination/SKILL.md`.
 
 claunch trabaja con los agentes que encuentre instalados; no hace falta tenerlos
 todos. `claunch agents` dice cuáles ve, con qué ejecutable los lanza y cuántas
@@ -119,26 +174,46 @@ Detalles de cada agente (qué se lee, qué flags se usan y qué no se puede hace
 | **Todas tus sesiones, ordenadas** | De los cinco agentes y de todas sus superficies (CLI, VS Code, aplicación de escritorio), agrupadas por repo y con la más reciente arriba. Título, agente, rama, PR y último prompt de un vistazo. |
 | **El agente que quieras, donde quieras** | En cada repo, `⇥` elige con qué agente se abre la sesión nueva, con su modelo y permisos predeterminados (`ctrl+s` en las opciones los guarda). Las existentes se reanudan con el suyo y con sus propias opciones (modelo, permisos, fork si lo admite). |
 | **Los límites de todos tus agentes** | En la cabecera, cada agente con su porcentaje más apurado (o su consumo de hoy si no tiene límites); `u` abre el detalle con cada ventana y su hora de reinicio. Sin abrir `/usage` en cada uno. |
+| **Idioma fijado** (`L`) | Configura locale e instrucción de idioma; el chat integrado de Codex, Claude y OpenCode puede traducir respuestas completas con Google al activar la opción y configurar una clave. `v` alterna entre traducción y original. |
 | **Continuar en otro agente** (`c`) | ¿Se acabó la cuota o quieres otra opinión? Exporta la conversación a un Markdown y abre una sesión nueva de otro agente (o del mismo, limpia) que arranca leyéndola. |
 | **Busca en lo que pediste** (`/`) | El filtro encuentra una sesión por cualquier prompt que le escribiste, no solo por su título, y enseña el trozo donde está. |
 | **Qué está pasando ahora** | Junto a las sesiones activas, cuántas están **trabajando** y cuántas **esperan tu respuesta**. Cada sesión muestra su estado en la lista, también las que abriste fuera de claunch (`ext`). |
-| **Mapa de sesiones** (`m`) | Un grafo de quién habla con quién: sesiones de esta máquina y de otras (Remote Control), subagentes activos y los mensajes viajando en vivo del emisor al receptor. |
+| **Mapa de sesiones** (`m`) | Desde «Sets» abre el mapa filtrado al set seleccionado; desde los demás paneles abre el mapa general. `g` vuelve del mapa de un set al general. Incluye sesiones, subagentes y mensajes entre agentes; las conexiones de coordinación indican si están en cola, entregadas, respondidas o fallaron. |
 | **Tu espacio de trabajo en un comando** | *Sets*: abre varias sesiones de golpe, de uno o de varios agentes, en pestañas, paneles divididos o ventanas. `claunch open "Mi proyecto"` desde cualquier sitio. |
 | **Sin pisar historiales** | Si la sesión ya está abierta, te ofrece abrirla como *fork* (si el agente sabe bifurcar) o continuarla en otro agente. Con Claude lo detecta en cualquier terminal o en VS Code; con los demás, si la abrió claunch, si se ve abierta fuera (`ext`) o si tuvo actividad en los últimos 90 s. |
 | **Rápido** | Escrito en Rust, índice incremental: arranca al instante aunque tengas miles de sesiones. |
 
 ### El mapa de sesiones
 
-Pulsa `m` y verás qué sesiones están conectadas, cuáles trabajan y por dónde
-viajan los mensajes ahora mismo. A la derecha, el detalle de la sesión elegida:
+Pulsa `m` en «Sets» para ver las sesiones del set seleccionado, o desde los otros
+paneles para abrir el mapa general. `g` cambia del mapa de un set al general.
+Verás qué sesiones están conectadas, cuáles trabajan y por dónde viajan los
+mensajes ahora mismo. A la derecha, el detalle de la sesión elegida:
 con quién habla, cuántos mensajes y hace cuánto. Los mensajes entre sesiones son
 de Claude Code; las sesiones de otros agentes aparecen cuando están abiertas.
+Las fichas usan bordes y acentos por estado e incluyen el número de conexiones;
+con dos o tres sesiones se agrupan cerca del centro en vez de ocupar extremos
+opuestos del mapa.
 
 ![Mapa de sesiones: fichas por sesión, conexiones y mensajes en vivo](docs/img/map.png)
 
 ### Sets: tu espacio de trabajo en un comando
 
 ![Editor de sets con vista previa de paneles](docs/img/sets.png)
+
+Al editar un set, claunch muestra una estimación del contexto por sesión y del
+total acumulado: archivos de instrucciones (`CLAUDE.md` y equivalentes), metadatos
+del catálogo de skills y servidores MCP configurados. Las skills completas se
+cuentan aparte como contenido bajo demanda. MCP usa una reserva aproximada por
+servidor; claunch no inicia los servidores para leer sus herramientas. Es una
+estimación local (≈1 token por 3,5 caracteres), no incluye prompt base ni
+historial y puede variar según el agente/modelo.
+
+Cada entrada del set puede anclarse a una rama local: selecciona la entrada y
+pulsa `b`. El selector consulta las ramas del repo y permite buscarlas con `/`;
+al abrir el set, claunch usa o prepara un worktree para esa rama sin cambiar el
+checkout principal. Las conversaciones existentes conservan su rama detectada y
+el selector evita reanudarlas si la conversación indica otra rama.
 
 ### Abrir con opciones
 
@@ -156,7 +231,8 @@ La cabecera enseña cada agente instalado con su ventana más apurada (`claude
 `u` abre el detalle: todas las ventanas con su barra y su hora de reinicio, el
 desglose del consumo y de dónde sale cada dato. Cada agente se lee de lo que
 deja en tu equipo siempre que se puede; qué se consulta y cuándo, en
-[docs/limites.md](docs/limites.md).
+[docs/limites.md](docs/limites.md). Las políticas opt-in de umbral y su alcance
+actual están en [docs/continuidad.md](docs/continuidad.md).
 
 ![Panel de límites con las ventanas de cada agente](docs/img/limits.png)
 
@@ -180,6 +256,12 @@ claude`. Detalles en [docs/traspaso.md](docs/traspaso.md).
 claunch                      # la interfaz
 claunch open "Mi proyecto"   # abre un set sin interfaz
 claunch agents               # agentes detectados: ejecutable, datos y sesiones (--json para scripts)
+claunch sessions --json      # sesiones, repo, rama y estado (--harness / --repo / --limit)
+claunch sets --json          # sets configurados; solo lectura
+claunch mcp serve --stdio    # herramientas MCP de consulta y coordinación
+claunch supervisor status   # estado del supervisor local
+claunch supervisor start    # lo inicia en segundo plano
+claunch supervisor stop     # lo cierra sin borrar sus eventos
 claunch usage                # límites y consumo de hoy de todos los agentes (--agy pregunta también a Antigravity)
 claunch usage --json         # lo mismo en JSON, un objeto por agente (formato nuevo de la 0.5: docs/limites.md)
 claunch demo                 # la interfaz con datos de ejemplo (para mostrarla)
@@ -190,13 +272,21 @@ claunch setup                # reinstala el ejecutable (y en Windows, los perfil
 claunch setup --uninstall    # borra los perfiles de Windows Terminal
 ```
 
+`claunch sessions --json`, `claunch sets --json` y `claunch mcp serve --stdio`
+permiten consultar sesiones, sets, arneses y límites; en sets activos, el MCP
+también enruta tareas y consultas. Ver [docs/mcp.md](docs/mcp.md).
+El supervisor Unix conserva eventos de proceso aunque cierres la interfaz;
+consulta el alcance actual en [docs/supervisor.md](docs/supervisor.md).
+
 ### Pantallas
 
 | Pantalla | Qué muestra |
 |---|---|
 | Inicio | Repositorios, Recientes (sesiones de todos los agentes y superficies) y Sets. Arriba, los límites de cada agente y las sesiones en vivo |
 | Repo | «Nueva sesión» siempre primero (con el agente elegido) y luego sus sesiones, más recientes primero |
-| Mapa (`m`) | Sesiones y sus conexiones en la última hora, 24 h o 7 días (`t` cambia). Panel de detalle con estado, subagentes y mensajes por conexión |
+| Chat central (`i`) | Lista sesiones y chats abiertos; reanuda o crea chats Codex, Claude y OpenCode dentro de claunch. OpenCode usa su CLI JSON por turno; las solicitudes de permiso se resuelven desde su terminal. Pi y Antigravity siguen en vista externa. |
+| Mapa (`m`) | Desde «Sets», sesiones activas del set seleccionado y sus conexiones; en los demás paneles, mapa general. `g` cambia al general. Última hora, 24 h o 7 días (`t` cambia), detalle de estado, subagentes y mensajes por conexión |
+| Propuestas (`P`) | Revisa propuestas pendientes de agentes; muestra los miembros de cada set. `a` aprueba y abre el set desde la TUI; `d` rechaza; `r` actualiza la lista. |
 | Set | Nombre, diseño (pestañas / paneles / ventanas), entradas y vista previa del diseño |
 
 ### Teclas
@@ -206,7 +296,7 @@ modelo y permisos como predeterminados) · `⇥`/`←→`/`1 2 3` panel · `⇥`
 repo: agente de «Nueva sesión» · `/` filtrar (⏎ abre) · `u` límites de todos los
 agentes · `c` continuar la sesión en otro agente · `m` mapa · `n` nuevo set ·
 `e` editar set · `d` borrar · `a` añadir sesión al set · `⇧↑↓` reordenar ·
-`B` bypass global de Claude · `r` reescanear · `?` ayuda · `q` salir. Ratón:
+`P` propuestas pendientes · `i` chat integrado (Codex, Claude y OpenCode) · `B` bypass global de Claude · `r` reescanear · `?` ayuda · `q` salir. En propuestas: `a` aprobar y abrir, `d` rechazar, `r` actualizar. En el chat: `n` nuevo con el arnés de la conversación seleccionada, `i` abrir/cambiar, `o` abrir en la terminal del arnés, `l` ver la salida capturada de la sesión, `Enter` enviar o seleccionar, `Ctrl+Enter` nueva línea, `Ctrl+X` interrumpir, `a/d` aprobar/rechazar permisos compatibles. Claude en modo integrado deniega las acciones que requieren aprobación interactiva; OpenCode no ofrece aprobación desde esta vista; resuelve permisos en su terminal. En el visor `l`: `r` actualiza la salida, `↑↓`/`PgUp`/`PgDn` desplazan y `Esc` vuelve. En el mapa de un set, `g` abre el mapa general. Ratón:
 click, doble click y rueda.
 
 ### Filtrar y buscar en los prompts
@@ -337,7 +427,7 @@ keep_shell_open = true          # al salir del agente queda la shell en la carpe
 exit_after_launch = false
 show_usage = true               # fila de límites de todos los agentes; false = no se consulta nada
 wt_profile = ""                 # Windows: GUID de perfil WT (setup pone «claunch · Git Bash»)
-terminal = []                   # Linux: ["tmux"], ["kitty"], ["gnome-terminal", "--"]…; vacío = autodetectar
+terminal = ["kitty", "tmux"]   # Linux: Kitty + tmux; también ["kitty"], ["tmux"] o [] para autodetectar
 tab_color = ""                  # vacío: cada agente usa su color; "#RRGGBB": el mismo para todas
 
 [harness.codex]                 # opcional, igual para claude, opencode, antigravity y pi
@@ -394,8 +484,19 @@ demás agentes.
   de datos. Título: nombre puesto por el usuario > título automático > primer prompt.
 - **Repos**: escanea `general.scan_roots` (por defecto Desktop, Documents,
   Downloads, source, Projects, dev, code, repos y, en Linux, también projects,
-  src, git, work y workspace; profundidad 5) y une las carpetas con sesiones.
-  Subcarpetas y worktrees se agrupan bajo su repo.
+  src, git, work y workspace; profundidad 5). La lista principal muestra solo
+  repositorios con un directorio `.git` dentro de esas raíces; también aparecen
+  aunque todavía no tengan sesiones. Subcarpetas y worktrees se agrupan bajo su
+  repo. Para limitar la búsqueda a una carpeta, configura por ejemplo:
+
+  ```toml
+  [general]
+  scan_roots = ["~/Documentos/repos"]
+  scan_depth = 5
+  ```
+
+  Las sesiones de otros directorios se siguen indexando para Recientes, pero no
+  añaden carpetas ajenas a la lista de repos.
 - **Mapa**: cada mensaje entre sesiones de Claude queda en el historial del emisor
   (`SendMessage`) y del receptor (`origin.kind = "peer"`); claunch los cruza, los
   cuenta sin duplicar y reconoce las sesiones por su tubería de mensajería, su id
@@ -485,4 +586,4 @@ Para ensayar sin publicar (p. ej. tras tocar `release.yml`): Actions → release
 - `install.ps1` / `install.sh`: instaladores de un comando (Windows / Linux).
 - `assets/`: icono del ejecutable (`claunch.ico`, `claunch.res`) y el script que los genera; `build.rs` lo enlaza en Windows.
 - `legacy/cc.sh`: la función `cc` de Git Bash anterior.
-- `docs/`: capturas (`img/`), agentes compatibles (`agentes.md`), límites (`limites.md`), traspaso (`traspaso.md`), sesiones abiertas fuera (`sesiones-externas.md`), diagnóstico del problema de `/resume` y memoria asociada.
+- `docs/`: capturas (`img/`), agentes compatibles (`agentes.md`), límites (`limites.md`), traspaso (`traspaso.md`), sesiones abiertas fuera (`sesiones-externas.md`), supervisor (`supervisor.md`), diagnóstico del problema de `/resume` y memoria asociada.

@@ -11,7 +11,7 @@
 
 #![cfg_attr(windows, allow(dead_code))]
 
-use crate::config::SetLayout;
+use crate::config::{PaneArrangement, SetLayout};
 use crate::launch::{LaunchItem, Placement, Terminal};
 
 /// Emuladores conocidos, en orden de preferencia, y los argumentos que van
@@ -35,16 +35,23 @@ const KNOWN: [(&str, &[&str]); 12] = [
 /// Argumentos de un emulador conocido (por nombre o ruta), o `-e` si no se conoce.
 fn exec_args(program: &str) -> Vec<String> {
     let name = program.rsplit('/').next().unwrap_or(program);
-    KNOWN
-        .iter()
-        .find(|(n, _)| *n == name)
-        .map_or_else(|| vec!["-e".to_string()], |(_, a)| a.iter().map(|s| s.to_string()).collect())
+    KNOWN.iter().find(|(n, _)| *n == name).map_or_else(
+        || vec!["-e".to_string()],
+        |(_, a)| a.iter().map(|s| s.to_string()).collect(),
+    )
 }
 
 /// Emulador propio del escritorio (`XDG_CURRENT_DESKTOP`, p. ej. `ubuntu:GNOME`).
 fn desktop_terminal(desktop: &str) -> Option<&'static str> {
-    let parts: Vec<String> = desktop.split(':').map(|p| p.trim().to_ascii_uppercase()).collect();
-    let has = |x: &str| parts.iter().any(|p| p == x || p.ends_with(&format!("-{x}")));
+    let parts: Vec<String> = desktop
+        .split(':')
+        .map(|p| p.trim().to_ascii_uppercase())
+        .collect();
+    let has = |x: &str| {
+        parts
+            .iter()
+            .any(|p| p == x || p.ends_with(&format!("-{x}")))
+    };
     if has("KDE") {
         Some("konsole")
     } else if has("XFCE") {
@@ -76,6 +83,20 @@ pub struct Probe<'a> {
 
 /// Elige dónde abrir sesiones.
 pub fn choose(p: &Probe) -> Terminal {
+    // Configuración explícita para usar tmux con Kitty como terminal visible.
+    // Dentro de tmux se aprovecha la sesión actual; fuera, run_kitty_tmux
+    // abre una ventana Kitty adjunta a un servidor dedicado.
+    if p.configured.len() >= 2
+        && p.configured
+            .first()
+            .is_some_and(|p| p.rsplit('/').next() == Some("kitty"))
+        && p.configured.last().is_some_and(|p| p == "tmux")
+    {
+        if p.in_tmux {
+            return Terminal::Tmux;
+        }
+        return Terminal::KittyTmux(p.configured[..p.configured.len() - 1].to_vec());
+    }
     if !p.configured.is_empty() {
         if p.configured.len() == 1 && p.configured[0] == "tmux" {
             return Terminal::Tmux;
@@ -118,7 +139,11 @@ pub fn detect(configured: &[String]) -> Terminal {
     let terminal_env = var("TERMINAL");
     let desktop = var("XDG_CURRENT_DESKTOP");
     let installed = |prog: &str| {
-        if prog.contains('/') { std::path::Path::new(prog).is_file() } else { crate::paths::which(prog).is_some() }
+        if prog.contains('/') {
+            std::path::Path::new(prog).is_file()
+        } else {
+            crate::paths::which(prog).is_some()
+        }
     };
     choose(&Probe {
         configured,
@@ -137,7 +162,10 @@ pub fn sh_quote(s: &str) -> String {
 
 /// Comando de shell con cada argumento entre comillas.
 pub fn sh_join(cmd: &[String]) -> String {
-    cmd.iter().map(|a| sh_quote(a)).collect::<Vec<_>>().join(" ")
+    cmd.iter()
+        .map(|a| sh_quote(a))
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// tmux separa comandos con un argumento que termina en `;`: se escapa.
@@ -150,30 +178,113 @@ fn tmux_arg(s: &str) -> String {
 
 /// Argumentos de cada invocación de `tmux`. Las ventanas de un set se abren en
 /// segundo plano salvo la primera, que queda delante.
-pub fn tmux_invocations(items: &[(&LaunchItem, Vec<String>)], placement: Placement) -> Vec<Vec<String>> {
+pub fn tmux_invocations(
+    items: &[(&LaunchItem, Vec<String>)],
+    placement: Placement,
+) -> Vec<Vec<String>> {
     let cwd = |it: &LaunchItem| tmux_arg(&it.cwd.to_string_lossy());
     let new_window = |it: &LaunchItem, cmd: &[String], background: bool| {
         let mut a = vec!["new-window".to_string()];
         if background {
             a.push("-d".into());
         }
-        a.extend(["-c".to_string(), cwd(it), "-n".into(), tmux_arg(&it.title), tmux_arg(&sh_join(cmd))]);
+        let name = if background {
+            it.title.as_str()
+        } else {
+            it.set_name.as_deref().unwrap_or(&it.title)
+        };
+        a.extend([
+            "-c".to_string(),
+            cwd(it),
+            "-n".into(),
+            // En un set, el nombre de la ventana identifica al grupo. El
+            // subagente conserva el prefijo del set e identifica arnés y repo.
+            tmux_arg(name),
+            tmux_arg(&sh_join(cmd)),
+        ]);
         a
     };
     match placement {
-        Placement::Set(SetLayout::Panes, _) if items.len() > 1 => {
+        Placement::Set(SetLayout::Panes, _, arrangement, main_size) if items.len() > 1 => {
             let sep = || ";".to_string();
             let mut a = new_window(items[0].0, &items[0].1, false);
+            a.extend([
+                sep(),
+                "select-pane".into(),
+                "-T".into(),
+                tmux_arg(&items[0].0.title),
+                sep(),
+                "set-option".into(),
+                "-w".into(),
+                "pane-border-status".into(),
+                "top".into(),
+                sep(),
+                "set-option".into(),
+                "-w".into(),
+                "pane-border-format".into(),
+                " #{pane_title} ".into(),
+            ]);
             for (it, cmd) in &items[1..] {
-                a.extend([sep(), "split-window".into(), "-c".into(), cwd(it), tmux_arg(&sh_join(cmd))]);
+                a.extend([
+                    sep(),
+                    "split-window".into(),
+                    "-h".into(),
+                    "-c".into(),
+                    cwd(it),
+                    tmux_arg(&sh_join(cmd)),
+                    sep(),
+                    "select-pane".into(),
+                    "-T".into(),
+                    tmux_arg(&it.title),
+                ]);
                 // Reparte tras cada división: sin espacio, la siguiente fallaría.
                 a.extend([sep(), "select-layout".into(), "tiled".into()]);
             }
-            a.extend([sep(), "select-pane".into(), "-t".into(), "{top-left}".into()]);
+            a.extend([
+                sep(),
+                "select-pane".into(),
+                "-t".into(),
+                "{top-left}".into(),
+            ]);
+            a.extend([
+                sep(),
+                "select-layout".into(),
+                arrangement.tmux_layout().into(),
+            ]);
+            if arrangement == PaneArrangement::MainLeft {
+                a.extend([
+                    sep(),
+                    "resize-pane".into(),
+                    "-t".into(),
+                    "{top-left}".into(),
+                    "-x".into(),
+                    format!("{main_size}%"),
+                ]);
+            } else if arrangement == PaneArrangement::MainTop {
+                a.extend([
+                    sep(),
+                    "resize-pane".into(),
+                    "-t".into(),
+                    "{top-left}".into(),
+                    "-y".into(),
+                    format!("{main_size}%"),
+                ]);
+            }
             vec![a]
         }
-        Placement::Set(..) => items.iter().enumerate().map(|(i, (it, cmd))| new_window(it, cmd, i > 0)).collect(),
-        Placement::NewTab | Placement::NewWindow => items.iter().map(|(it, cmd)| new_window(it, cmd, false)).collect(),
+        Placement::Set(..) => items
+            .iter()
+            .enumerate()
+            .map(|(i, (it, cmd))| new_window(it, cmd, i > 0))
+            .collect(),
+        Placement::Background => items
+            .iter()
+            .map(|(it, cmd)| new_window(it, cmd, true))
+            .collect(),
+        Placement::NewTab | Placement::NewWindow => items
+            .iter()
+            .map(|(it, cmd)| new_window(it, cmd, false))
+            .collect(),
     }
 }
 
@@ -190,8 +301,112 @@ pub fn run_tmux(items: &[(&LaunchItem, Vec<String>)], placement: Placement) -> a
             .context("no se pudo ejecutar tmux")?;
         if !out.status.success() {
             let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-            anyhow::bail!("tmux falló: {}", if err.is_empty() { format!("{}", out.status) } else { err });
+            anyhow::bail!(
+                "tmux falló: {}",
+                if err.is_empty() {
+                    format!("{}", out.status)
+                } else {
+                    err
+                }
+            );
         }
+    }
+    Ok(())
+}
+
+/// Kitty + un servidor tmux propio para abrir paneles aunque claunch se haya
+/// iniciado desde una terminal normal de Kitty y `$TMUX` no esté definido.
+#[cfg(not(windows))]
+pub fn run_kitty_tmux(
+    kitty: &[String],
+    items: &[(&LaunchItem, Vec<String>)],
+    placement: Placement,
+) -> anyhow::Result<()> {
+    use anyhow::Context;
+    use std::process::{Command, Stdio};
+
+    const SESSION: &str = "claunch";
+    let tmux = |args: &[String]| {
+        Command::new("tmux")
+            .args(["-L", "claunch"])
+            .args(args)
+            .stdin(Stdio::null())
+            .output()
+    };
+
+    let has_session = tmux(&["has-session".into(), "-t".into(), SESSION.into()])
+        .is_ok_and(|out| out.status.success());
+    let bootstrap = !has_session;
+    if bootstrap {
+        let cwd = items
+            .first()
+            .map(|(item, _)| item.cwd.to_string_lossy().into_owned());
+        let mut args = vec![
+            "new-session".into(),
+            "-d".into(),
+            "-s".into(),
+            SESSION.into(),
+            "-n".into(),
+            "__claunch_bootstrap".into(),
+        ];
+        if let Some(cwd) = cwd {
+            args.extend(["-c".into(), cwd]);
+        }
+        let out = tmux(&args).context("no se pudo ejecutar tmux")?;
+        if !out.status.success() {
+            anyhow::bail!(
+                "tmux no pudo iniciar su sesión: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+    }
+
+    let clients = tmux(&[
+        "list-clients".into(),
+        "-t".into(),
+        SESSION.into(),
+        "-F".into(),
+        "#{client_name}".into(),
+    ])
+    .context("no se pudo consultar los clientes de tmux")?;
+    if !clients.status.success() || clients.stdout.iter().all(u8::is_ascii_whitespace) {
+        let mut args = kitty.to_vec();
+        args.extend([
+            "--detach".into(),
+            "--".into(),
+            "tmux".into(),
+            "-L".into(),
+            "claunch".into(),
+            "attach-session".into(),
+            "-t".into(),
+            SESSION.into(),
+        ]);
+        crate::info_log!("{}", sh_join(&args));
+        Command::new(&args[0])
+            .args(&args[1..])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .with_context(|| format!("no se pudo abrir Kitty ({})", args[0]))?;
+    }
+
+    for args in tmux_invocations(items, placement) {
+        crate::info_log!("tmux -L claunch {}", args.join(" "));
+        let out = tmux(&args).context("no se pudo ejecutar tmux")?;
+        if !out.status.success() {
+            anyhow::bail!(
+                "tmux falló: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+    }
+    if bootstrap {
+        let _ = tmux(&[
+            "kill-window".into(),
+            "-t".into(),
+            "claunch:__claunch_bootstrap".into(),
+        ]);
     }
     Ok(())
 }
@@ -200,13 +415,24 @@ pub fn run_tmux(items: &[(&LaunchItem, Vec<String>)], placement: Placement) -> a
 /// paneles comunes a todos los emuladores: un set en pestañas o paneles se abre
 /// en ventanas separadas (queda en el log).
 #[cfg(not(windows))]
-pub fn spawn_emulator(prefix: &[String], items: &[(&LaunchItem, Vec<String>)], placement: Placement) -> anyhow::Result<()> {
+pub fn spawn_emulator(
+    prefix: &[String],
+    items: &[(&LaunchItem, Vec<String>)],
+    placement: Placement,
+) -> anyhow::Result<()> {
     use std::os::unix::process::CommandExt;
     use std::process::{Command, Stdio};
 
     use anyhow::Context;
-    if matches!(placement, Placement::Set(SetLayout::Tabs | SetLayout::Panes, _)) && items.len() > 1 {
-        crate::info_log!("sin tmux: el set se abre en {} ventanas separadas", items.len());
+    if matches!(
+        placement,
+        Placement::Set(SetLayout::Tabs | SetLayout::Panes, _, _, _)
+    ) && items.len() > 1
+    {
+        crate::info_log!(
+            "sin tmux: el set se abre en {} ventanas separadas",
+            items.len()
+        );
     }
     for (item, cmd) in items {
         let argv: Vec<String> = prefix.iter().chain(cmd.iter()).cloned().collect();
@@ -220,7 +446,12 @@ pub fn spawn_emulator(prefix: &[String], items: &[(&LaunchItem, Vec<String>)], p
             .stderr(Stdio::null())
             .process_group(0)
             .spawn()
-            .with_context(|| format!("no se pudo ejecutar {} (configura general.terminal)", argv[0]))?;
+            .with_context(|| {
+                format!(
+                    "no se pudo ejecutar {} (configura general.terminal)",
+                    argv[0]
+                )
+            })?;
         // Recoge el proceso al terminar para no dejar zombis.
         std::thread::spawn(move || {
             let _ = child.wait();
@@ -237,7 +468,14 @@ mod tests {
     use crate::config::{SetWindow, Shell};
 
     fn probe<'a>(installed: &'a dyn Fn(&str) -> bool) -> Probe<'a> {
-        Probe { configured: &[], in_tmux: false, graphical: true, terminal_env: None, desktop: None, installed }
+        Probe {
+            configured: &[],
+            in_tmux: false,
+            graphical: true,
+            terminal_env: None,
+            desktop: None,
+            installed,
+        }
     }
 
     fn emulator(t: Terminal) -> Vec<String> {
@@ -254,35 +492,83 @@ mod tests {
 
         // Configurado manda.
         let cfg = vec!["kitty".to_string(), "--single-instance".into()];
-        assert_eq!(emulator(choose(&Probe { configured: &cfg, ..probe(&all) })), cfg);
+        assert_eq!(
+            emulator(choose(&Probe {
+                configured: &cfg,
+                ..probe(&all)
+            })),
+            cfg
+        );
         let tmux = vec!["tmux".to_string()];
-        assert_eq!(choose(&Probe { configured: &tmux, ..probe(&all) }), Terminal::Tmux);
+        assert_eq!(
+            choose(&Probe {
+                configured: &tmux,
+                ..probe(&all)
+            }),
+            Terminal::Tmux
+        );
 
         // Dentro de tmux, tmux.
-        assert_eq!(choose(&Probe { in_tmux: true, ..probe(&all) }), Terminal::Tmux);
+        assert_eq!(
+            choose(&Probe {
+                in_tmux: true,
+                ..probe(&all)
+            }),
+            Terminal::Tmux
+        );
 
         // Sin escritorio ni tmux, nada.
-        assert_eq!(choose(&Probe { graphical: false, ..probe(&all) }), Terminal::Unavailable);
+        assert_eq!(
+            choose(&Probe {
+                graphical: false,
+                ..probe(&all)
+            }),
+            Terminal::Unavailable
+        );
 
         // $TERMINAL con argumentos propios.
-        let t = choose(&Probe { terminal_env: Some("alacritty --class claunch"), ..probe(&all) });
+        let t = choose(&Probe {
+            terminal_env: Some("alacritty --class claunch"),
+            ..probe(&all)
+        });
         assert_eq!(emulator(t), ["alacritty", "--class", "claunch", "-e"]);
         // $TERMINAL desconocido: `-e`.
-        assert_eq!(emulator(choose(&Probe { terminal_env: Some("/opt/mi-term"), ..probe(&all) })), ["/opt/mi-term", "-e"]);
+        assert_eq!(
+            emulator(choose(&Probe {
+                terminal_env: Some("/opt/mi-term"),
+                ..probe(&all)
+            })),
+            ["/opt/mi-term", "-e"]
+        );
 
         // El del escritorio antes que la lista genérica.
-        let t = choose(&Probe { desktop: Some("KDE"), ..probe(&all) });
+        let t = choose(&Probe {
+            desktop: Some("KDE"),
+            ..probe(&all)
+        });
         assert_eq!(emulator(t), ["konsole", "-e"]);
-        let t = choose(&Probe { desktop: Some("ubuntu:GNOME"), ..probe(&all) });
+        let t = choose(&Probe {
+            desktop: Some("ubuntu:GNOME"),
+            ..probe(&all)
+        });
         assert_eq!(emulator(t), ["gnome-terminal", "--"]);
-        let t = choose(&Probe { desktop: Some("X-Cinnamon"), ..probe(&all) });
+        let t = choose(&Probe {
+            desktop: Some("X-Cinnamon"),
+            ..probe(&all)
+        });
         assert_eq!(emulator(t), ["gnome-terminal", "--"]);
 
         // Lista genérica: el primero instalado.
         let kitty = only("kitty");
         assert_eq!(emulator(choose(&probe(&kitty))), ["kitty"]);
         let wez = only("wezterm");
-        assert_eq!(emulator(choose(&Probe { desktop: Some("KDE"), ..probe(&wez) })), ["wezterm", "start", "--"]);
+        assert_eq!(
+            emulator(choose(&Probe {
+                desktop: Some("KDE"),
+                ..probe(&wez)
+            })),
+            ["wezterm", "start", "--"]
+        );
         let none = |_: &str| false;
         assert_eq!(choose(&probe(&none)), Terminal::Unavailable);
     }
@@ -293,19 +579,24 @@ mod tests {
             harness: crate::harness::Harness::Claude,
             args: vec![],
             title: title.into(),
+            set_name: None,
             label: "app".into(),
             shell: Shell::GitBash,
             tab_color: None,
             fixed_title: false,
             session_id: None,
             first_prompt: false,
+            coordination: None,
         }
     }
 
     #[test]
     fn quoting() {
         assert_eq!(sh_quote("it's"), r"'it'\''s'");
-        assert_eq!(sh_join(&["/bin/sh".into(), "/tmp/a b.sh".into()]), "'/bin/sh' '/tmp/a b.sh'");
+        assert_eq!(
+            sh_join(&["/bin/sh".into(), "/tmp/a b.sh".into()]),
+            "'/bin/sh' '/tmp/a b.sh'"
+        );
         assert_eq!(tmux_arg("App; prod;"), r"App; prod\;");
     }
 
@@ -317,9 +608,22 @@ mod tests {
         let items = vec![(&a, cmd.clone()), (&b, cmd.clone())];
 
         let inv = tmux_invocations(&items[..1], Placement::NewTab);
-        assert_eq!(inv, vec![vec!["new-window", "-c", "/home/ana/app", "-n", "App", "'/bin/sh' '/tmp/x.sh'"]]);
+        assert_eq!(
+            inv,
+            vec![vec![
+                "new-window",
+                "-c",
+                "/home/ana/app",
+                "-n",
+                "App",
+                "'/bin/sh' '/tmp/x.sh'"
+            ]]
+        );
 
-        let inv = tmux_invocations(&items, Placement::Set(SetLayout::Tabs, SetWindow::New));
+        let inv = tmux_invocations(
+            &items,
+            Placement::Set(SetLayout::Tabs, SetWindow::New, PaneArrangement::Tiled, 60),
+        );
         assert_eq!(inv.len(), 2);
         assert!(!inv[0].contains(&"-d".to_string()));
         assert_eq!(&inv[1][..2], ["new-window", "-d"]);
@@ -328,17 +632,37 @@ mod tests {
 
     #[test]
     fn tmux_panes() {
-        let its: Vec<LaunchItem> = (0..3).map(|i| item(&format!("p{i}"), &format!("/r/{i}"))).collect();
-        let items: Vec<(&LaunchItem, Vec<String>)> = its.iter().map(|i| (i, vec!["/bin/sh".to_string()])).collect();
-        let inv = tmux_invocations(&items, Placement::Set(SetLayout::Panes, SetWindow::Current));
+        let its: Vec<LaunchItem> = (0..3)
+            .map(|i| item(&format!("p{i}"), &format!("/r/{i}")))
+            .collect();
+        let items: Vec<(&LaunchItem, Vec<String>)> = its
+            .iter()
+            .map(|i| (i, vec!["/bin/sh".to_string()]))
+            .collect();
+        let inv = tmux_invocations(
+            &items,
+            Placement::Set(
+                SetLayout::Panes,
+                SetWindow::Current,
+                PaneArrangement::Tiled,
+                60,
+            ),
+        );
         assert_eq!(inv.len(), 1);
         let s = inv[0].join(" ");
         assert!(s.starts_with("new-window -c /r/0 -n p0 '/bin/sh'"), "{s}");
         assert_eq!(s.matches("split-window").count(), 2);
-        assert!(s.contains("split-window -c /r/2 '/bin/sh' ; select-layout tiled"));
-        assert!(s.ends_with("; select-pane -t {top-left}"));
+        assert!(s.contains("split-window -h -c /r/2 '/bin/sh'"), "{s}");
+        assert!(s.contains("; select-layout tiled"), "{s}");
+        assert!(
+            s.ends_with("; select-pane -t {top-left} ; select-layout tiled"),
+            "{s}"
+        );
         // Un panel solo es una ventana normal.
-        let one = tmux_invocations(&items[..1], Placement::Set(SetLayout::Panes, SetWindow::New));
+        let one = tmux_invocations(
+            &items[..1],
+            Placement::Set(SetLayout::Panes, SetWindow::New, PaneArrangement::Tiled, 60),
+        );
         assert_eq!(one[0][0], "new-window");
         assert!(!one[0].contains(&"split-window".to_string()));
     }

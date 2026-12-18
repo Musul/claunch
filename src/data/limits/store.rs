@@ -26,10 +26,19 @@ fn path(dir: &Path, h: Harness) -> PathBuf {
 /// Guarda el dato del agente. El llamador decide qué guarda: nunca credenciales,
 /// argv ni datos de la cuenta (el workspace de opencode no llega aquí).
 pub(super) fn save(dir: &Path, u: &AgentUsage, now: i64) {
-    let file = Saved { version: VERSION, saved_ms: now, usage: u.clone() };
-    let r = serde_json::to_vec(&file).map_err(anyhow::Error::from).and_then(|b| crate::util::write_atomic(&path(dir, u.harness), &b));
+    let file = Saved {
+        version: VERSION,
+        saved_ms: now,
+        usage: u.clone(),
+    };
+    let r = serde_json::to_vec(&file)
+        .map_err(anyhow::Error::from)
+        .and_then(|b| crate::util::write_atomic(&path(dir, u.harness), &b));
     if let Err(e) = r {
-        crate::warn_log!("límites de {}: no se pudo guardar el último dato: {e}", u.harness.label());
+        crate::warn_log!(
+            "límites de {}: no se pudo guardar el último dato: {e}",
+            u.harness.label()
+        );
     }
 }
 
@@ -52,18 +61,39 @@ mod tests {
 
     #[test]
     fn roundtrips_and_ignores_other_versions() {
-        let dir = std::env::temp_dir().join("claunch-tests").join(format!("limites-datos-{}", std::process::id()));
+        let dir = std::env::temp_dir()
+            .join("claunch-tests")
+            .join(format!("limites-datos-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         assert!(load(&dir, Harness::Antigravity).is_none());
-        let w = Window { label: "Modelos · semana".into(), short: "semana".into(), pct: Some(70.0), resets_ms: Some(5), active: true, limited: false, rank: 2 };
-        let u = AgentUsage { windows: vec![w], ..AgentUsage::empty(Harness::Antigravity, Source::AgentCli, 1) };
+        let w = Window {
+            label: "Modelos · semana".into(),
+            short: "semana".into(),
+            pct: Some(70.0),
+            resets_ms: Some(5),
+            active: true,
+            limited: false,
+            rank: 2,
+        };
+        let u = AgentUsage {
+            windows: vec![w],
+            ..AgentUsage::empty(Harness::Antigravity, Source::AgentCli, 1)
+        };
         save(&dir, &u, 2);
         assert_eq!(load(&dir, Harness::Antigravity), Some(u.clone()));
         // El archivo de un agente no vale para otro.
-        std::fs::copy(path(&dir, Harness::Antigravity), path(&dir, Harness::Opencode)).unwrap();
+        std::fs::copy(
+            path(&dir, Harness::Antigravity),
+            path(&dir, Harness::Opencode),
+        )
+        .unwrap();
         assert!(load(&dir, Harness::Opencode).is_none());
         let text = std::fs::read_to_string(path(&dir, Harness::Antigravity)).unwrap();
-        std::fs::write(path(&dir, Harness::Antigravity), text.replace("\"version\":1", "\"version\":2")).unwrap();
+        std::fs::write(
+            path(&dir, Harness::Antigravity),
+            text.replace("\"version\":1", "\"version\":2"),
+        )
+        .unwrap();
         assert!(load(&dir, Harness::Antigravity).is_none());
         std::fs::write(path(&dir, Harness::Antigravity), "basura").unwrap();
         assert!(load(&dir, Harness::Antigravity).is_none());

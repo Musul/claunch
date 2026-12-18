@@ -85,7 +85,9 @@ pub fn resolve_npm_shim(program: &Path) -> Option<Vec<String>> {
         return None;
     }
     let text = std::fs::read_to_string(program).ok()?;
-    parse_npm_shim(&text, dir, &|p| p.is_file(), &|| which("node.exe").map(|n| n.to_string_lossy().into_owned()))
+    parse_npm_shim(&text, dir, &|p| p.is_file(), &|| {
+        which("node.exe").map(|n| n.to_string_lossy().into_owned())
+    })
 }
 
 #[cfg(not(windows))]
@@ -100,24 +102,41 @@ pub fn resolve_npm_shim(_program: &Path) -> Option<Vec<String>> {
 /// Todo lo que no encaje con esa forma da `None`. `exists` y `which_node` se
 /// reciben para poder probarlo en cualquier sistema.
 #[cfg_attr(not(windows), allow(dead_code))]
-fn parse_npm_shim(text: &str, dir: &Path, exists: &dyn Fn(&Path) -> bool, which_node: &dyn Fn() -> Option<String>) -> Option<Vec<String>> {
+fn parse_npm_shim(
+    text: &str,
+    dir: &Path,
+    exists: &dyn Fn(&Path) -> bool,
+    which_node: &dyn Fn() -> Option<String>,
+) -> Option<Vec<String>> {
     let line = text.lines().rev().find(|l| l.trim_end().ends_with("%*"))?;
     let line = &line[..line.rfind("%*")?];
     let local = |raw: &str| -> Option<PathBuf> {
-        let rest = raw.strip_prefix("%dp0%").or_else(|| raw.strip_prefix("%~dp0"))?;
+        let rest = raw
+            .strip_prefix("%dp0%")
+            .or_else(|| raw.strip_prefix("%~dp0"))?;
         let parts: Vec<&str> = rest.split(['\\', '/']).filter(|s| !s.is_empty()).collect();
-        (!parts.is_empty() && !rest.contains('%') && !parts.contains(&"..")).then(|| parts.iter().fold(dir.to_path_buf(), |p, s| p.join(s)))
+        (!parts.is_empty() && !rest.contains('%') && !parts.contains(&".."))
+            .then(|| parts.iter().fold(dir.to_path_buf(), |p, s| p.join(s)))
     };
     let node = || {
         let local = dir.join("node.exe");
-        if exists(&local) { Some(local.to_string_lossy().into_owned()) } else { which_node() }
+        if exists(&local) {
+            Some(local.to_string_lossy().into_owned())
+        } else {
+            which_node()
+        }
     };
     let mut out = Vec::new();
     // Solo cuenta lo que va entre comillas (`title %COMSPEC%` no lo está),
     // salvo el `node` suelto de los shims antiguos (`node  "%~dp0\…\cli.js" %*`).
     for (i, part) in line.split('"').enumerate() {
         if i % 2 == 0 {
-            if i == 0 && part.split_whitespace().last().is_some_and(|w| w.eq_ignore_ascii_case("node")) {
+            if i == 0
+                && part
+                    .split_whitespace()
+                    .last()
+                    .is_some_and(|w| w.eq_ignore_ascii_case("node"))
+            {
                 out.push(node()?);
             }
             continue;
@@ -134,7 +153,11 @@ fn parse_npm_shim(text: &str, dir: &Path, exists: &dyn Fn(&Path) -> bool, which_
         }
     }
     // Otro `.cmd` detrás no arregla nada: mejor lanzar el original.
-    let batch = |s: &String| Path::new(s).extension().is_some_and(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat"));
+    let batch = |s: &String| {
+        Path::new(s)
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat"))
+    };
     (!out.is_empty() && !batch(&out[0])).then_some(out)
 }
 
@@ -145,7 +168,9 @@ pub fn expand(raw: &str) -> PathBuf {
         s = format!("{}{}", home().display(), rest);
     }
     while let Some(start) = s.find('%') {
-        let Some(len) = s[start + 1..].find('%') else { break };
+        let Some(len) = s[start + 1..].find('%') else {
+            break;
+        };
         let name = &s[start + 1..start + 1 + len];
         let value = std::env::var(name).unwrap_or_default();
         s.replace_range(start..start + len + 2, &value);
@@ -196,7 +221,11 @@ pub fn natural(path: &Path) -> PathBuf {
         let s = p.to_string_lossy();
         let b = s.as_bytes();
         if b.len() >= 2 && b[1] == b':' && b[0].is_ascii_lowercase() {
-            return PathBuf::from(format!("{}{}", (b[0] as char).to_ascii_uppercase(), &s[1..]));
+            return PathBuf::from(format!(
+                "{}{}",
+                (b[0] as char).to_ascii_uppercase(),
+                &s[1..]
+            ));
         }
     }
     p
@@ -236,7 +265,13 @@ pub fn display(path: &Path) -> String {
     let h = normalize(&home());
     let ps = p.to_string_lossy();
     let hs = h.to_string_lossy();
-    let same = |a: &str, b: &str| if cfg!(windows) { a.eq_ignore_ascii_case(b) } else { a == b };
+    let same = |a: &str, b: &str| {
+        if cfg!(windows) {
+            a.eq_ignore_ascii_case(b)
+        } else {
+            a == b
+        }
+    };
     if ps.len() >= hs.len() && ps.is_char_boundary(hs.len()) && same(&ps[..hs.len()], &hs) {
         let rest = &ps[hs.len()..];
         if rest.is_empty() || rest.starts_with(SEP) {
@@ -250,7 +285,30 @@ pub fn display(path: &Path) -> String {
 /// cuentan: la ruta que salga se usa después desde otra carpeta.
 pub fn which(name: &str) -> Option<PathBuf> {
     let path = std::env::var_os("PATH")?;
-    std::env::split_paths(&path).filter(|dir| dir.is_absolute()).find_map(|dir| which_in(&dir, name))
+    std::env::split_paths(&path)
+        .filter(|dir| dir.is_absolute())
+        .find_map(|dir| which_in(&dir, name))
+}
+
+/// Ejecutable de claunch que puede volver a invocarse desde procesos hijos.
+/// Al actualizar un binario mientras claunch sigue abierto, Linux deja
+/// `/proc/self/exe` apuntando a `... (deleted)`. En ese caso usamos la versión
+/// instalada que resuelve el `PATH`, para que las nuevas sesiones no hereden
+/// una ruta que ya no existe.
+pub fn claunch_executable() -> anyhow::Result<PathBuf> {
+    if let Ok(path) = std::env::current_exe()
+        && path.is_file()
+        && !path.to_string_lossy().ends_with(" (deleted)")
+    {
+        return Ok(path);
+    }
+    which("claunch")
+        .filter(|path| path.is_file())
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "el ejecutable activo fue reemplazado y no se encontró otro `claunch` en PATH"
+            )
+        })
 }
 
 /// El ejecutable `name` de una carpeta, si está (prueba .exe, .cmd y .bat).
@@ -259,14 +317,19 @@ pub fn which_in(dir: &Path, name: &str) -> Option<PathBuf> {
     if Path::new(name).extension().is_some() {
         return Some(dir.join(name)).filter(|c| c.is_file());
     }
-    ["exe", "cmd", "bat"].into_iter().map(|ext| dir.join(format!("{name}.{ext}"))).find(|c| c.is_file())
+    ["exe", "cmd", "bat"]
+        .into_iter()
+        .map(|ext| dir.join(format!("{name}.{ext}")))
+        .find(|c| c.is_file())
 }
 
 /// El ejecutable `name` de una carpeta, si está (archivo con permiso de ejecución).
 #[cfg(not(windows))]
 pub fn which_in(dir: &Path, name: &str) -> Option<PathBuf> {
     use std::os::unix::fs::PermissionsExt;
-    Some(dir.join(name)).filter(|c| std::fs::metadata(c).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0))
+    Some(dir.join(name)).filter(|c| {
+        std::fs::metadata(c).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    })
 }
 
 /// Ubicación de Git Bash (`bin\bash.exe`, que prepara el entorno MSYS).
@@ -285,9 +348,10 @@ pub fn find_git_bash(configured: Option<&str>) -> Option<PathBuf> {
     }
     // git.exe en Git\cmd\ → Git\bin\bash.exe
     if let Some(git) = which("git.exe")
-        && let Some(root) = git.parent().and_then(Path::parent) {
-            candidates.insert(0, root.join(r"bin\bash.exe"));
-        }
+        && let Some(root) = git.parent().and_then(Path::parent)
+    {
+        candidates.insert(0, root.join(r"bin\bash.exe"));
+    }
     candidates.into_iter().find(|p| p.is_file())
 }
 
@@ -311,39 +375,78 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn normalize_lowercases_drive_and_trims() {
-        assert_eq!(normalize(Path::new(r"C:\Users\X\repo\")), PathBuf::from(r"c:\Users\X\repo"));
-        assert_eq!(normalize(Path::new("C:/Users/X")), PathBuf::from(r"c:\Users\X"));
+        assert_eq!(
+            normalize(Path::new(r"C:\Users\X\repo\")),
+            PathBuf::from(r"c:\Users\X\repo")
+        );
+        assert_eq!(
+            normalize(Path::new("C:/Users/X")),
+            PathBuf::from(r"c:\Users\X")
+        );
         assert_eq!(normalize(Path::new(r"\\?\C:\a")), PathBuf::from(r"c:\a"));
-        assert_eq!(normalize(Path::new("/c/Users/X")), PathBuf::from(r"c:\Users\X"));
+        assert_eq!(
+            normalize(Path::new("/c/Users/X")),
+            PathBuf::from(r"c:\Users\X")
+        );
         assert_eq!(normalize(Path::new(r"C:\")), PathBuf::from(r"c:\"));
     }
 
     #[cfg(windows)]
     #[test]
     fn natural_uppercases_drive() {
-        assert_eq!(natural(Path::new(r"c:\Users\X\repo\")), PathBuf::from(r"C:\Users\X\repo"));
-        assert_eq!(natural(Path::new("c:/Users/X")), PathBuf::from(r"C:\Users\X"));
-        assert_eq!(natural(Path::new("C:/Users/X/")), PathBuf::from(r"C:\Users\X"));
+        assert_eq!(
+            natural(Path::new(r"c:\Users\X\repo\")),
+            PathBuf::from(r"C:\Users\X\repo")
+        );
+        assert_eq!(
+            natural(Path::new("c:/Users/X")),
+            PathBuf::from(r"C:\Users\X")
+        );
+        assert_eq!(
+            natural(Path::new("C:/Users/X/")),
+            PathBuf::from(r"C:\Users\X")
+        );
         assert_eq!(natural(Path::new(r"c:\")), PathBuf::from(r"C:\"));
-        assert_eq!(natural(Path::new(r"\\servidor\recurso")), PathBuf::from(r"\\servidor\recurso"));
+        assert_eq!(
+            natural(Path::new(r"\\servidor\recurso")),
+            PathBuf::from(r"\\servidor\recurso")
+        );
         // Misma carpeta para el sistema de archivos, se escriba como se escriba.
-        assert_eq!(key(&natural(Path::new(r"c:\r\app"))), key(Path::new("C:/r/app/")));
+        assert_eq!(
+            key(&natural(Path::new(r"c:\r\app"))),
+            key(Path::new("C:/r/app/"))
+        );
     }
 
     #[cfg(not(windows))]
     #[test]
     fn natural_keeps_unix_paths() {
-        assert_eq!(natural(Path::new("/home/ana/Repo/")), PathBuf::from("/home/ana/Repo"));
+        assert_eq!(
+            natural(Path::new("/home/ana/Repo/")),
+            PathBuf::from("/home/ana/Repo")
+        );
         assert_eq!(natural(Path::new("/")), PathBuf::from("/"));
     }
 
     #[cfg(windows)]
     #[test]
     fn key_ignores_case() {
-        assert_eq!(key(Path::new(r"C:\Users\X")), key(Path::new(r"c:\users\x\")));
-        assert!(key_within(&key(Path::new(r"C:\R\App\sub")), &key(Path::new(r"c:\r\app"))));
-        assert!(!key_within(&key(Path::new(r"c:\r\app2")), &key(Path::new(r"c:\r\app"))));
-        assert!(key_within(&key(Path::new(r"c:\r")), &key(Path::new(r"c:\"))));
+        assert_eq!(
+            key(Path::new(r"C:\Users\X")),
+            key(Path::new(r"c:\users\x\"))
+        );
+        assert!(key_within(
+            &key(Path::new(r"C:\R\App\sub")),
+            &key(Path::new(r"c:\r\app"))
+        ));
+        assert!(!key_within(
+            &key(Path::new(r"c:\r\app2")),
+            &key(Path::new(r"c:\r\app"))
+        ));
+        assert!(key_within(
+            &key(Path::new(r"c:\r")),
+            &key(Path::new(r"c:\"))
+        ));
     }
 
     #[cfg(windows)]
@@ -355,16 +458,28 @@ mod tests {
     #[cfg(not(windows))]
     #[test]
     fn normalize_keeps_unix_paths() {
-        assert_eq!(normalize(Path::new("/home/ana/repo/")), PathBuf::from("/home/ana/repo"));
-        assert_eq!(normalize(Path::new("/home/ana/Repo")), PathBuf::from("/home/ana/Repo"));
+        assert_eq!(
+            normalize(Path::new("/home/ana/repo/")),
+            PathBuf::from("/home/ana/repo")
+        );
+        assert_eq!(
+            normalize(Path::new("/home/ana/Repo")),
+            PathBuf::from("/home/ana/Repo")
+        );
         assert_eq!(normalize(Path::new("/")), PathBuf::from("/"));
     }
 
     #[cfg(not(windows))]
     #[test]
     fn key_is_case_sensitive() {
-        assert_ne!(key(Path::new("/home/ana/Repo")), key(Path::new("/home/ana/repo")));
-        assert_eq!(key(Path::new("/home/ana/repo/")), key(Path::new("/home/ana/repo")));
+        assert_ne!(
+            key(Path::new("/home/ana/Repo")),
+            key(Path::new("/home/ana/repo"))
+        );
+        assert_eq!(
+            key(Path::new("/home/ana/repo/")),
+            key(Path::new("/home/ana/repo"))
+        );
         assert!(key_within("/home/ana/repo/sub", "/home/ana/repo"));
         assert!(key_within("/home/ana/repo", "/home/ana/repo"));
         assert!(!key_within("/home/ana/repo2", "/home/ana/repo"));
@@ -385,10 +500,22 @@ mod tests {
 
     #[test]
     fn npm_shims_are_resolved_to_their_program() {
-        let tmp = std::env::temp_dir().join("claunch-tests").join(format!("shims-{}", std::process::id()));
+        let tmp = std::env::temp_dir()
+            .join("claunch-tests")
+            .join(format!("shims-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
-        let exe = tmp.join("node_modules").join("@demo").join("cli").join("bin").join("demo.exe");
-        let js = tmp.join("node_modules").join("@demo").join("agente").join("dist").join("cli.js");
+        let exe = tmp
+            .join("node_modules")
+            .join("@demo")
+            .join("cli")
+            .join("bin")
+            .join("demo.exe");
+        let js = tmp
+            .join("node_modules")
+            .join("@demo")
+            .join("agente")
+            .join("dist")
+            .join("cli.js");
         let old = tmp.join("node_modules").join("demo").join("cli.js");
         for f in [&exe, &js, &old] {
             std::fs::create_dir_all(f.parent().unwrap()).unwrap();
@@ -397,20 +524,38 @@ mod tests {
         let s = |p: &Path| p.to_string_lossy().into_owned();
         let node = || Some("C:\\node\\node.exe".to_string());
         let exists = |p: &Path| p.is_file();
-        assert_eq!(parse_npm_shim(SHIM_EXE, &tmp, &exists, &node), Some(vec![s(&exe)]));
+        assert_eq!(
+            parse_npm_shim(SHIM_EXE, &tmp, &exists, &node),
+            Some(vec![s(&exe)])
+        );
         // Sin node.exe junto al shim: el del PATH.
-        assert_eq!(parse_npm_shim(SHIM_JS, &tmp, &exists, &node), Some(vec!["C:\\node\\node.exe".to_string(), s(&js)]));
-        assert_eq!(parse_npm_shim(SHIM_OLD, &tmp, &exists, &node), Some(vec!["C:\\node\\node.exe".to_string(), s(&old)]));
+        assert_eq!(
+            parse_npm_shim(SHIM_JS, &tmp, &exists, &node),
+            Some(vec!["C:\\node\\node.exe".to_string(), s(&js)])
+        );
+        assert_eq!(
+            parse_npm_shim(SHIM_OLD, &tmp, &exists, &node),
+            Some(vec!["C:\\node\\node.exe".to_string(), s(&old)])
+        );
         // Con node.exe junto al shim, ese.
         std::fs::write(tmp.join("node.exe"), "").unwrap();
-        assert_eq!(parse_npm_shim(SHIM_JS, &tmp, &exists, &node).unwrap()[0], s(&tmp.join("node.exe")));
+        assert_eq!(
+            parse_npm_shim(SHIM_JS, &tmp, &exists, &node).unwrap()[0],
+            s(&tmp.join("node.exe"))
+        );
         // Sin node en ningún sitio, o con el programa borrado, o con otra forma: tal cual.
         std::fs::remove_file(tmp.join("node.exe")).unwrap();
         assert_eq!(parse_npm_shim(SHIM_JS, &tmp, &exists, &|| None), None);
         std::fs::remove_file(&exe).unwrap();
         assert_eq!(parse_npm_shim(SHIM_EXE, &tmp, &exists, &node), None);
-        assert_eq!(parse_npm_shim("@echo off\r\nnpx demo %*\r\n", &tmp, &exists, &node), None);
-        assert_eq!(parse_npm_shim("\"%dp0%\\otro.cmd\" %*", &tmp, &|_: &Path| true, &node), None);
+        assert_eq!(
+            parse_npm_shim("@echo off\r\nnpx demo %*\r\n", &tmp, &exists, &node),
+            None
+        );
+        assert_eq!(
+            parse_npm_shim("\"%dp0%\\otro.cmd\" %*", &tmp, &|_: &Path| true, &node),
+            None
+        );
         let _ = std::fs::remove_dir_all(&tmp);
     }
 

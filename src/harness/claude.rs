@@ -17,20 +17,52 @@ pub const INFO: Info = Info {
     label: "Claude Code",
     tag: "claude",
     program: "claude",
-    install: if cfg!(windows) { "irm https://claude.ai/install.ps1 | iex" } else { "curl -fsSL https://claude.ai/install.sh | bash" },
+    install: if cfg!(windows) {
+        "irm https://claude.ai/install.ps1 | iex"
+    } else {
+        "curl -fsSL https://claude.ai/install.sh | bash"
+    },
     color: "#D97757",
     fork: true,
     name: true,
     worktree: true,
     model: ModelInput::Choice(&["", "fable", "opus", "sonnet", "haiku"]),
     permissions: &[
-        Perm { value: "", label: "por defecto", hint: "" },
-        Perm { value: "manual", label: "manual", hint: "pregunta antes de actuar" },
-        Perm { value: "acceptEdits", label: "acceptEdits", hint: "acepta ediciones sin preguntar" },
-        Perm { value: "auto", label: "auto", hint: "" },
-        Perm { value: "plan", label: "plan", hint: "solo planifica, no edita" },
-        Perm { value: "dontAsk", label: "dontAsk", hint: "" },
-        Perm { value: "bypassPermissions", label: "bypassPermissions", hint: "sin preguntas de permisos" },
+        Perm {
+            value: "",
+            label: "por defecto",
+            hint: "",
+        },
+        Perm {
+            value: "manual",
+            label: "manual",
+            hint: "pregunta antes de actuar",
+        },
+        Perm {
+            value: "acceptEdits",
+            label: "acceptEdits",
+            hint: "acepta ediciones sin preguntar",
+        },
+        Perm {
+            value: "auto",
+            label: "auto",
+            hint: "",
+        },
+        Perm {
+            value: "plan",
+            label: "plan",
+            hint: "solo planifica, no edita",
+        },
+        Perm {
+            value: "dontAsk",
+            label: "dontAsk",
+            hint: "",
+        },
+        Perm {
+            value: "bypassPermissions",
+            label: "bypassPermissions",
+            hint: "sin preguntas de permisos",
+        },
     ],
 };
 
@@ -54,10 +86,14 @@ pub fn units(home: &Path) -> Vec<PathBuf> {
         if !dir.file_type().map(|t| t.is_dir()).unwrap_or(false) {
             continue;
         }
-        let Ok(files) = std::fs::read_dir(dir.path()) else { continue };
+        let Ok(files) = std::fs::read_dir(dir.path()) else {
+            continue;
+        };
         for f in files.flatten() {
             let p = f.path();
-            let is_jsonl = p.extension().is_some_and(|e| e.eq_ignore_ascii_case("jsonl"));
+            let is_jsonl = p
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("jsonl"));
             if is_jsonl && f.file_type().map(|t| t.is_file()).unwrap_or(false) {
                 out.push(p);
             }
@@ -87,10 +123,20 @@ pub fn args(mode: &Mode, opts: &LaunchOptions) -> (Vec<String>, Option<String>) 
         Mode::New => {
             let id = uuid::Uuid::new_v4().to_string();
             a.extend(["--session-id".to_string(), id.clone()]);
-            if let Some(n) = opts.name.as_deref().map(str::trim).filter(|n| !n.is_empty()) {
+            if let Some(n) = opts
+                .name
+                .as_deref()
+                .map(str::trim)
+                .filter(|n| !n.is_empty())
+            {
                 a.extend(["-n".to_string(), n.to_string()]);
             }
-            if let Some(w) = opts.worktree.as_deref().map(str::trim).filter(|w| !w.is_empty()) {
+            if let Some(w) = opts
+                .worktree
+                .as_deref()
+                .map(str::trim)
+                .filter(|w| !w.is_empty())
+            {
                 a.extend(["-w".to_string(), w.to_string()]);
             }
             Some(id)
@@ -202,7 +248,15 @@ struct Block {
 }
 
 /// Tipos de línea `{"type":"..."}` que interesan; el resto se salta sin parsear.
-const WANTED: [&str; 7] = ["custom-title", "ai-title", "agent-name", "last-prompt", "pr-link", "user", "assistant"];
+const WANTED: [&str; 7] = [
+    "custom-title",
+    "ai-title",
+    "agent-name",
+    "last-prompt",
+    "pr-link",
+    "user",
+    "assistant",
+];
 
 fn on_line(line: &[u8], meta: &mut SessionMeta) {
     if let Some(rest) = line.strip_prefix(b"{\"type\":\"") {
@@ -212,7 +266,9 @@ fn on_line(line: &[u8], meta: &mut SessionMeta) {
             return;
         }
     }
-    let Ok(l) = serde_json::from_slice::<Line>(line) else { return };
+    let Ok(l) = serde_json::from_slice::<Line>(line) else {
+        return;
+    };
     let sends = memchr::memmem::find(line, b"\"SendMessage\"").is_some();
     apply(l, meta, sends);
 }
@@ -228,10 +284,9 @@ fn apply(l: Line, meta: &mut SessionMeta, sends: bool) {
                 meta.last_prompt = Some(p);
             }
         }
-        "pr-link"
-            if l.pr_number.is_some() => {
-                meta.pr_number = l.pr_number;
-            }
+        "pr-link" if l.pr_number.is_some() => {
+            meta.pr_number = l.pr_number;
+        }
         _ => {}
     }
     if l.is_sidechain == Some(true) {
@@ -239,23 +294,47 @@ fn apply(l: Line, meta: &mut SessionMeta, sends: bool) {
     }
     let is_message = kind == "user" || kind == "assistant";
     if let Some(cwd) = l.cwd.as_deref().filter(|c| !c.is_empty())
-        && meta.cwd.as_deref() != Some(cwd) {
-            meta.cwd = Some(cwd.to_string());
-        }
-    if let Some(b) = l.git_branch.as_deref().filter(|b| !b.is_empty() && *b != "HEAD")
-        && meta.git_branch.as_deref() != Some(b) {
-            meta.git_branch = Some(b.to_string());
-        }
+        && meta.cwd.as_deref() != Some(cwd)
+    {
+        meta.cwd = Some(cwd.to_string());
+    }
+    if let Some(b) = l
+        .git_branch
+        .as_deref()
+        .filter(|b| !b.is_empty() && *b != "HEAD")
+        && meta.git_branch.as_deref() != Some(b)
+    {
+        meta.git_branch = Some(b.to_string());
+    }
     if !is_message {
         return;
     }
     meta.has_messages = true;
-    let ts_ms = || l.timestamp.as_deref().and_then(|t| t.parse::<jiff::Timestamp>().ok()).map(|t| t.as_millisecond());
-    if let Some(o) = l.origin.as_ref().filter(|o| o.kind.as_deref() == Some("peer"))
+    let ts_ms = || {
+        l.timestamp
+            .as_deref()
+            .and_then(|t| t.parse::<jiff::Timestamp>().ok())
+            .map(|t| t.as_millisecond())
+    };
+    if let Some(o) = l
+        .origin
+        .as_ref()
+        .filter(|o| o.kind.as_deref() == Some("peer"))
         && let (Some(from), Some(ts)) = (o.from.as_deref().filter(|f| !f.is_empty()), ts_ms())
-        && o.msg_id.as_ref().is_none_or(|id| !meta.links.iter().any(|x| x.id.as_ref() == Some(id)))
+        && o.msg_id
+            .as_ref()
+            .is_none_or(|id| !meta.links.iter().any(|x| x.id.as_ref() == Some(id)))
     {
-        sessions::push_link(meta, PeerLink { out: false, peer: from.to_string(), name: o.name.clone(), id: o.msg_id.clone(), ts_ms: ts });
+        sessions::push_link(
+            meta,
+            PeerLink {
+                out: false,
+                peer: from.to_string(),
+                name: o.name.clone(),
+                id: o.msg_id.clone(),
+                ts_ms: ts,
+            },
+        );
     }
     if kind == "assistant"
         && sends
@@ -271,11 +350,22 @@ fn apply(l: Line, meta: &mut SessionMeta, sends: bool) {
             if input.recipient_kind.as_deref() == Some("agent") {
                 continue;
             }
-            let Some(to) = input.to.or(input.recipient).map(|t| t.trim().to_string()) else { continue };
+            let Some(to) = input.to.or(input.recipient).map(|t| t.trim().to_string()) else {
+                continue;
+            };
             if to.is_empty() || to == "*" || is_agent_id(&to) {
                 continue;
             }
-            sessions::push_link(meta, PeerLink { out: true, peer: to, name: None, id: None, ts_ms: ts });
+            sessions::push_link(
+                meta,
+                PeerLink {
+                    out: true,
+                    peer: to,
+                    name: None,
+                    id: None,
+                    ts_ms: ts,
+                },
+            );
         }
     }
     if meta.entrypoint.is_none() {
@@ -288,11 +378,17 @@ fn apply(l: Line, meta: &mut SessionMeta, sends: bool) {
             .and_then(|t| t.parse::<jiff::Timestamp>().ok())
             .map(|t| t.as_millisecond());
     }
-    if kind != "user" || l.tool_use_result.is_some() || l.is_meta == Some(true) || l.is_compact_summary == Some(true) {
+    if kind != "user"
+        || l.tool_use_result.is_some()
+        || l.is_meta == Some(true)
+        || l.is_compact_summary == Some(true)
+    {
         return;
     }
     let Some(raw) = l.message else { return };
-    let Ok(msg) = serde_json::from_str::<Message>(raw.get()) else { return };
+    let Ok(msg) = serde_json::from_str::<Message>(raw.get()) else {
+        return;
+    };
     let text = match msg.content {
         Some(Content::Text(t)) => t,
         Some(Content::Blocks(blocks)) => {
@@ -433,7 +529,11 @@ mod tests {
 
     #[test]
     fn args_for_modes() {
-        let opts = LaunchOptions { model: Some("opus".into()), name: Some("x".into()), ..Default::default() };
+        let opts = LaunchOptions {
+            model: Some("opus".into()),
+            name: Some("x".into()),
+            ..Default::default()
+        };
         let (a, id) = args(&Mode::New, &opts);
         assert_eq!(a[0], "--session-id");
         assert_eq!(id.as_deref(), Some(a[1].as_str()));
@@ -446,11 +546,19 @@ mod tests {
 
     #[test]
     fn units_lists_first_level_jsonl() {
-        let home = std::env::temp_dir().join("claunch-tests").join("claude-home");
+        let home = std::env::temp_dir()
+            .join("claunch-tests")
+            .join("claude-home");
         let proj = home.join("projects").join("c--r-app");
         std::fs::create_dir_all(proj.join("0f6c2b1e").join("subagents")).unwrap();
         std::fs::write(proj.join("0f6c2b1e.jsonl"), "").unwrap();
-        std::fs::write(proj.join("0f6c2b1e").join("subagents").join("agent-1.jsonl"), "").unwrap();
+        std::fs::write(
+            proj.join("0f6c2b1e")
+                .join("subagents")
+                .join("agent-1.jsonl"),
+            "",
+        )
+        .unwrap();
         std::fs::write(proj.join("notas.txt"), "").unwrap();
         let found = units(&home);
         assert_eq!(found, vec![proj.join("0f6c2b1e.jsonl")]);

@@ -40,7 +40,9 @@ pub fn pi_without_tools(h: Harness, opts: &LaunchOptions) -> bool {
 /// El agente fija el id de la sesión nueva al arrancar (`--session-id`): la
 /// unión con el traspaso no depende del token del primer prompt.
 pub fn fixes_id(h: Harness) -> bool {
-    h.args(&Mode::New, &LaunchOptions::default(), None).1.is_some()
+    h.args(&Mode::New, &LaunchOptions::default(), None)
+        .1
+        .is_some()
 }
 
 /// Lo que cabe de prompt por un `.cmd`, ya escapado (TRA A.4: cmd.exe corta
@@ -50,19 +52,25 @@ pub const BATCH_MAX: usize = 7_000;
 /// Largo de un argumento ya escapado por Rust hacia un `.cmd`: `%` ocupa 8
 /// (`%%cd:~,%`) y `"` ocupa 2 (TRA A.3).
 pub fn batch_cost(arg: &str) -> usize {
-    arg.chars().map(|c| match c {
-        '%' => 8,
-        '"' => 2,
-        _ => 1,
-    }).sum()
+    arg.chars()
+        .map(|c| match c {
+            '%' => 8,
+            '"' => 2,
+            _ => 1,
+        })
+        .sum()
 }
 
 /// El programa es un `.cmd`/`.bat` que no se sabe resolver a su programa
 /// real: Rust se niega a pasarle saltos de línea y cmd.exe corta la línea
 /// hacia los 8 000 caracteres. Con él solo vale la plantilla de una línea.
 pub fn newlines_blocked(cmd: &[String]) -> bool {
-    let Some(program) = cmd.first().map(Path::new) else { return false };
-    let batch = program.extension().is_some_and(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat"));
+    let Some(program) = cmd.first().map(Path::new) else {
+        return false;
+    };
+    let batch = program
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat"));
     batch && crate::paths::resolve_npm_shim(program).is_none()
 }
 
@@ -81,6 +89,8 @@ mod tests {
             token: "0123456789abcdef0123456789abcdef".into(),
             from: (Harness::Claude, "a".into()),
             template: Template::PathOnly,
+            coordination: None,
+            set_name: None,
         }
     }
 
@@ -90,15 +100,39 @@ mod tests {
         let none = LaunchOptions::default();
         let dir = f.dir.display().to_string();
         let file = f.file.display().to_string();
-        assert_eq!(prompt_args(Harness::Claude, &none, &f), [format!("--add-dir={dir}"), "--".into(), f.text.clone()]);
-        assert_eq!(prompt_args(Harness::Codex, &none, &f), ["--", "Continúa una sesión"]);
-        assert_eq!(prompt_args(Harness::Opencode, &none, &f), ["--prompt=Continúa una sesión"]);
-        assert_eq!(prompt_args(Harness::Antigravity, &none, &f), ["-i", "Continúa una sesión"]);
+        assert_eq!(
+            prompt_args(Harness::Claude, &none, &f),
+            [format!("--add-dir={dir}"), "--".into(), f.text.clone()]
+        );
+        assert_eq!(
+            prompt_args(Harness::Codex, &none, &f),
+            ["--", "Continúa una sesión"]
+        );
+        assert_eq!(
+            prompt_args(Harness::Opencode, &none, &f),
+            ["--prompt=Continúa una sesión"]
+        );
+        assert_eq!(
+            prompt_args(Harness::Antigravity, &none, &f),
+            ["-i", "Continúa una sesión"]
+        );
         assert_eq!(prompt_args(Harness::Pi, &none, &f), ["Continúa una sesión"]);
-        let no_tools = LaunchOptions { permission_mode: Some(PI_NO_TOOLS.into()), ..Default::default() };
-        assert_eq!(prompt_args(Harness::Pi, &no_tools, &f), [format!("@{file}"), f.text.clone()]);
+        let no_tools = LaunchOptions {
+            permission_mode: Some(PI_NO_TOOLS.into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            prompt_args(Harness::Pi, &no_tools, &f),
+            [format!("@{file}"), f.text.clone()]
+        );
         // El perfil existe con ese valor en Pi (si cambia, esto lo dice).
-        assert!(Harness::Pi.info().permissions.iter().any(|p| p.value == PI_NO_TOOLS));
+        assert!(
+            Harness::Pi
+                .info()
+                .permissions
+                .iter()
+                .any(|p| p.value == PI_NO_TOOLS)
+        );
     }
 
     #[test]

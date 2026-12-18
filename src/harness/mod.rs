@@ -27,7 +27,9 @@ pub mod sqlite;
 /// Sesiones del escaneo anterior de un harness, por clave de índice.
 pub type Prev = HashMap<PathBuf, SessionMeta>;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default, Serialize, Deserialize,
+)]
 #[serde(rename_all = "kebab-case")]
 pub enum Harness {
     #[default]
@@ -43,10 +45,8 @@ pub enum Harness {
 pub enum ModelInput {
     /// Lista cerrada de alias; el primero, vacío, es «por defecto».
     Choice(&'static [&'static str]),
-    /// Texto libre; lleva un ejemplo para mostrar como marcador.
-    Free(&'static str),
-    /// El harness no acepta modelo al arrancar.
-    None,
+    /// Sugerencia inicial; el formulario la combina con catálogos e historial.
+    Suggested(&'static str),
 }
 
 /// Un modo de permisos: el valor que se guarda en la config, su rótulo y su ayuda.
@@ -84,7 +84,13 @@ pub struct Info {
 }
 
 impl Harness {
-    pub const ALL: [Harness; 5] = [Harness::Claude, Harness::Codex, Harness::Opencode, Harness::Antigravity, Harness::Pi];
+    pub const ALL: [Harness; 5] = [
+        Harness::Claude,
+        Harness::Codex,
+        Harness::Opencode,
+        Harness::Antigravity,
+        Harness::Pi,
+    ];
 
     pub fn info(self) -> &'static Info {
         match self {
@@ -98,6 +104,21 @@ impl Harness {
 
     pub fn id(self) -> &'static str {
         self.info().id
+    }
+
+    /// Permisos de una sesión auxiliar (subagente) abierta en segundo plano por
+    /// una delegación: nadie puede responder avisos en esa ventana, así que usa
+    /// la aprobación automática del propio arnés, sin quitar su sandbox ni
+    /// saltarse sus políticas. `None`: el arnés no pregunta o no la ofrece.
+    pub fn background_permission(self) -> Option<&'static str> {
+        match self {
+            Harness::Claude => Some("auto"),
+            Harness::Codex => Some("approve-for-me"),
+            Harness::Opencode => Some("auto"),
+            Harness::Antigravity => Some("auto"),
+            // Pi no tiene avisos de permisos: nunca espera una respuesta.
+            Harness::Pi => None,
+        }
     }
 
     pub fn label(self) -> &'static str {
@@ -180,7 +201,12 @@ impl Harness {
     /// Argumentos del harness para un modo y opciones. Devuelve también el id
     /// de sesión si se conoce de antemano. `file` es el archivo de la sesión
     /// que se reanuda o bifurca (Pi lo necesita).
-    pub fn args(self, mode: &Mode, opts: &LaunchOptions, file: Option<&Path>) -> (Vec<String>, Option<String>) {
+    pub fn args(
+        self,
+        mode: &Mode,
+        opts: &LaunchOptions,
+        file: Option<&Path>,
+    ) -> (Vec<String>, Option<String>) {
         match self {
             Harness::Claude => claude::args(mode, opts),
             Harness::Codex => codex::args(mode, opts),
@@ -233,7 +259,8 @@ impl Harness {
         match self {
             Harness::Antigravity => antigravity::locate(),
             Harness::Codex => paths::which(program).or_else(codex::locate),
-            _ => paths::which(program).or_else(|| paths::which_in(&self.install_dir(&paths::home())?, program)),
+            _ => paths::which(program)
+                .or_else(|| paths::which_in(&self.install_dir(&paths::home())?, program)),
         }
     }
 
@@ -260,6 +287,31 @@ impl Harness {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn background_permissions_are_valid_options_of_each_harness() {
+        for h in Harness::ALL {
+            if let Some(p) = h.background_permission() {
+                assert!(
+                    h.info().permissions.iter().any(|o| o.value == p),
+                    "{}: «{p}» no es un permiso conocido",
+                    h.id()
+                );
+                // Nunca el modo sin sandbox ni sin preguntas: la aprobación
+                // automática del arnés conserva sus políticas.
+                assert!(!matches!(p, "bypass" | "bypassPermissions"));
+            }
+        }
+        let (args, _) = Harness::Codex.args(
+            &crate::launch::Mode::New,
+            &crate::config::LaunchOptions {
+                permission_mode: Harness::Codex.background_permission().map(String::from),
+                ..Default::default()
+            },
+            None,
+        );
+        assert!(args.contains(&"--approve-for-me".to_string()), "{args:?}");
+    }
+
     use super::*;
 
     #[test]
@@ -268,10 +320,18 @@ mod tests {
             assert_eq!(Harness::parse(h.id()), Some(h));
             assert_eq!(Harness::parse(h.tag()), Some(h));
             // El id es el nombre con el que serde lo guarda en la config.
-            assert_eq!(serde_json::to_string(&h).unwrap(), format!("\"{}\"", h.id()));
+            assert_eq!(
+                serde_json::to_string(&h).unwrap(),
+                format!("\"{}\"", h.id())
+            );
             let i = h.info();
             assert!(crate::ui::theme::parse_hex(i.color).is_some(), "{}", i.id);
-            assert_eq!(i.permissions.first().map(|p| p.value), Some(""), "{}: el primer modo es «por defecto»", i.id);
+            assert_eq!(
+                i.permissions.first().map(|p| p.value),
+                Some(""),
+                "{}: el primer modo es «por defecto»",
+                i.id
+            );
         }
         assert_eq!(Harness::parse("AGY"), Some(Harness::Antigravity));
         assert_eq!(Harness::parse("gemini"), None);
@@ -279,10 +339,21 @@ mod tests {
 
     #[test]
     fn official_install_folders_are_searched_when_not_in_path() {
-        let home = std::env::temp_dir().join("claunch-tests").join(format!("install-dirs-{}", std::process::id()));
+        let home = std::env::temp_dir()
+            .join("claunch-tests")
+            .join(format!("install-dirs-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&home);
-        let exe = |name: &str| if cfg!(windows) { format!("{name}.exe") } else { name.to_string() };
-        for (h, dir) in [(Harness::Claude, ".local"), (Harness::Opencode, ".opencode")] {
+        let exe = |name: &str| {
+            if cfg!(windows) {
+                format!("{name}.exe")
+            } else {
+                name.to_string()
+            }
+        };
+        for (h, dir) in [
+            (Harness::Claude, ".local"),
+            (Harness::Opencode, ".opencode"),
+        ] {
             let bin = home.join(dir).join("bin");
             assert_eq!(h.install_dir(&home), Some(bin.clone()));
             let program = h.info().program;
@@ -300,7 +371,11 @@ mod tests {
             assert_eq!(paths::which_in(&bin, program), Some(file));
         }
         // Los que se instalan con npm o tienen su propia búsqueda no llevan carpeta fija aquí.
-        assert!([Harness::Codex, Harness::Antigravity, Harness::Pi].iter().all(|h| h.install_dir(&home).is_none()));
+        assert!(
+            [Harness::Codex, Harness::Antigravity, Harness::Pi]
+                .iter()
+                .all(|h| h.install_dir(&home).is_none())
+        );
         let _ = std::fs::remove_dir_all(&home);
     }
 
@@ -313,7 +388,12 @@ mod tests {
             assert_eq!(id.as_deref(), Some("abc"), "{}", h.id());
             let (resume, _) = h.args(&Mode::Resume("abc".into()), &opts, Some(file));
             let (new, _) = h.args(&Mode::New, &opts, None);
-            assert_ne!(resume, new, "{}: reanudar no puede ser igual que una sesión nueva", h.id());
+            assert_ne!(
+                resume,
+                new,
+                "{}: reanudar no puede ser igual que una sesión nueva",
+                h.id()
+            );
             if h.info().fork {
                 let (fork, id) = h.args(&Mode::Fork("abc".into()), &opts, Some(file));
                 assert_ne!(id.as_deref(), Some("abc"), "{}: el fork estrena id", h.id());

@@ -71,11 +71,14 @@ fn walk(dir: &Path, depth: usize, exclude: &[String], out: &mut Vec<PathBuf>) {
     if depth == 0 {
         return;
     }
-    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
     for e in entries.flatten() {
         let name = e.file_name();
         let name = name.to_string_lossy();
-        if name.starts_with('.') || name.starts_with('$') || exclude.contains(&name.to_lowercase()) {
+        if name.starts_with('.') || name.starts_with('$') || exclude.contains(&name.to_lowercase())
+        {
             continue;
         }
         let Ok(md) = e.metadata() else { continue };
@@ -97,7 +100,11 @@ fn linked_worktree(git_file: &Path) -> Option<(PathBuf, String)> {
     let norm = paths::normalize(&gitdir);
     let s = norm.to_string_lossy();
     // En Windows `.GIT\Worktrees` también vale (no distingue mayúsculas).
-    let hay = if cfg!(windows) { s.to_lowercase() } else { s.to_string() };
+    let hay = if cfg!(windows) {
+        s.to_lowercase()
+    } else {
+        s.to_string()
+    };
     let marker = format!("{sep}.git{sep}worktrees{sep}", sep = paths::SEP);
     let idx = hay.rfind(&marker)?;
     let main = PathBuf::from(&s[..idx]);
@@ -108,7 +115,8 @@ fn linked_worktree(git_file: &Path) -> Option<(PathBuf, String)> {
 /// Ubica cada `cwd` en su repo. `known` son las raíces escaneadas (sirven de
 /// respaldo para carpetas que ya no existen).
 pub fn place_all(cwds: &[String], known: &[PathBuf]) -> HashMap<String, Placement> {
-    let mut known_sorted: Vec<(String, PathBuf)> = known.iter().map(|k| (paths::key(k), k.clone())).collect();
+    let mut known_sorted: Vec<(String, PathBuf)> =
+        known.iter().map(|k| (paths::key(k), k.clone())).collect();
     // Más largas primero: el repo más profundo gana (repos anidados).
     known_sorted.sort_by_key(|(k, _)| std::cmp::Reverse(k.len()));
     cwds.par_iter()
@@ -126,15 +134,16 @@ fn place(cwd: &str, known: &[(String, PathBuf)]) -> Placement {
             let git = dir.join(MARKER);
             if let Ok(md) = std::fs::symlink_metadata(&git) {
                 if md.is_file()
-                    && let Some((main, name)) = linked_worktree(&git) {
-                        let main = paths::normalize(&main);
-                        return Placement {
-                            subpath: rel(&cwd_path, dir),
-                            root: main,
-                            kind: RootKind::Git,
-                            worktree: Some(name),
-                        };
-                    }
+                    && let Some((main, name)) = linked_worktree(&git)
+                {
+                    let main = paths::normalize(&main);
+                    return Placement {
+                        subpath: rel(&cwd_path, dir),
+                        root: main,
+                        kind: RootKind::Git,
+                        worktree: Some(name),
+                    };
+                }
                 return Placement {
                     root: dir.to_path_buf(),
                     kind: RootKind::Git,
@@ -144,16 +153,31 @@ fn place(cwd: &str, known: &[(String, PathBuf)]) -> Placement {
             }
             cur = dir.parent();
         }
-        return Placement { root: cwd_path, kind: RootKind::Folder, subpath: None, worktree: None };
+        return Placement {
+            root: cwd_path,
+            kind: RootKind::Folder,
+            subpath: None,
+            worktree: None,
+        };
     }
     // La carpeta ya no existe: se asocia al repo conocido más profundo que la contenga.
     let key = paths::key(&cwd_path);
     for (k, root) in known {
         if paths::key_within(&key, k) {
-            return Placement { root: root.clone(), kind: RootKind::Git, subpath: rel(&cwd_path, root), worktree: None };
+            return Placement {
+                root: root.clone(),
+                kind: RootKind::Git,
+                subpath: rel(&cwd_path, root),
+                worktree: None,
+            };
         }
     }
-    Placement { root: cwd_path, kind: RootKind::Folder, subpath: None, worktree: None }
+    Placement {
+        root: cwd_path,
+        kind: RootKind::Folder,
+        subpath: None,
+        worktree: None,
+    }
 }
 
 fn rel(path: &Path, root: &Path) -> Option<String> {
@@ -201,12 +225,19 @@ mod tests {
         assert!(known.iter().any(|k| paths::key(k) == paths::key(&repo)));
 
         // Windows no distingue mayúsculas: la sesión puede traer otra grafía.
-        let sub_s = if cfg!(windows) { sub.to_string_lossy().to_uppercase() } else { sub.to_string_lossy().into_owned() };
+        let sub_s = if cfg!(windows) {
+            sub.to_string_lossy().to_uppercase()
+        } else {
+            sub.to_string_lossy().into_owned()
+        };
         let missing = repo.join("borrada").to_string_lossy().into_owned();
         let placed = place_all(&[sub_s.clone(), missing.clone()], &known);
         let a = &placed[&paths::key(Path::new(&sub_s))];
         assert_eq!(paths::key(&a.root), paths::key(&repo));
-        assert_eq!(a.subpath.as_deref().map(str::to_lowercase), Some(format!("apps{}harness", paths::SEP)));
+        assert_eq!(
+            a.subpath.as_deref().map(str::to_lowercase),
+            Some(format!("apps{}harness", paths::SEP))
+        );
         let b = &placed[&paths::key(Path::new(&missing))];
         assert_eq!(paths::key(&b.root), paths::key(&repo));
         assert_eq!(b.kind, RootKind::Git);
