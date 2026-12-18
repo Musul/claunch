@@ -7,7 +7,7 @@
 //! sesión continúa a cuál. Ver `docs/traspaso.md`.
 
 mod antigravity;
-mod claude;
+pub(crate) mod claude;
 mod codex;
 pub mod export;
 pub mod launch;
@@ -19,6 +19,7 @@ pub mod template;
 
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::time::{Duration, SystemTime};
 
 use crate::data::{Catalog, SessionMeta};
@@ -56,6 +57,10 @@ pub struct FirstPrompt {
     /// Plantilla que eligió el usuario (la que se recuerda), aunque se haya
     /// usado la de una línea por fuerza.
     pub template: Template,
+    /// Identidad de coordinación que recibe una continuación automática.
+    pub coordination: Option<crate::coordination::Identity>,
+    /// Nombre del set al que pertenece la sesión receptora.
+    pub set_name: Option<String>,
 }
 
 /// Lo que la interfaz prepara para exportar en segundo plano.
@@ -67,6 +72,8 @@ pub struct Request {
     /// Carpeta de la sesión, tal como se muestra en la cabecera del Markdown.
     pub folder: String,
     pub dest: Harness,
+    /// Preferencia común del usuario para entregar al agente receptor.
+    pub language_instruction: Option<String>,
     pub template: Template,
     /// El programa del destino no admite saltos de línea: plantilla de una línea.
     pub one_line: bool,
@@ -110,6 +117,78 @@ pub fn export(req: &Request) -> anyhow::Result<Exported> {
     let md = markdown::render(&t, &origin, req.dest, req.now_ms);
     // Carpeta 0700 y archivo 0600 en Unix: es la conversación del usuario.
     crate::util::write_private(&file, md.as_bytes())?;
+    let git_status = Command::new("git")
+        .arg("-C")
+        .arg(&req.folder)
+        .args(["status", "--short", "--branch"])
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .map(|output| {
+            String::from_utf8_lossy(&output.stdout)
+                .chars()
+                .take(16_000)
+                .collect::<String>()
+        })
+        .filter(|status| !status.trim().is_empty());
+    let process_snapshot = crate::data::live::process_snapshot(&req.meta.id).map(|processes| {
+        let observed_ms = processes
+            .iter()
+            .map(|process| process.last_seen_ms)
+            .max()
+            .unwrap_or_default();
+        let fresh = (0..=2_000).contains(&req.now_ms.saturating_sub(observed_ms));
+        let items: Vec<_> = processes
+            .iter()
+            .map(|process| {
+                serde_json::json!({
+                    "pid": process.pid,
+                    "parent_pid": process.parent_pid,
+                    "name": process.name,
+                    "started_ms": process.started_ms,
+                    "last_seen_ms": process.last_seen_ms,
+                    "state": process.state,
+                    "ended_ms": process.ended_ms,
+                    "exit_code": process.exit_code,
+                })
+            })
+            .collect();
+        serde_json::json!({
+            "observed_ms": observed_ms,
+            "fresh_within_2_seconds": fresh,
+            "processes": items,
+        })
+    });
+    let set_context = crate::coordination::Store::checkpoint_for_session(&req.meta.id);
+    let checkpoint = serde_json::json!({
+        "format": "claunch-checkpoint/1",
+        "created_ms": req.now_ms,
+        "source": {
+            "harness": req.meta.harness,
+            "session_id": req.meta.id,
+            "title": req.title,
+            "folder": req.folder,
+            "branch": req.meta.git_branch,
+            "model": req.meta.model,
+            "started_ms": req.meta.started_ms,
+            "last_activity_ms": req.meta.mtime_ms,
+        },
+        "destination_harness": req.dest,
+        "language_instruction": req.language_instruction,
+        "conversation_file": FILE_NAME,
+        "transcript": {
+            "human_turns": t.human_turns(),
+            "tool_calls": t.tools(),
+            "partial": t.partial,
+        },
+        "git_status": git_status,
+        "process_snapshot": process_snapshot,
+        "set_context": set_context,
+    });
+    crate::util::write_private(
+        &dir.join("checkpoint.json"),
+        &serde_json::to_vec_pretty(&checkpoint)?,
+    )?;
     let agent = req.meta.harness.label();
     let mut used = if req.one_line {
         Template::PathOnly
@@ -123,6 +202,19 @@ pub fn export(req: &Request) -> anyhow::Result<Exported> {
     if used == Template::Summary && by_token && !template::token_indexed(&text, &token) {
         used = Template::PathOnly;
         text = template::fill(used, &t, agent, &file);
+    }
+    if let Some(instruction) = req
+        .language_instruction
+        .as_deref()
+        .map(str::trim)
+        .filter(|instruction| !instruction.is_empty())
+    {
+        if req.one_line {
+            text.push_str(" · ");
+        } else {
+            text.push_str("\n\n");
+        }
+        text.push_str(instruction);
     }
     // Ni con la plantilla de una línea (su ruta empieza antes): se avisa.
     let unlinked = by_token && !template::token_indexed(&text, &token);
@@ -138,6 +230,8 @@ pub fn export(req: &Request) -> anyhow::Result<Exported> {
         token,
         from: (req.meta.harness, req.meta.id.clone()),
         template: req.template,
+        coordination: None,
+        set_name: None,
     };
     Ok(Exported {
         first,
@@ -307,6 +401,7 @@ mod tests {
             title: "Demo".into(),
             folder: "/r".into(),
             dest,
+            language_instruction: None,
             template,
             one_line: false,
             base: base.to_path_buf(),

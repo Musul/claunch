@@ -1,18 +1,23 @@
 //! claunch — launcher TUI de repos y sesiones de agentes de código: Claude
 //! Code, Codex, opencode, Antigravity y Pi.
 
+mod chat;
 mod claude_settings;
 mod config;
+mod continuity;
 mod coordination;
 mod data;
 mod git;
 mod handoff;
 mod harness;
 mod integrations;
+mod language;
 mod launch;
 mod log;
 mod mcp;
+mod model_catalog;
 mod paths;
+mod preflight;
 mod runtime;
 mod setup;
 mod terminal;
@@ -39,6 +44,8 @@ uso:
                                 núcleo persistente local (IPC y registro de eventos)
   claunch integrations [install|status]
                                 instala o inspecciona MCP y skills en los arneses
+  claunch preflight [--binary RUTA] [--json]
+                                prueba un candidato en sandbox temporal; no instala
   claunch coordination proposals
   claunch coordination [approve|reject] <id>
                                 revisa propuestas de coordinación (decisión humana)
@@ -85,6 +92,7 @@ fn main() -> ExitCode {
         #[cfg(unix)]
         Some("__capture-pty") => runtime::pty::cli(rest),
         Some("integrations") => integrations::cli(rest),
+        Some("preflight") => preflight::cli(rest),
         Some("coordination") => coordination::cli(rest),
         Some("usage") => data::limits::cli(rest),
         Some("snapshot") => report(ui::snapshot(rest)),

@@ -308,6 +308,24 @@ pub fn publish(
     }
 }
 
+/// Añade el id de conversación cuando un arnés lo devuelve tras inicializarse.
+pub fn link_session(path: &Path, session_id: &str) {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return;
+    };
+    let Ok(mut marker) = serde_json::from_str::<Marker>(&text) else {
+        return;
+    };
+    marker.session_id = Some(session_id.to_string());
+    if let Err(err) = write_marker(path, &marker) {
+        crate::warn_log!("live: no se pudo vincular el chat a la sesión: {err:#}");
+        return;
+    }
+    if let Err(err) = crate::data::process_history::archive(&marker) {
+        crate::warn_log!("live: no se pudo archivar el vínculo de conversación: {err:#}");
+    }
+}
+
 fn write_marker(path: &Path, marker: &Marker) -> anyhow::Result<()> {
     crate::util::write_atomic(path, &serde_json::to_vec(marker)?)
 }
@@ -383,6 +401,37 @@ pub fn scan_markers(dir: &Path) -> Vec<Marker> {
     }
     out.sort_by_key(|m| (m.started_ms, m.pid));
     out
+}
+
+/// Lee, sin modificar archivos, el último inventario que el supervisor guardó
+/// para una sesión administrada. `None` significa que no hay evidencia viva
+/// ligada inequívocamente a ese id.
+pub fn process_snapshot(session_id: &str) -> Option<Vec<TrackedProcess>> {
+    let dir = markers_dir();
+    let entries = std::fs::read_dir(dir).ok()?;
+    let mut found = None;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(path) else {
+            continue;
+        };
+        let Ok(marker) = serde_json::from_str::<Marker>(&text) else {
+            continue;
+        };
+        if marker.session_id.as_deref() == Some(session_id)
+            && process_alive(marker.pid, marker.proc_start.as_deref())
+            && !marker.processes.is_empty()
+        {
+            if found.is_some() {
+                return None;
+            }
+            found = Some(marker.processes);
+        }
+    }
+    found
 }
 
 /// Finaliza y archiva el inventario antes de borrar el marcador al terminar el
@@ -495,6 +544,24 @@ fn boot_id() -> Option<&'static str> {
             .filter(|s| !s.is_empty())
     })
     .as_deref()
+}
+
+/// Indica si una identidad local `ticks:` pertenece a un arranque anterior.
+/// Solo Linux permite probarlo con el procStart que ya archivamos.
+#[cfg(target_os = "linux")]
+pub fn process_from_previous_boot(proc_start: &str) -> bool {
+    let Some(identity) = proc_start.strip_prefix(TICKS) else {
+        return false;
+    };
+    let Some((previous, _ticks)) = identity.rsplit_once(':') else {
+        return false;
+    };
+    !previous.is_empty() && boot_id().is_some_and(|current| current != previous)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn process_from_previous_boot(_proc_start: &str) -> bool {
+    false
 }
 
 #[cfg(not(any(windows, target_os = "linux")))]
@@ -671,7 +738,6 @@ mod tests {
             pid,
             proc_start,
             session_id: Some("abc".into()),
-            coordination: None,
             cwd: "/r/app".into(),
             title: "App".into(),
             started_ms,
@@ -793,6 +859,7 @@ mod tests {
             set_name: None,
             label: "app".into(),
             session_id: Some("abc".into()),
+            coordination: None,
         };
         let me = std::process::id();
         let path = publish(&dir, &spec, me, 1_234, None).expect("aviso escrito");

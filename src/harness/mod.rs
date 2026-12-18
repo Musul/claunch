@@ -45,10 +45,8 @@ pub enum Harness {
 pub enum ModelInput {
     /// Lista cerrada de alias; el primero, vacío, es «por defecto».
     Choice(&'static [&'static str]),
-    /// Texto libre; lleva un ejemplo para mostrar como marcador.
-    Free(&'static str),
-    /// El harness no acepta modelo al arrancar.
-    None,
+    /// Sugerencia inicial; el formulario la combina con catálogos e historial.
+    Suggested(&'static str),
 }
 
 /// Un modo de permisos: el valor que se guarda en la config, su rótulo y su ayuda.
@@ -79,6 +77,7 @@ pub struct Info {
     /// Acepta un nombre al crear la sesión.
     pub name: bool,
     /// Puede crear la sesión en un git worktree nuevo.
+    pub worktree: bool,
     pub model: ModelInput,
     /// Modos de permisos; el primero, de valor vacío, es «por defecto».
     pub permissions: &'static [Perm],

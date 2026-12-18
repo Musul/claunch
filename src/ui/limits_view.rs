@@ -714,6 +714,39 @@ fn usage_table(app: &App, w: usize) -> Vec<Line<'static>> {
             }
         }
         out.push(Line::from(spans));
+        if let Some(policy) = app.cfg.continuity.policy(h) {
+            let evaluation = crate::continuity::evaluate(Some(policy), st, now);
+            let destinations = if policy.destinations.is_empty() {
+                "solo aviso".to_string()
+            } else {
+                policy
+                    .destinations
+                    .iter()
+                    .map(|destination| destination.tag())
+                    .collect::<Vec<_>>()
+                    .join(" → ")
+            };
+            let current = evaluation
+                .used_percent
+                .map(|pct| format!("{pct:.0}%"))
+                .unwrap_or_else(|| evaluation.stage.label().to_string());
+            let detail = format!(
+                "  ↳ continuidad {current} · {} · {}/{}/{}% · destinos {}",
+                policy.window_selection.label(),
+                policy.warn_percent,
+                policy.prepare_percent,
+                policy.handoff_percent,
+                destinations
+            );
+            let style = match evaluation.stage {
+                crate::continuity::Stage::Warn | crate::continuity::Stage::Prepare => {
+                    Style::new().fg(AMBER)
+                }
+                crate::continuity::Stage::Handoff => Style::new().fg(RED),
+                _ => faint(),
+            };
+            out.push(Line::from(Span::styled(util::truncate(&detail, w), style)));
+        }
     }
     out
 }
@@ -927,7 +960,7 @@ mod tests {
         let on = |app: &App, screen: fn(&Screen) -> bool| app.stack.last().is_some_and(screen);
         // Mapa: se cierra y se sigue en él.
         app.stack.clear();
-        app.on_key(ch('m'));
+        app.on_key(ch('M'));
         assert!(on(&app, |s| matches!(s, Screen::Map { .. })));
         app.on_key(ch('u'));
         assert!(panel_open(&app));

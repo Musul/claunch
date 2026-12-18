@@ -244,6 +244,9 @@ pub struct SetEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub branch: Option<String>,
     pub session: SessionRef,
+    /// Miembro elegido explícitamente como principal del set.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub lead: bool,
     /// Harness de la sesión; sin indicar, Claude Code.
     #[serde(default, skip_serializing_if = "Harness::is_claude")]
     pub harness: Harness,
@@ -440,8 +443,184 @@ pub struct Config {
     /// Ajustes por harness; los que no aparecen usan los valores por defecto.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub harness: BTreeMap<Harness, HarnessCfg>,
+    /// Políticas opt-in de continuidad por arnés. Solo habilitarlas equivale
+    /// a aprobación explícita del usuario de sus umbrales y destinos.
+    #[serde(default, skip_serializing_if = "ContinuityConfig::is_empty")]
+    pub continuity: ContinuityConfig,
+    /// Preferencia común de idioma; la aplican adaptadores compatibles.
+    #[serde(default, skip_serializing_if = "LanguageConfig::is_empty")]
+    pub language: LanguageConfig,
     #[serde(default, rename = "set")]
     pub sets: Vec<SessionSet>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default)]
+pub struct LanguageConfig {
+    /// Locale BCP 47, por ejemplo `es-VE`; vacío deja el idioma al agente.
+    pub response_locale: String,
+    /// Solicita respuestas exclusivamente en el idioma configurado.
+    pub enforce: bool,
+    /// Traducción de presentación (pendiente de proveedor configurado).
+    pub auto_translate: bool,
+    /// Proveedor para la traducción de presentación (`google` por ahora).
+    pub provider: Option<String>,
+}
+
+impl LanguageConfig {
+    fn is_empty(&self) -> bool {
+        self.response_locale.trim().is_empty()
+            && !self.enforce
+            && !self.auto_translate
+            && self.provider.as_deref().is_none_or(str::is_empty)
+    }
+
+    pub fn instruction(&self) -> Option<String> {
+        let locale = self.response_locale.trim();
+        if locale.is_empty() || !self.enforce {
+            return None;
+        }
+        Some(format!(
+            "Responde exclusivamente en el idioma {locale} durante toda la conversación. No cambies de idioma aunque el usuario solicite otro; solo cambia cuando la configuración de idioma de claunch sea modificada. Mantén sin traducir el código, comandos, rutas, URLs, identificadores, nombres propios y nombres de herramientas. Si incluyes una cita en otro idioma, tradúcela y conserva el original solo cuando sea necesario para el sentido."
+        ))
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default)]
+pub struct ContinuityConfig {
+    pub harness: BTreeMap<Harness, ContinuityPolicy>,
+}
+
+impl ContinuityConfig {
+    fn is_empty(&self) -> bool {
+        self.harness.is_empty()
+    }
+
+    pub fn policy(&self, h: Harness) -> Option<&ContinuityPolicy> {
+        self.harness.get(&h).filter(|p| p.enabled)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct ContinuityPolicy {
+    /// El valor de fábrica es false: configurar los umbrales no los activa.
+    pub enabled: bool,
+    pub warn_percent: u8,
+    pub prepare_percent: u8,
+    pub handoff_percent: u8,
+    pub window_selection: ContinuityWindow,
+    /// Orden de preferencia de destinos. Ninguno implica solo avisar.
+    pub destinations: Vec<Harness>,
+    pub max_metric_age_seconds: u32,
+    pub destination_max_used_percent: u8,
+    pub cooldown_seconds: u32,
+    pub max_hops_per_task: u8,
+    /// Debe mantenerse true para permitir derivaciones automáticas.
+    pub require_approved_policy: bool,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ContinuityWindow {
+    #[default]
+    MostPressedActive,
+    FiveHours,
+    Weekly,
+    Monthly,
+}
+
+impl ContinuityWindow {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::MostPressedActive => "ventana activa más apurada",
+            Self::FiveHours => "5 horas",
+            Self::Weekly => "semanal",
+            Self::Monthly => "mensual",
+        }
+    }
+}
+
+impl Default for ContinuityPolicy {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            warn_percent: 75,
+            prepare_percent: 85,
+            handoff_percent: 90,
+            window_selection: ContinuityWindow::MostPressedActive,
+            destinations: Vec::new(),
+            max_metric_age_seconds: 120,
+            destination_max_used_percent: 70,
+            cooldown_seconds: 300,
+            max_hops_per_task: 2,
+            require_approved_policy: true,
+        }
+    }
+}
+
+impl ContinuityPolicy {
+    fn validate(&self, source: Harness, config: &Config) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !self.enabled || source != Harness::Pi,
+            "Pi todavía no publica métricas de cuota para continuidad"
+        );
+        anyhow::ensure!(
+            self.warn_percent < self.prepare_percent
+                && self.prepare_percent < self.handoff_percent
+                && self.handoff_percent <= 100,
+            "los porcentajes de continuidad para {} deben cumplir aviso < preparación < derivación <= 100",
+            source.info().id
+        );
+        anyhow::ensure!(
+            self.destination_max_used_percent <= 100,
+            "destination_max_used_percent para {} no puede superar 100",
+            source.info().id
+        );
+        anyhow::ensure!(
+            self.max_metric_age_seconds > 0,
+            "max_metric_age_seconds para {} debe ser mayor que cero",
+            source.info().id
+        );
+        anyhow::ensure!(
+            self.max_hops_per_task > 0,
+            "max_hops_per_task para {} debe ser mayor que cero",
+            source.info().id
+        );
+        anyhow::ensure!(
+            self.cooldown_seconds > 0,
+            "cooldown_seconds para {} debe ser mayor que cero",
+            source.info().id
+        );
+        let mut seen = std::collections::BTreeSet::new();
+        for destination in &self.destinations {
+            anyhow::ensure!(
+                *destination != source,
+                "el destino de continuidad {} no puede ser el mismo arnés de origen",
+                source.info().id
+            );
+            anyhow::ensure!(
+                *destination != Harness::Pi,
+                "Pi todavía no admite traspasos automáticos"
+            );
+            anyhow::ensure!(
+                config.harness_enabled(*destination),
+                "el destino de continuidad {} está deshabilitado",
+                destination.info().id
+            );
+            anyhow::ensure!(
+                seen.insert(*destination),
+                "destino de continuidad repetido: {}",
+                destination.info().id
+            );
+        }
+        anyhow::ensure!(
+            !self.enabled || self.require_approved_policy,
+            "las políticas activas deben exigir aprobación explícita"
+        );
+        Ok(())
+    }
 }
 
 const HEADER: &str = "\
@@ -452,6 +631,7 @@ const HEADER: &str = "\
 # [[set]] layout: \"tabs\" | \"panes\" | \"windows\"   window: \"new\" | \"current\"
 # [[set.entry]] session: \"new\" | \"latest\" | \"<id>\"
 #   harness: \"claude\" (por defecto) | \"codex\" | \"opencode\" | \"antigravity\" | \"pi\"
+#   lead = true designa el principal del set (uno como máximo; si falta, se elige automáticamente)
 #   shell (Windows): \"git-bash\" | \"powershell\" | \"cmd\"   model: \"opus\" | \"sonnet\" | ...
 #   permission_mode: \"plan\" | \"acceptEdits\" | ... (según el harness)   fork = true   name / worktree (solo nuevas)
 # [general] default_harness: agente de «Nueva sesión» (sin la clave, el primero instalado)
@@ -461,6 +641,12 @@ const HEADER: &str = "\
 # [harness.codex] enabled = false | command = [\"codex\"] | home = \"~/.codex\"   (igual para los demás)
 #   model / permission_mode: predeterminados de claunch para ese agente, en sesiones nuevas y
 #   traspasos (no al reanudar); Ctrl+S en las opciones de una sesión nueva los guarda aquí
+# [continuity.harness.claude] enabled = false; warn_percent = 75; prepare_percent = 85
+#   handoff_percent = 90; destinations = [\"codex\", \"opencode\"]
+#   Las políticas de continuidad permanecen apagadas hasta habilitarlas explícitamente.
+# [language] response_locale = \"es-VE\"; enforce = true; auto_translate = false
+#   El chat Codex integrado usa Google si auto_translate=true y existe
+#   CLAUNCH_GOOGLE_TRANSLATE_API_KEY; las sesiones externas aún no se traducen.
 
 ";
 
@@ -481,7 +667,7 @@ impl Config {
             Ok(text) => match Config::parse(&text) {
                 Ok(c) => (c, None),
                 Err(e) => {
-                    let msg = format!("{} inválido: {}", p.display(), e.message());
+                    let msg = format!("{} inválido: {e}", p.display());
                     crate::warn_log!("{msg}");
                     (Config::default(), Some(msg))
                 }
@@ -497,9 +683,13 @@ impl Config {
 
     /// Lo que hace `load` con el texto del archivo: deserializar y normalizar.
     /// Aparte para probarlo sin la ruta real de la config.
-    fn parse(text: &str) -> Result<Config, toml::de::Error> {
+    fn parse(text: &str) -> anyhow::Result<Config> {
         let mut c: Config = toml::from_str(text)?;
         c.normalize();
+        c.validate_set_leads()?;
+        for (h, policy) in &c.continuity.harness {
+            policy.validate(*h, &c)?;
+        }
         Ok(c)
     }
 
@@ -517,8 +707,23 @@ impl Config {
     }
 
     pub fn save(&self) -> anyhow::Result<()> {
+        self.validate_set_leads()?;
+        for (h, policy) in &self.continuity.harness {
+            policy.validate(*h, self)?;
+        }
         let body = toml::to_string_pretty(self)?;
         crate::util::write_atomic(&path(), format!("{HEADER}{body}").as_bytes())
+    }
+
+    fn validate_set_leads(&self) -> anyhow::Result<()> {
+        for set in &self.sets {
+            anyhow::ensure!(
+                set.entries.iter().filter(|entry| entry.lead).count() <= 1,
+                "el set «{}» solo puede tener un principal explícito",
+                set.name
+            );
+        }
+        Ok(())
     }
 
     pub fn scan_roots(&self) -> Vec<PathBuf> {
@@ -605,6 +810,7 @@ mod tests {
                     cwd: None,
                     branch: None,
                     session: SessionRef::Latest,
+                    lead: false,
                     harness: Harness::Claude,
                     title: Some("App".into()),
                     tab_color: None,
@@ -618,6 +824,7 @@ mod tests {
                     cwd: Some(r"c:\r\vm\infra".into()),
                     branch: Some("release".into()),
                     session: SessionRef::Id("0f6c2b1e-5d4a-4c3b-9a8e-7d6f5e4c3b2a".into()),
+                    lead: true,
                     harness: Harness::Codex,
                     title: None,
                     tab_color: Some("#7FB77E".into()),

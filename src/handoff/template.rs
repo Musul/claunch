@@ -58,18 +58,28 @@ pub fn fill(choice: Template, t: &Transcript, agent: &str, file: &Path) -> Strin
 }
 
 fn path_only(agent: &str, file: &Path) -> String {
+    let checkpoint = file
+        .parent()
+        .map(|dir| dir.join("checkpoint.json"))
+        .unwrap_or_default();
     format!(
-        "Continúa una sesión empezada en {agent}: lee {} (historial completo exportado por claunch: mensajes, respuestas y herramientas usadas), \
+        "Continúa una sesión empezada en {agent}: revisa {} para conocer rama y estado Git, luego lee {} (historial completo exportado por claunch: mensajes, respuestas y herramientas usadas), \
          resume en cinco líneas en qué punto quedó y propón el siguiente paso; no modifiques nada hasta que te lo confirme.",
-        file.display()
+        checkpoint.display(),
+        file.display(),
     )
 }
 
 fn summary(t: &Transcript, agent: &str, file: &Path) -> String {
+    let checkpoint = file
+        .parent()
+        .map(|dir| dir.join("checkpoint.json"))
+        .unwrap_or_default();
     let mut s = format!(
         "Continúo aquí una sesión que empecé en {agent} en esta misma carpeta; el historial completo está en {} (Markdown exportado por claunch).\n\
-         Léelo si necesitas más detalle; no repitas lo que ya está hecho.\n\n",
-        file.display()
+         Revisa {} para conocer la rama y el estado Git. No repitas lo que ya está hecho.\n\n",
+        file.display(),
+        checkpoint.display(),
     );
     let human: Vec<&Turn> = t.turns.iter().filter(|x| x.user.is_some()).collect();
     if let Some(first) = human.first().and_then(|x| x.user.as_deref()) {
@@ -194,7 +204,9 @@ mod tests {
         let p = fill(Template::PathOnly, &Transcript::default(), "Codex", &file);
         assert!(
             !p.contains('\n')
-                && p.starts_with("Continúa una sesión empezada en Codex: lee /home/ana/")
+                && p.starts_with("Continúa una sesión empezada en Codex: revisa /home/ana/")
+                && p.contains("checkpoint.json")
+                && p.contains("luego lee /home/ana/")
         );
         assert!(token_indexed(&p, token));
         // Con una carpeta de datos muy larga el token sale de los 280 primeros caracteres de la plantilla 1.

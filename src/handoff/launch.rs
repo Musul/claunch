@@ -89,6 +89,8 @@ mod tests {
             token: "0123456789abcdef0123456789abcdef".into(),
             from: (Harness::Claude, "a".into()),
             template: Template::PathOnly,
+            coordination: None,
+            set_name: None,
         }
     }
 

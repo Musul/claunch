@@ -4,6 +4,7 @@
 mod ipc;
 #[cfg(unix)]
 pub(crate) mod pty;
+mod store;
 #[cfg(not(unix))]
 mod ipc {
     pub fn serve() -> anyhow::Result<()> {
@@ -25,10 +26,27 @@ mod ipc {
         anyhow::bail!("la supervisión persistente aún no está disponible en esta plataforma")
     }
 }
-#[cfg(unix)]
-mod store;
-
 use std::process::ExitCode;
+
+#[derive(Debug, Clone)]
+pub(crate) struct PersistedExecution {
+    pub id: String,
+    pub session_id: String,
+    pub set_run_id: Option<String>,
+    pub member_id: Option<String>,
+    pub task_id: Option<String>,
+    pub task_link_kind: Option<String>,
+    pub command: String,
+    pub cwd: Option<String>,
+    pub status: String,
+    pub exit_code: Option<i32>,
+    pub duration_ms: Option<u64>,
+    pub started_ms: Option<i64>,
+    pub ended_ms: Option<i64>,
+    pub output: String,
+    pub output_truncated: bool,
+    pub updated_ms: i64,
+}
 
 pub fn cli(args: &[String]) -> ExitCode {
     let result = match args.first().map(String::as_str).unwrap_or("status") {
@@ -87,6 +105,24 @@ pub(crate) mod client {
         }
         #[cfg(not(unix))]
         anyhow::bail!("la supervisión persistente aún no está disponible en esta plataforma")
+    }
+
+    pub fn persist_execution(execution: &super::PersistedExecution) -> anyhow::Result<()> {
+        super::store::Store::open()?.save_execution(execution)
+    }
+
+    pub fn list_executions(session_id: &str) -> Vec<super::PersistedExecution> {
+        match try_list_executions(session_id) {
+            Ok(executions) => executions,
+            Err(error) => {
+                crate::warn_log!("supervisor: no se pudieron recuperar ejecuciones: {error:#}");
+                Vec::new()
+            }
+        }
+    }
+
+    pub fn try_list_executions(session_id: &str) -> anyhow::Result<Vec<super::PersistedExecution>> {
+        super::store::Store::open()?.list_executions(session_id)
     }
 
     #[cfg(unix)]

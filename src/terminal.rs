@@ -188,13 +188,18 @@ pub fn tmux_invocations(
         if background {
             a.push("-d".into());
         }
+        let name = if background {
+            it.title.as_str()
+        } else {
+            it.set_name.as_deref().unwrap_or(&it.title)
+        };
         a.extend([
             "-c".to_string(),
             cwd(it),
             "-n".into(),
             // En un set, el nombre de la ventana identifica al grupo. El
-            // título de cada conversación queda visible en el borde del pane.
-            tmux_arg(it.set_name.as_deref().unwrap_or(&it.title)),
+            // subagente conserva el prefijo del set e identifica arnés y repo.
+            tmux_arg(name),
             tmux_arg(&sh_join(cmd)),
         ]);
         a
@@ -271,6 +276,10 @@ pub fn tmux_invocations(
             .iter()
             .enumerate()
             .map(|(i, (it, cmd))| new_window(it, cmd, i > 0))
+            .collect(),
+        Placement::Background => items
+            .iter()
+            .map(|(it, cmd)| new_window(it, cmd, true))
             .collect(),
         Placement::NewTab | Placement::NewWindow => items
             .iter()
@@ -643,8 +652,12 @@ mod tests {
         let s = inv[0].join(" ");
         assert!(s.starts_with("new-window -c /r/0 -n p0 '/bin/sh'"), "{s}");
         assert_eq!(s.matches("split-window").count(), 2);
-        assert!(s.contains("split-window -c /r/2 '/bin/sh' ; select-layout tiled"));
-        assert!(s.ends_with("; select-pane -t {top-left}"));
+        assert!(s.contains("split-window -h -c /r/2 '/bin/sh'"), "{s}");
+        assert!(s.contains("; select-layout tiled"), "{s}");
+        assert!(
+            s.ends_with("; select-pane -t {top-left} ; select-layout tiled"),
+            "{s}"
+        );
         // Un panel solo es una ventana normal.
         let one = tmux_invocations(
             &items[..1],

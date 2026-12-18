@@ -599,7 +599,8 @@ fn spawn_tail_collector(master: RawFd, log_id: &str) -> anyhow::Result<()> {
         "no se pudo consultar el PTY para transferirlo"
     );
     set_cloexec(master, false)?;
-    let exe = std::env::current_exe().context("no se pudo resolver claunch para conservar PTY")?;
+    let exe = crate::paths::claunch_executable()
+        .context("no se pudo resolver claunch para conservar PTY")?;
     let mut command = Command::new(exe);
     command
         .args(["__capture-pty", &master.to_string(), log_id])

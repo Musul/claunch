@@ -36,7 +36,10 @@ pub const INFO: Info = Info {
     color: "#E28FB5",
     fork: false,
     name: false,
-    model: ModelInput::None,
+    worktree: false,
+    // La raíz v2 no admite `--model`; si se elige uno, args abre `mini`, que
+    // sí documenta selección inicial y reanudación por sesión.
+    model: ModelInput::Suggested("anthropic/claude-sonnet-5-5"),
     permissions: &[
         Perm {
             value: "",
@@ -94,6 +97,78 @@ fn db_path(home: &Path, env_db: Option<&str>) -> PathBuf {
 
 pub fn units(home: &Path) -> Vec<PathBuf> {
     units_in(home, std::env::var("OPENCODE_DB").ok().as_deref())
+}
+
+/// Historial visible de una sesión OpenCode para el chat central. Lee solo la
+/// base del proveedor, omite razonamiento y limita filas y tamaño de texto.
+pub fn chat_history(session_id: &str) -> rusqlite::Result<Vec<(String, String)>> {
+    let data_home = home();
+    let path = db_path(&data_home, std::env::var("OPENCODE_DB").ok().as_deref());
+    let conn = sqlite::open_readonly(&path)?;
+    let columns = sqlite::columns(&conn, "session_message");
+    if !["session_id", "type", "seq", "data"]
+        .iter()
+        .all(|column| columns.iter().any(|known| known == column))
+    {
+        return Ok(Vec::new());
+    }
+    let mut stmt = conn.prepare(
+        "SELECT type,data FROM session_message WHERE session_id=?1
+         AND type IN ('user','assistant') ORDER BY seq DESC LIMIT 200",
+    )?;
+    let rows = stmt.query_map([session_id], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    })?;
+    let mut reversed = Vec::new();
+    for row in rows {
+        let (kind, raw) = row?;
+        let Ok(data) = serde_json::from_str::<serde_json::Value>(&raw) else {
+            continue;
+        };
+        let (role, text) = if kind == "user" {
+            let text = data
+                .pointer("/metadata/displayText")
+                .or_else(|| data.get("text"))
+                .and_then(serde_json::Value::as_str);
+            ("Tú", text.map(str::to_string))
+        } else {
+            let mut parts = data
+                .get("content")
+                .and_then(serde_json::Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter(|part| part.get("type").and_then(serde_json::Value::as_str) == Some("text"))
+                .filter_map(|part| part.get("text").and_then(serde_json::Value::as_str))
+                .collect::<Vec<_>>()
+                .join("");
+            if parts.is_empty() {
+                parts = data
+                    .get("text")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+            }
+            ("OpenCode", Some(parts))
+        };
+        if let Some(text) = text
+            .as_deref()
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+        {
+            let bounded = if text.len() > 64 * 1024 {
+                let mut end = 64 * 1024;
+                while !text.is_char_boundary(end) {
+                    end -= 1;
+                }
+                text[..end].to_string()
+            } else {
+                text.to_string()
+            };
+            reversed.push((role.to_string(), bounded));
+        }
+    }
+    reversed.reverse();
+    Ok(reversed)
 }
 
 /// La base de la carpeta de datos, si existe (`env_db`: valor de `OPENCODE_DB`).
@@ -402,10 +477,18 @@ fn model_label(raw: &str) -> Option<String> {
     Some(s)
 }
 
-/// La TUI raíz solo admite `--session` y `--auto`. Sin fork: se reanuda. No se
+/// La TUI raíz no admite `--model`; Mini sí. Sin fork: se reanuda. No se
 /// preasigna id (`-s` con un id nuevo no está verificado).
 pub fn args(mode: &Mode, opts: &LaunchOptions) -> (Vec<String>, Option<String>) {
     let mut a = Vec::new();
+    if let Some(model) = opts
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|model| !model.is_empty())
+    {
+        a.extend(["mini".to_string(), "--model".to_string(), model.to_string()]);
+    }
     if opts.permission_mode.as_deref() == Some("auto") {
         a.push("--auto".to_string());
     }
@@ -916,7 +999,8 @@ INSERT INTO session_message(id,session_id,type,seq,time_created,time_updated,dat
             Some("ses_a".to_string()),
         );
         assert_eq!(args(&Mode::Resume("ses_a".into()), &none), resume);
-        // Sin fork en la TUI raíz: se reanuda, aunque se pida bifurcar, con modelo o con nombre.
+        // Al elegir un modelo se usa Mini, la interfaz interactiva compatible
+        // con `--model`; sin modelo se conserva la TUI raíz.
         let opts = LaunchOptions {
             fork: true,
             model: Some("x/y".into()),
@@ -924,8 +1008,23 @@ INSERT INTO session_message(id,session_id,type,seq,time_created,time_updated,dat
             worktree: Some("wt".into()),
             ..LaunchOptions::default()
         };
-        assert_eq!(args(&Mode::Fork("ses_a".into()), &opts), resume);
-        assert_eq!(args(&Mode::New, &opts), (vec![], None));
+        assert_eq!(
+            args(&Mode::Fork("ses_a".into()), &opts),
+            (
+                vec![
+                    "mini".into(),
+                    "--model".into(),
+                    "x/y".into(),
+                    "--session".into(),
+                    "ses_a".into(),
+                ],
+                Some("ses_a".into())
+            )
+        );
+        assert_eq!(
+            args(&Mode::New, &opts),
+            (vec!["mini".into(), "--model".into(), "x/y".into()], None)
+        );
         // Permisos: "auto" -> --auto; el resto se ignora.
         let auto = LaunchOptions {
             permission_mode: Some("auto".into()),

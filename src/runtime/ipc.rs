@@ -49,6 +49,41 @@ fn socket_path() -> PathBuf {
         .join("supervisor.sock")
 }
 
+fn lock_path() -> PathBuf {
+    crate::paths::data_dir()
+        .join("runtime")
+        .join("supervisor.lock")
+}
+
+/// El listener es único por almacén incluso si varias TUI/MCP intentan
+/// iniciarlo a la vez. El archivo no se borra: el lock del kernel está unido a
+/// su inode y borrar/recrear la ruta permitiría adquirir un segundo lock.
+fn acquire_supervisor_lock() -> anyhow::Result<std::fs::File> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+    let path = lock_path();
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .mode(0o600)
+        .open(&path)
+        .with_context(|| format!("no se pudo abrir el lock {}", path.display()))?;
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+    // SAFETY: flock solo recibe el descriptor válido del archivo mantenido por
+    // `file`; el kernel libera el lock al cerrarlo o terminar el proceso.
+    let result = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    if result != 0 {
+        let error = std::io::Error::last_os_error();
+        if error.kind() == std::io::ErrorKind::WouldBlock {
+            bail!("ya hay un supervisor activo para este directorio de datos");
+        }
+        return Err(error).context("no se pudo adquirir el lock del supervisor");
+    }
+    Ok(file)
+}
+
 pub fn ping() -> anyhow::Result<Option<u32>> {
     match request_once(&Request::Ping) {
         Ok(Some(v)) => Ok(v.get("pid").and_then(Value::as_u64).map(|p| p as u32)),
@@ -73,18 +108,7 @@ pub fn start() -> anyhow::Result<()> {
     if ping()?.is_some() {
         return Ok(());
     }
-    let socket = socket_path();
-    if let Ok(meta) = std::fs::symlink_metadata(&socket)
-        && meta.file_type().is_socket()
-    {
-        std::fs::remove_file(&socket).with_context(|| {
-            format!("no se pudo retirar el socket obsoleto {}", socket.display())
-        })?;
-    }
-    let exe = std::env::current_exe()
-        .ok()
-        .filter(|path| path.is_file())
-        .or_else(|| crate::paths::which("claunch"))
+    let exe = crate::paths::claunch_executable()
         .context("no se pudo resolver el ejecutable de claunch para iniciar el supervisor")?;
     let mut command = Command::new(exe);
     command
@@ -136,6 +160,9 @@ pub fn serve() -> anyhow::Result<()> {
     let dir = path.parent().context("ruta IPC sin directorio")?;
     std::fs::create_dir_all(dir).with_context(|| format!("no se pudo crear {}", dir.display()))?;
     std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    // Mantener el descriptor abierto durante toda la vida del daemon evita que
+    // carreras de `start` creen dos monitores para la misma SQLite.
+    let _lock = acquire_supervisor_lock()?;
     // Verifica migraciones antes de aceptar peticiones.
     super::store::Store::open()?;
     if let Ok(meta) = std::fs::symlink_metadata(&path)

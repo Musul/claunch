@@ -52,7 +52,7 @@ fn event_schema_version() -> u16 {
     1
 }
 
-fn path(harness: Harness, session_id: &str) -> PathBuf {
+fn history_path(harness: Harness, session_id: &str) -> PathBuf {
     let id = session_id
         .as_bytes()
         .iter()
@@ -63,13 +63,20 @@ fn path(harness: Harness, session_id: &str) -> PathBuf {
         .join(format!("{}-{id}.json", harness.id()))
 }
 
-/// Archiva lo observado para una sesión conocida. Los eventos repetidos
-/// actualizan el estado por identidad de proceso (PID + hora de creación).
+/// Archiva lo observado para una sesión conocida o un marcador aún sin id.
+/// Los eventos repetidos actualizan el estado por identidad de proceso
+/// (PID + hora de creación).
 pub fn archive(marker: &Marker) -> anyhow::Result<()> {
-    let Some(session_id) = marker.session_id.as_deref().filter(|id| !id.is_empty()) else {
-        return Ok(());
-    };
-    let path = path(marker.harness, session_id);
+    // También guarda una identidad provisional antes de que el arnés publique
+    // el id del chat. Esto permite reconocer, tras una caída, que un proceso
+    // receptor llegó a arrancar y evita lanzarlo otra vez a ciegas.
+    let session_id = marker
+        .session_id
+        .as_deref()
+        .filter(|id| !id.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("claunch:{}", marker.pid));
+    let path = history_path(marker.harness, &session_id);
     let dir = path.parent().context("ruta de historial sin directorio")?;
     std::fs::create_dir_all(dir).with_context(|| format!("no se pudo crear {}", dir.display()))?;
     #[cfg(unix)]
@@ -82,6 +89,69 @@ pub fn archive(marker: &Marker) -> anyhow::Result<()> {
             .with_context(|| format!("historial ilegible: {}", path.display()))?,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => History::default(),
         Err(err) => return Err(err).with_context(|| format!("no se pudo leer {}", path.display())),
+    };
+    let provisional_path = marker
+        .session_id
+        .as_deref()
+        .filter(|id| !id.is_empty())
+        .map(|_| history_path(marker.harness, &format!("claunch:{}", marker.pid)))
+        .filter(|candidate| candidate != &path && candidate.is_file());
+    let migrated_provisional = if let Some(provisional_path) = provisional_path {
+        let bytes = std::fs::read(&provisional_path).with_context(|| {
+            format!(
+                "no se pudo leer el historial provisional {}",
+                provisional_path.display()
+            )
+        })?;
+        let provisional: History = serde_json::from_slice(&bytes).with_context(|| {
+            format!(
+                "historial provisional ilegible: {}",
+                provisional_path.display()
+            )
+        })?;
+        let mut event_ids: std::collections::HashSet<String> = history
+            .events
+            .iter()
+            .map(|event| event.event_id.clone())
+            .collect();
+        let mut provisional_events = provisional.events;
+        provisional_events.sort_by_key(|event| event.sequence);
+        let mut next_sequence = history
+            .events
+            .iter()
+            .map(|event| event.sequence)
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1);
+        for mut event in provisional_events {
+            event.session_id.clone_from(&session_id);
+            if event_ids.insert(event.event_id.clone()) {
+                event.sequence = next_sequence;
+                next_sequence = next_sequence.saturating_add(1);
+                history.events.push(event);
+            }
+        }
+        let mut processes: HashMap<(u32, String), TrackedProcess> = history
+            .processes
+            .drain(..)
+            .map(|process| ((process.pid, process.proc_start.clone()), process))
+            .collect();
+        for process in provisional.processes {
+            processes
+                .entry((process.pid, process.proc_start.clone()))
+                .or_insert(process);
+        }
+        history.processes = processes.into_values().collect();
+        history.set_name = history.set_name.or(provisional.set_name);
+        history.coordination_run_id = history
+            .coordination_run_id
+            .or(provisional.coordination_run_id);
+        history.coordination_member_id = history
+            .coordination_member_id
+            .or(provisional.coordination_member_id);
+        Some(provisional_path)
+    } else {
+        None
     };
     let metadata_changed = marker.set_name != history.set_name
         || marker.coordination_run_id != history.coordination_run_id
@@ -106,7 +176,7 @@ pub fn archive(marker: &Marker) -> anyhow::Result<()> {
             None => {
                 new_events.push(event(
                     marker,
-                    session_id,
+                    &session_id,
                     process,
                     "process_started",
                     process.first_seen_ms,
@@ -114,14 +184,14 @@ pub fn archive(marker: &Marker) -> anyhow::Result<()> {
                 match process.state.as_str() {
                     "ended" => new_events.push(event(
                         marker,
-                        session_id,
+                        &session_id,
                         process,
-                        "process_ended",
+                        ended_event_kind(process),
                         process.ended_ms.unwrap_or(process.last_seen_ms),
                     )),
                     "detached" => new_events.push(event(
                         marker,
-                        session_id,
+                        &session_id,
                         process,
                         "process_detached",
                         process.last_seen_ms,
@@ -132,25 +202,28 @@ pub fn archive(marker: &Marker) -> anyhow::Result<()> {
             Some(previous) if previous.state != process.state => {
                 let (kind, occurred_ms) = match process.state.as_str() {
                     "ended" => (
-                        "process_ended",
+                        ended_event_kind(process),
                         process.ended_ms.unwrap_or(process.last_seen_ms),
                     ),
                     "detached" => ("process_detached", process.last_seen_ms),
                     "running" => ("process_recovered", process.last_seen_ms),
                     _ => continue,
                 };
-                new_events.push(event(marker, session_id, process, kind, occurred_ms));
+                new_events.push(event(marker, &session_id, process, kind, occurred_ms));
             }
             Some(_) => {}
         }
     }
-    if new_events.is_empty() && !metadata_changed {
+    if new_events.is_empty() && !metadata_changed && migrated_provisional.is_none() {
         return Ok(());
     }
     let next = history
         .events
-        .last()
-        .map_or(1, |e| e.sequence.saturating_add(1));
+        .iter()
+        .map(|event| event.sequence)
+        .max()
+        .unwrap_or(0)
+        .saturating_add(1);
     for (offset, e) in new_events.iter_mut().enumerate() {
         e.sequence = next.saturating_add(offset as u64);
     }
@@ -171,6 +244,14 @@ pub fn archive(marker: &Marker) -> anyhow::Result<()> {
         history.events.drain(..drop);
     }
     crate::util::write_atomic(&path, &serde_json::to_vec(&history)?)?;
+    if let Some(provisional_path) = migrated_provisional {
+        if let Err(error) = std::fs::remove_file(&provisional_path) {
+            crate::warn_log!(
+                "process-history: no se pudo retirar el historial provisional {}: {error}",
+                provisional_path.display()
+            );
+        }
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -190,6 +271,16 @@ pub fn archive(marker: &Marker) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn ended_event_kind(process: &TrackedProcess) -> &'static str {
+    if process.exit_code.is_none()
+        && crate::data::live::process_from_previous_boot(&process.proc_start)
+    {
+        "local_process_lost_after_host_restart"
+    } else {
+        "process_ended"
+    }
+}
+
 /// Historial acotado a una conversación indexada.
 fn event(
     marker: &Marker,
@@ -200,7 +291,14 @@ fn event(
 ) -> ProcessEvent {
     ProcessEvent {
         schema_version: 1,
-        event_id: uuid::Uuid::new_v4().to_string(),
+        event_id: format!(
+            "{}:{}:{}:{}:{}",
+            marker.harness.id(),
+            process.pid,
+            process.proc_start,
+            kind,
+            occurred_ms
+        ),
         sequence: 0,
         kind: kind.to_string(),
         session_id: session_id.to_string(),
@@ -229,7 +327,7 @@ pub fn load(
     harness: Harness,
     session_id: &str,
 ) -> (Vec<TrackedProcess>, Option<String>, Vec<ProcessEvent>) {
-    let path = path(harness, session_id);
+    let path = history_path(harness, session_id);
     let mut history = match std::fs::read(&path) {
         Ok(bytes) => match serde_json::from_slice::<History>(&bytes) {
             Ok(history) => history,

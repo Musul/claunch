@@ -1,9 +1,9 @@
 //! Estado de la TUI y manejo de eventos.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::mpsc::Sender;
+use std::sync::mpsc::{Receiver, Sender, TryRecvError};
 use std::time::{Duration, Instant};
 
 use ratatui::crossterm::event::{
@@ -55,6 +55,7 @@ pub enum ListId {
     PickRepos,
     SetRows,
     MapNodes,
+    ChatRows,
 }
 
 /// Región clicable registrada al dibujar.
@@ -92,6 +93,9 @@ pub struct PickCtx {
 }
 
 pub enum Screen {
+    Chat {
+        row: usize,
+    },
     Repo {
         key: String,
         list: ListState,
@@ -109,7 +113,12 @@ pub enum Screen {
         name: TextInput,
     },
     /// Mapa de sesiones: `sel` es la clave del nodo elegido; `window`, índice en `MAP_WINDOWS`.
-    Map { sel: Option<String>, window: usize },
+    Map {
+        sel: Option<String>,
+        window: usize,
+        /// Si se define, limita nodos y conexiones a las sesiones del set.
+        set: Option<String>,
+    },
 }
 
 /// Ventanas de tiempo del mapa: (milisegundos, rótulo).
@@ -271,6 +280,12 @@ pub enum OptPurpose {
         session: SessionRef,
         own: LaunchOptions,
     },
+    /// Chat nuevo abierto dentro de la vista central.
+    Chat {
+        cwd: PathBuf,
+        label: String,
+        from_chat: bool,
+    },
 }
 
 pub struct OptionsModal {
@@ -285,6 +300,25 @@ pub struct OptionsModal {
     /// si el modal es de una sesión nueva: al reanudar no se aplican (dec §9,
     /// Q-3) y `Ctrl+S` no se ofrece. `Some` vacío = el agente no tiene.
     pub defaults: Option<LaunchOptions>,
+    /// Respuesta asíncrona para que las consultas de catálogo no congelen la TUI.
+    pub(super) model_catalog_rx: Option<Receiver<crate::model_catalog::ModelCatalogResult>>,
+}
+
+impl OptionsModal {
+    fn model_cwd(&self) -> PathBuf {
+        match &self.purpose {
+            OptPurpose::Launch { cwd, .. } => cwd.clone(),
+            OptPurpose::Entry { repo, cwd, .. } => paths::expand(cwd.as_deref().unwrap_or(repo)),
+            OptPurpose::Chat { cwd, .. } => cwd.clone(),
+        }
+    }
+}
+
+fn spawn_model_catalog(
+    harness: Harness,
+    cwd: &Path,
+) -> Option<Receiver<crate::model_catalog::ModelCatalogResult>> {
+    (harness != Harness::Claude).then(|| crate::model_catalog::spawn(harness, cwd))
 }
 
 /// Rellena con los predeterminados lo que `o` deja en blanco (modelo y permisos).
@@ -378,6 +412,7 @@ impl OptionsModal {
                 },
                 None,
             ),
+            OptPurpose::Chat { .. } => (Mode::New, None),
         };
         let (args, _) = self.harness.args(&mode, &opts, file);
         let mut out = String::from(self.harness.info().program);
@@ -405,6 +440,8 @@ pub struct Planned {
     pub cwd: PathBuf,
     pub label: String,
     pub title: String,
+    /// Principal explícito cuando la entrada pertenece a un set.
+    pub lead: bool,
     pub harness: Harness,
     /// Archivo de la sesión que se reanuda o bifurca (ver `Harness::args`).
     pub file: Option<PathBuf>,
@@ -499,6 +536,40 @@ pub struct BranchPickerModal {
     pub list: ListState,
 }
 
+pub struct ProposalQueueModal {
+    pub proposals: Vec<crate::coordination::ProposalPreview>,
+    pub selected: usize,
+    /// Some: restringida al set de la conversación que abrió la cola.
+    pub identity: Option<crate::coordination::Identity>,
+}
+
+pub struct TaskBoardModal {
+    pub tasks: Vec<crate::coordination::ChatCoordinationTask>,
+    pub selected: usize,
+    pub identity: crate::coordination::Identity,
+    pub instructions: String,
+    pub members: Vec<crate::coordination::ChatCoordinationMember>,
+    pub assigning: bool,
+    pub member_selected: usize,
+}
+
+pub struct LanguageModal {
+    pub locale: TextInput,
+    pub enforce: bool,
+    pub auto_translate: bool,
+    pub selected: usize,
+}
+
+pub struct OutputLogModal {
+    pub session: String,
+    pub log_id: String,
+    pub content: String,
+    pub cursor: u64,
+    pub total: u64,
+    pub scroll: u16,
+    pub error: Option<String>,
+}
+
 pub enum Modal {
     Options(OptionsModal),
     Guard(GuardModal),
@@ -509,6 +580,18 @@ pub enum Modal {
     /// «Continuar en…» (tecla `c`).
     Handoff(HandoffModal),
     BranchPicker(BranchPickerModal),
+    Proposals(ProposalQueueModal),
+    TaskBoard(TaskBoardModal),
+    Language(LanguageModal),
+    OutputLog(OutputLogModal),
+}
+
+fn tail_chars(text: &str, limit: usize) -> String {
+    let start = text
+        .char_indices()
+        .nth(text.chars().count().saturating_sub(limit))
+        .map_or(text.len(), |(index, _)| index);
+    text[start..].to_string()
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -555,6 +638,8 @@ pub struct App {
     /// Límites de uso de cada agente (fila de la cabecera y panel `u`); el
     /// que aún no ha llegado se está consultando.
     pub limits: std::collections::BTreeMap<Harness, crate::data::limits::AgentState>,
+    /// Último nivel notificado para evitar repetir el mismo aviso en cada lectura.
+    continuity_stages: BTreeMap<Harness, crate::continuity::Stage>,
     /// Correos leídos de metadatos locales; nunca tokens ni credenciales.
     pub account_emails: std::collections::BTreeMap<Harness, String>,
     /// Estimaciones de contexto del editor de sets (caducan en pocos segundos).
@@ -577,6 +662,8 @@ pub struct App {
     pub quit: bool,
     pub run_here: Option<LaunchItem>,
     pub worker: Option<Sender<WorkerCmd>>,
+    /// Set que espera el resultado de un reescaneo antes de resolver sus ids.
+    pub(crate) pending_set_refresh: Option<usize>,
     pub started: Instant,
     last_click: Option<(Instant, ListId, usize)>,
     /// Estado del bypass global de permisos (`~/.claude/settings.json`).
@@ -591,6 +678,9 @@ pub struct App {
     pub dry_run: Option<Vec<(Vec<LaunchItem>, Placement, bool)>>,
     /// Traspasos en curso («Continuar en…»).
     pub handoff: HandoffState,
+    /// Conversaciones abiertas en el chat central; sus turnos sobreviven al
+    /// cambio de pantalla mientras la TUI siga abierta.
+    pub chat: crate::chat::Hub,
     /// Prompts del usuario de cada sesión: el filtro `/` busca también en ellos
     /// (lo manda el hilo de `data::prompt_index`).
     pub prompts: Arc<PromptIndex>,
@@ -632,6 +722,7 @@ impl App {
             live: Arc::new(HashMap::new()),
             aliases: Arc::new(Aliases::new()),
             limits: Default::default(),
+            continuity_stages: BTreeMap::new(),
             account_emails,
             context_estimates: HashMap::new(),
             graph_cache: None,
@@ -656,6 +747,7 @@ impl App {
             quit: false,
             run_here: None,
             worker,
+            pending_set_refresh: None,
             started: Instant::now(),
             last_click: None,
             bypass: claude_settings::status().map_err(|e| format!("{e:#}")),
@@ -665,6 +757,7 @@ impl App {
             demo_epoch: 0,
             dry_run: None,
             handoff: HandoffState::default(),
+            chat: crate::chat::Hub::default(),
             prompts: Arc::new(PromptIndex::default()),
             prompt_memo: Default::default(),
             cfg,
@@ -765,6 +858,41 @@ impl App {
         util::now_ms()
     }
 
+    pub(crate) fn pending_batch_count(&self) -> usize {
+        self.batches.len()
+    }
+
+    pub(crate) fn update_continuity(&mut self, harness: Harness) {
+        let Some(state) = self.limits.get(&harness) else {
+            return;
+        };
+        let evaluation =
+            crate::continuity::evaluate(self.cfg.continuity.policy(harness), state, self.now_ms());
+        let previous = self.continuity_stages.insert(harness, evaluation.stage);
+        if previous == Some(evaluation.stage) {
+            return;
+        }
+        let (kind, text) = match evaluation.stage {
+            crate::continuity::Stage::Warn => (
+                ToastKind::Warn,
+                format!("{} se acerca al límite de cuota", harness.label()),
+            ),
+            crate::continuity::Stage::Prepare => (
+                ToastKind::Warn,
+                format!("{} alcanzó el umbral de preparación", harness.label()),
+            ),
+            crate::continuity::Stage::Handoff => (
+                ToastKind::Warn,
+                format!(
+                    "{} alcanzó el umbral de derivación configurado",
+                    harness.label()
+                ),
+            ),
+            _ => return,
+        };
+        self.toast(kind, text);
+    }
+
     pub fn screen_name(&self) -> Vec<String> {
         let mut v = vec!["Inicio".to_string()];
         for s in &self.stack {
@@ -786,6 +914,7 @@ impl App {
                 }
                 Screen::SetEditor { set, .. } => v.push(format!("Set: {}", self.set_name(*set))),
                 Screen::Map { .. } => v.push("Mapa de sesiones".into()),
+                Screen::Chat { .. } => v.push("Chat central".into()),
             }
         }
         v
@@ -1265,7 +1394,7 @@ impl App {
                         .collect();
                     list.sync(&keys);
                 }
-                Screen::SetEditor { .. } | Screen::Map { .. } => {}
+                Screen::SetEditor { .. } | Screen::Map { .. } | Screen::Chat { .. } => {}
             }
         }
         self.stack = stack;
@@ -1305,7 +1434,135 @@ impl App {
         self.push(Screen::Map {
             sel: None,
             window: 1,
+            set: None,
         });
+    }
+
+    fn open_proposals(&mut self) {
+        match crate::coordination::pending_proposal_previews() {
+            Ok(proposals) => self.open_modal(Modal::Proposals(ProposalQueueModal {
+                proposals,
+                selected: 0,
+                identity: None,
+            })),
+            Err(error) => self.toast(
+                ToastKind::Error,
+                format!("No se pudieron cargar las propuestas: {error:#}"),
+            ),
+        }
+    }
+
+    fn open_chat_proposals(&mut self) {
+        let Some(identity) = self
+            .chat
+            .selected()
+            .and_then(|chat| chat.coordination_identity().cloned())
+        else {
+            self.toast(
+                ToastKind::Info,
+                "Selecciona una conversación vinculada a un set para ver sus propuestas",
+            );
+            return;
+        };
+        match crate::coordination::chat_pending_proposal_previews(&identity) {
+            Ok(proposals) => self.open_modal(Modal::Proposals(ProposalQueueModal {
+                proposals,
+                selected: 0,
+                identity: Some(identity),
+            })),
+            Err(error) => self.toast(
+                ToastKind::Error,
+                format!("No se pudieron cargar las propuestas del set: {error:#}"),
+            ),
+        }
+    }
+
+    fn open_language(&mut self) {
+        self.open_modal(Modal::Language(LanguageModal {
+            locale: TextInput::new(&self.cfg.language.response_locale),
+            enforce: self.cfg.language.enforce,
+            auto_translate: self.cfg.language.auto_translate,
+            selected: 0,
+        }));
+    }
+
+    fn open_selected_set_map(&mut self) {
+        let Some(index) = self.selected_set() else {
+            self.toast(
+                ToastKind::Info,
+                "Selecciona un set para ver su mapa de sesiones",
+            );
+            return;
+        };
+        let Some(set) = self.cfg.sets.get(index) else {
+            return;
+        };
+        self.push(Screen::Map {
+            sel: None,
+            window: 1,
+            set: Some(set.name.clone()),
+        });
+    }
+
+    /// Mapa global filtrado a las sesiones que claunch registró bajo este set.
+    pub fn graph_for_set(&mut self, window: usize, set: Option<&str>) -> Arc<Graph> {
+        let Some(set) = set else {
+            return self.graph(window);
+        };
+        let live: HashMap<String, LiveSession> = self
+            .live
+            .iter()
+            .filter(|(_, session)| session.set_name.as_deref() == Some(set))
+            .map(|(id, session)| (id.clone(), session.clone()))
+            .collect();
+        let member_ids: std::collections::HashSet<&str> = live.keys().map(String::as_str).collect();
+        // El constructor también analiza los historiales del catálogo para
+        // resolver nombres y enlaces. Si recibe el catálogo entero, puede
+        // asociar una conversación ajena al set con un nodo que sí pertenece.
+        // Conservamos solo las sesiones miembro y sus índices locales.
+        let sessions: Vec<_> = self
+            .catalog
+            .sessions
+            .iter()
+            .filter(|session| member_ids.contains(session.meta.id.as_str()))
+            .cloned()
+            .collect();
+        let by_id = sessions
+            .iter()
+            .enumerate()
+            .map(|(index, session)| (session.meta.id.clone(), index))
+            .collect();
+        let repo_keys: std::collections::HashSet<&str> = sessions
+            .iter()
+            .map(|session| session.repo_key.as_str())
+            .collect();
+        let repos: Vec<_> = self
+            .catalog
+            .repos
+            .iter()
+            .filter(|repo| repo_keys.contains(repo.key.as_str()))
+            .cloned()
+            .collect();
+        let repo_by_key = repos
+            .iter()
+            .enumerate()
+            .map(|(index, repo)| (repo.key.clone(), index))
+            .collect();
+        let catalog = Catalog {
+            sessions,
+            by_id,
+            repos,
+            repo_by_key,
+        };
+        let ms = MAP_WINDOWS[window.min(MAP_WINDOWS.len() - 1)].0;
+        Arc::new(graph::build(
+            &catalog,
+            &live,
+            &self.aliases,
+            self.now_ms(),
+            ms,
+            MAP_MAX_NODES,
+        ))
     }
 
     pub fn home_list(&mut self, p: Panel) -> &mut ListState {
@@ -1318,7 +1575,44 @@ impl App {
 
     // ------------------------------------------------------------ eventos
 
+    fn poll_model_catalog(&mut self) {
+        let Some(modal) = self.modal.take() else {
+            return;
+        };
+        let Modal::Options(mut options) = modal else {
+            self.modal = Some(modal);
+            return;
+        };
+        let mut completed = false;
+        if let Some(rx) = options.model_catalog_rx.as_ref() {
+            match rx.try_recv() {
+                Ok(Ok(choices)) => {
+                    if let Some(field) = options
+                        .fields
+                        .iter_mut()
+                        .find(|field| field.id == FieldId::Model)
+                    {
+                        merge_model_catalog(field, choices);
+                    }
+                    completed = true;
+                    self.needs_tick = true;
+                }
+                Ok(Err(_error)) => {
+                    completed = true;
+                }
+                Err(TryRecvError::Disconnected) => completed = true,
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+        if completed {
+            options.model_catalog_rx = None;
+            self.needs_tick = true;
+        }
+        self.modal = Some(Modal::Options(options));
+    }
+
     pub fn tick(&mut self) {
+        self.poll_model_catalog();
         let now = Instant::now();
         self.toasts.retain(|t| now.duration_since(t.born) < t.ttl);
         if now.duration_since(self.last_poll) >= Duration::from_millis(250)
@@ -1328,6 +1622,12 @@ impl App {
             self.poll_batches();
         }
         self.poll_handoff();
+        self.poll_auto_continuity();
+        let mut chat_changed = self.chat.poll();
+        chat_changed |= self.chat.translate_completed(&self.cfg.language);
+        if chat_changed {
+            self.needs_tick = true;
+        }
         // Demo: renueva los datos para que los mensajes «en vivo» sigan frescos.
         if self.demo {
             let epoch = self.started.elapsed().as_secs() / 30;
@@ -1476,8 +1776,15 @@ impl App {
     pub fn on_key(&mut self, key: KeyEvent) {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         if ctrl && key.code == KeyCode::Char('c') {
-            if self.modal.take().is_none() {
-                self.quit = true;
+            let had_modal = self.modal.take().is_some();
+            if !had_modal {
+                if matches!(self.stack.last(), Some(Screen::Chat { .. })) {
+                    if let Some(chat) = self.chat.selected_mut() {
+                        chat.request_interrupt();
+                    }
+                } else {
+                    self.quit = true;
+                }
             }
             return;
         }
@@ -1548,7 +1855,27 @@ impl App {
             KeyCode::Enter => self.activate_home(false),
             KeyCode::Char('o') => self.activate_home(true),
             KeyCode::Char('n') => self.new_set(),
-            KeyCode::Char('m') => self.open_map(),
+            // `m` siempre respeta el set seleccionado, aunque el foco esté en
+            // otro panel. El mapa global queda como acción explícita (`M`).
+            KeyCode::Char('m') => self.open_selected_set_map(),
+            KeyCode::Char('M') => self.open_map(),
+            KeyCode::Char('P') => self.open_proposals(),
+            KeyCode::Char('L') => self.open_language(),
+            KeyCode::Char('i') => match focus {
+                Panel::Recents => {
+                    if let Some(&i) = self.recent_rows(&filter).get(self.home.recents.idx) {
+                        self.open_chat_session(i, false);
+                    }
+                }
+                Panel::Repos => {
+                    if let Some(&i) = self.repo_rows(&filter).get(self.home.repos.idx) {
+                        let key = self.catalog.repos[i].key.clone();
+                        self.open_repo(key.clone(), None);
+                        self.open_chat_new(key, false);
+                    }
+                }
+                Panel::Sets => self.push(Screen::Chat { row: 0 }),
+            },
             KeyCode::Char('B') => self.ask_bypass(),
             KeyCode::Char('u') if !key.modifiers.contains(KeyModifiers::CONTROL) => {
                 self.open_limits_panel()
@@ -1690,6 +2017,7 @@ impl App {
             Screen::PickRepo { .. } => self.pick_key(&mut screen, key),
             Screen::SetEditor { .. } => self.editor_key(&mut screen, key),
             Screen::Map { .. } => self.map_key(&mut screen, key),
+            Screen::Chat { .. } => self.chat_key(&mut screen, key),
         };
         if keep {
             self.stack.insert(base.min(self.stack.len()), screen);
@@ -1735,6 +2063,13 @@ impl App {
                     self.open_handoff(i);
                 }
             }
+            KeyCode::Char('i') if pick.is_none() => {
+                if let Some(SessRow::Session(i)) = rows.get(list.idx).copied() {
+                    self.open_chat_session(i, false);
+                } else if matches!(rows.get(list.idx), Some(SessRow::New)) {
+                    self.open_chat_new(repo_key.clone(), false);
+                }
+            }
             KeyCode::Up | KeyCode::Char('k') => list.step(-1, &keys),
             KeyCode::Down | KeyCode::Char('j') => list.step(1, &keys),
             KeyCode::PageUp => list.step(-8, &keys),
@@ -1772,11 +2107,437 @@ impl App {
         true
     }
 
-    fn map_key(&mut self, screen: &mut Screen, key: KeyEvent) -> bool {
-        let Screen::Map { sel, window } = screen else {
+    fn open_chat_session(&mut self, index: usize, from_chat: bool) {
+        let Some(session) = self.catalog.sessions.get(index) else {
+            return;
+        };
+        let harness = session.meta.harness;
+        if !matches!(
+            harness,
+            Harness::Codex | Harness::Claude | Harness::Opencode
+        ) {
+            self.toast(
+                ToastKind::Info,
+                format!("{} aún requiere apertura externa", harness.label()),
+            );
+            return;
+        }
+        let Some(command) = self
+            .env
+            .as_ref()
+            .ok()
+            .and_then(|e| e.commands.get(&harness))
+            .cloned()
+        else {
+            self.toast(
+                ToastKind::Error,
+                format!("No se encontró el ejecutable de {}", harness.label()),
+            );
+            return;
+        };
+        let cwd = session.launch_cwd.clone();
+        let thread_id = session.meta.id.clone();
+        let coordination =
+            match self.chat_coordination_identity(harness, &cwd, &[thread_id.as_str()]) {
+                Ok(identity) => identity,
+                Err(error) => {
+                    self.toast(ToastKind::Warn, format!("No se abrió el chat: {error:#}"));
+                    return;
+                }
+            };
+        let id = format!("{}:{}", harness.id(), session.meta.id);
+        let set = session.process_set_name.as_deref();
+        let branch = session.meta.git_branch.as_deref().unwrap_or("sin rama");
+        let title = if let Some(set) = set {
+            format!(
+                "{set} / {} · {} · {branch}",
+                session.repo_key,
+                session.meta.title()
+            )
+        } else {
+            format!("{} · {} · {branch}", session.meta.title(), session.repo_key)
+        };
+        match harness {
+            Harness::Codex => self.chat.add_codex(
+                id,
+                title,
+                cwd,
+                Some(thread_id),
+                session.meta.model.clone(),
+                command,
+                coordination,
+                self.cfg.language.instruction(),
+            ),
+            Harness::Claude => self.chat.add_claude(
+                id,
+                title,
+                cwd,
+                Some(thread_id),
+                Some(session.meta.file.clone()),
+                session.meta.model.clone(),
+                command,
+                coordination,
+                self.cfg.language.instruction(),
+            ),
+            Harness::Opencode => self.chat.add_opencode(
+                id,
+                title,
+                cwd,
+                Some(thread_id),
+                session.meta.model.clone(),
+                command,
+                coordination,
+                self.cfg.language.instruction(),
+            ),
+            _ => unreachable!("se filtraron arneses externos"),
+        }
+        if !from_chat {
+            self.push(Screen::Chat { row: 0 });
+        }
+    }
+
+    fn open_chat_new(&mut self, repo_key: String, from_chat: bool) {
+        self.open_chat_new_for(Harness::Codex, repo_key, from_chat);
+    }
+
+    fn open_chat_new_for(&mut self, harness: Harness, repo_key: String, from_chat: bool) {
+        let Some(repo) = self.catalog.repo(&repo_key) else {
+            return;
+        };
+        if !matches!(
+            harness,
+            Harness::Codex | Harness::Claude | Harness::Opencode
+        ) {
+            self.toast(
+                ToastKind::Info,
+                format!("{} aún requiere apertura externa", harness.label()),
+            );
+            return;
+        }
+        let cwd = repo.root.clone();
+        let label = repo.name.clone();
+        let mut fields = Vec::new();
+        if let Some(mut field) = model_field(
+            harness,
+            "",
+            self.cfg.harness_defaults(harness).model.as_deref(),
+        ) {
+            self.add_model_history(harness, std::slice::from_mut(&mut field));
+            fields.push(field);
+        }
+        let modal = OptionsModal {
+            heading: format!("Nuevo chat · {}", harness.label()),
+            sub: paths::display(&cwd),
+            purpose: OptPurpose::Chat {
+                cwd: cwd.clone(),
+                label: label.clone(),
+                from_chat,
+            },
+            fields,
+            focus: 0,
+            harness,
+            defaults: None,
+            model_catalog_rx: spawn_model_catalog(harness, &cwd),
+        };
+        self.open_modal(Modal::Options(modal));
+    }
+
+    fn chat_coordination_identity(
+        &self,
+        harness: Harness,
+        cwd: &Path,
+        session_ids: &[&str],
+    ) -> anyhow::Result<Option<crate::coordination::Identity>> {
+        let mut identities = Vec::new();
+        for session_id in session_ids {
+            if let Some(identity) =
+                crate::coordination::Store::identity_for_session(harness, session_id)?
+                && !identities.contains(&identity)
+            {
+                identities.push(identity);
+            }
+        }
+        if identities.len() == 1 {
+            return Ok(identities.pop());
+        }
+        crate::coordination::Store::identity_for_active_repo(harness, cwd)
+    }
+
+    fn chat_key(&mut self, screen: &mut Screen, key: KeyEvent) -> bool {
+        let Screen::Chat { row } = screen else {
             return true;
         };
-        let g = self.graph(*window);
+        let session_rows = self
+            .catalog
+            .sessions
+            .iter()
+            .enumerate()
+            .filter(|(_, session)| {
+                !self
+                    .chat
+                    .conversations
+                    .iter()
+                    .any(|chat| chat.thread_id.as_deref() == Some(session.meta.id.as_str()))
+            })
+            .map(|(i, _)| i)
+            .take(300)
+            .collect::<Vec<_>>();
+        let chat_count = self.chat.conversations.len();
+        let rows = chat_count + session_rows.len();
+        match key.code {
+            KeyCode::Esc => return false,
+            KeyCode::Char('q') => self.quit = true,
+            KeyCode::Up if !self.chat.compose.is_empty() => {
+                self.chat.scroll = self.chat.scroll.saturating_add(1)
+            }
+            KeyCode::Up => *row = row.saturating_sub(1),
+            KeyCode::Down if !self.chat.compose.is_empty() => {
+                self.chat.scroll = self.chat.scroll.saturating_sub(1)
+            }
+            KeyCode::Down => *row = (*row + 1).min(rows.saturating_sub(1)),
+            KeyCode::PageUp => self.chat.scroll = self.chat.scroll.saturating_add(12),
+            KeyCode::PageDown => self.chat.scroll = self.chat.scroll.saturating_sub(12),
+            KeyCode::Enter
+                if key.modifiers.contains(KeyModifiers::CONTROL)
+                    || key.modifiers.contains(KeyModifiers::SHIFT) =>
+            {
+                self.chat.compose.push('\n')
+            }
+            KeyCode::Enter => {
+                if self.chat.compose.is_empty() {
+                    if *row < chat_count {
+                        self.chat.select(self.chat.conversations[*row].id.clone());
+                    } else if let Some(index) = session_rows.get(*row - chat_count).copied() {
+                        self.open_chat_session(index, true);
+                        *row = self
+                            .chat
+                            .selected
+                            .as_deref()
+                            .and_then(|selected| {
+                                self.chat
+                                    .conversations
+                                    .iter()
+                                    .position(|c| c.id == selected)
+                            })
+                            .unwrap_or(0);
+                    }
+                } else {
+                    self.chat.send();
+                }
+            }
+            KeyCode::Backspace => {
+                self.chat.compose.pop();
+            }
+            KeyCode::Char('n') if self.chat.compose.is_empty() => {
+                if *row < chat_count {
+                    let conversation = &self.chat.conversations[*row];
+                    let cwd = conversation.cwd.clone();
+                    let harness = conversation.harness;
+                    if let Some(repo) = self.catalog.repos.iter().find(|repo| repo.root == cwd) {
+                        self.open_chat_new_for(harness, repo.key.clone(), true);
+                        *row = self.chat.conversations.len().saturating_sub(1);
+                    }
+                } else if let Some(session) = session_rows
+                    .get(*row - chat_count)
+                    .and_then(|i| self.catalog.sessions.get(*i))
+                {
+                    self.open_chat_new_for(session.meta.harness, session.repo_key.clone(), true);
+                    *row = self.chat.conversations.len().saturating_sub(1);
+                } else if let Some(repo) = self.catalog.repos.first() {
+                    self.open_chat_new(repo.key.clone(), true);
+                    *row = self.chat.conversations.len().saturating_sub(1);
+                }
+            }
+            KeyCode::Char('i') if self.chat.compose.is_empty() => {
+                if *row < chat_count {
+                    self.chat.select(self.chat.conversations[*row].id.clone());
+                } else if let Some(index) = session_rows.get(*row - chat_count).copied() {
+                    self.open_chat_session(index, true);
+                    *row = self
+                        .chat
+                        .selected
+                        .as_deref()
+                        .and_then(|selected| {
+                            self.chat
+                                .conversations
+                                .iter()
+                                .position(|c| c.id == selected)
+                        })
+                        .unwrap_or(0);
+                }
+            }
+            KeyCode::Char('o') if self.chat.compose.is_empty() && *row >= chat_count => {
+                if let Some(index) = session_rows.get(*row - chat_count).copied() {
+                    self.launch_session(index);
+                }
+            }
+            KeyCode::Char('t') if self.chat.compose.is_empty() => {
+                let task_board = self.chat.selected().map(|chat| {
+                    (
+                        chat.coordination_tasks_loaded,
+                        chat.coordination_tasks.clone(),
+                        chat.coordination_identity().cloned(),
+                    )
+                });
+                if let Some((true, tasks, Some(identity))) = task_board.clone() {
+                    let instructions = if let Some(task) = tasks.first() {
+                        crate::coordination::Store::chat_task_details(&identity, &task.task_id)
+                    } else {
+                        Ok(None)
+                    };
+                    let members = crate::coordination::Store::chat_task_members(&identity);
+                    match (instructions, members) {
+                        (Ok(instructions), Ok(members)) => {
+                            let member_selected = tasks
+                                .first()
+                                .and_then(|task| {
+                                    members.iter().position(|m| m.member_id == task.assignee_id)
+                                })
+                                .unwrap_or(0);
+                            self.open_modal(Modal::TaskBoard(TaskBoardModal {
+                                tasks,
+                                selected: 0,
+                                identity,
+                                instructions: instructions.unwrap_or_default(),
+                                members,
+                                assigning: false,
+                                member_selected,
+                            }));
+                        }
+                        (Err(error), _) => self.toast(
+                            ToastKind::Error,
+                            format!("No se pudo abrir la tarea: {error:#}"),
+                        ),
+                        (_, Err(error)) => self.toast(
+                            ToastKind::Error,
+                            format!("No se pudieron cargar los miembros del set: {error:#}"),
+                        ),
+                    }
+                } else if task_board.is_some_and(|(_, _, identity)| identity.is_none()) {
+                    self.toast(
+                        ToastKind::Info,
+                        "Esta conversación no pertenece a un set activo",
+                    );
+                } else {
+                    self.toast(ToastKind::Info, "Cargando tareas del set…");
+                }
+            }
+            KeyCode::Char('P') if self.chat.compose.is_empty() => {
+                self.open_chat_proposals();
+            }
+            KeyCode::Char('l') if self.chat.compose.is_empty() => {
+                self.open_chat_output_log();
+            }
+            KeyCode::Char('v') if self.chat.compose.is_empty() => {
+                if let Some(chat) = self.chat.selected_mut() {
+                    chat.show_translation = !chat.show_translation;
+                }
+            }
+            KeyCode::Char('a')
+                if self.chat.compose.is_empty()
+                    && self
+                        .chat
+                        .selected()
+                        .is_some_and(|c| c.pending_approval.is_some()) =>
+            {
+                if let Some(chat) = self.chat.selected_mut() {
+                    chat.approve(true);
+                }
+            }
+            KeyCode::Char('d')
+                if self.chat.compose.is_empty()
+                    && self
+                        .chat
+                        .selected()
+                        .is_some_and(|c| c.pending_approval.is_some()) =>
+            {
+                if let Some(chat) = self.chat.selected_mut() {
+                    chat.approve(false);
+                }
+            }
+            KeyCode::Char('x') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                if let Some(chat) = self.chat.selected_mut() {
+                    chat.request_interrupt();
+                }
+            }
+            KeyCode::Char(c) => self.chat.compose.push(c),
+            _ => {}
+        }
+        true
+    }
+
+    fn open_chat_output_log(&mut self) {
+        let Some(session_id) = self.chat.selected().and_then(|chat| chat.thread_id.clone()) else {
+            self.toast(
+                ToastKind::Info,
+                "Esta conversación no tiene una terminal registrada",
+            );
+            return;
+        };
+        let Some(session) = self.catalog.session(&session_id) else {
+            self.toast(
+                ToastKind::Info,
+                "La sesión aún no tiene un log de terminal registrado",
+            );
+            return;
+        };
+        let Some(log_id) = session
+            .process_events
+            .iter()
+            .rev()
+            .find_map(|event| event.output_log_id.clone())
+        else {
+            self.toast(
+                ToastKind::Info,
+                "No hay salida capturada para esta sesión; abre la terminal desde claunch",
+            );
+            return;
+        };
+        let result = (|| {
+            let (_, _, _, total) = crate::runtime::pty::read_log(&log_id, 0, 1)?;
+            let offset = total.saturating_sub(8 * 1024);
+            let (content, cursor, _, total) =
+                crate::runtime::pty::read_log(&log_id, offset, 8 * 1024)?;
+            anyhow::Ok((content, cursor, total))
+        })();
+        match result {
+            Ok((content, cursor, total)) => self.open_modal(Modal::OutputLog(OutputLogModal {
+                session: session.meta.title().to_string(),
+                log_id,
+                content,
+                cursor,
+                total,
+                scroll: 0,
+                error: None,
+            })),
+            Err(error) => self.toast(
+                ToastKind::Error,
+                format!("No se pudo leer la salida de terminal: {error:#}"),
+            ),
+        }
+    }
+
+    fn refresh_output_log(&mut self, modal: &mut OutputLogModal) {
+        match crate::runtime::pty::read_log(&modal.log_id, modal.cursor, 8 * 1024) {
+            Ok((more, cursor, _, total)) => {
+                modal.content.push_str(&more);
+                modal.content = tail_chars(&modal.content, 8 * 1024);
+                modal.cursor = cursor;
+                modal.total = total;
+                modal.error = None;
+            }
+            Err(error) => modal.error = Some(format!("{error:#}")),
+        }
+    }
+
+    fn map_key(&mut self, screen: &mut Screen, key: KeyEvent) -> bool {
+        let Screen::Map { sel, window, set } = screen else {
+            return true;
+        };
+        // Mantén las acciones del mapa dentro del mismo ámbito que el dibujo.
+        // Usar el grafo global aquí hacía que las flechas/Enter buscaran índices
+        // distintos de los nodos filtrados que ve el usuario en un mapa de set.
+        let g = self.graph_for_set(*window, set.as_deref());
         let n = g.nodes.len();
         let cur = sel.as_deref().and_then(|k| g.index_of(k));
         let mut step = |d: isize| {
@@ -1806,6 +2567,10 @@ impl App {
             KeyCode::Char('t') => {
                 *window = (*window + 1) % MAP_WINDOWS.len();
                 self.graph_cache = None;
+            }
+            KeyCode::Char('g') if set.is_some() => {
+                *set = None;
+                *sel = None;
             }
             KeyCode::Char('u') if !key.modifiers.contains(KeyModifiers::CONTROL) => {
                 self.open_limits_panel()
@@ -1936,6 +2701,26 @@ impl App {
             KeyCode::Char('b') => {
                 if let EdRow::Entry(i) = current {
                     self.open_branch_picker(set, i);
+                }
+            }
+            KeyCode::Char('p') => {
+                if let EdRow::Entry(i) = current {
+                    let was_lead = self.cfg.sets[set].entries[i].lead;
+                    for (index, entry) in self.cfg.sets[set].entries.iter_mut().enumerate() {
+                        entry.lead = !was_lead && index == i;
+                    }
+                    if !self.save_config() {
+                        return true;
+                    }
+                    let title = entry_label(&self.cfg.sets[set].entries[i], &self.catalog);
+                    self.toast(
+                        ToastKind::Success,
+                        if was_lead {
+                            format!("Principal explícito quitado de «{title}»")
+                        } else {
+                            format!("«{title}» será el principal del set")
+                        },
+                    );
                 }
             }
             KeyCode::Left | KeyCode::Right | KeyCode::Char(' ') | KeyCode::Enter
@@ -2129,12 +2914,14 @@ impl App {
         {
             fields.push(f);
         }
-        fields.extend(harness_fields(
+        let mut dependent = harness_fields(
             harness,
             session != SessionRef::New,
             &shown,
             defaults.as_ref(),
-        ));
+        );
+        self.add_model_history(harness, &mut dependent);
+        fields.extend(dependent);
         fields.push(color_field(
             &existing
                 .and_then(|e| e.tab_color.clone())
@@ -2149,6 +2936,7 @@ impl App {
                 .map(|s| s.meta.title().to_string())
                 .unwrap_or_else(|| id.clone()),
         };
+        let model_cwd = PathBuf::from(cwd.as_deref().unwrap_or(&repo));
         OptionsModal {
             heading: format!(
                 "{} · {}",
@@ -2171,6 +2959,7 @@ impl App {
             focus: 0,
             harness,
             defaults,
+            model_catalog_rx: spawn_model_catalog(harness, &model_cwd),
         }
     }
 
@@ -2189,9 +2978,48 @@ impl App {
         (all.len() > 1).then(|| Field::cycle(FieldId::Harness, "Agente", opts, current.id()))
     }
 
+    /// Ofrece modelos observados recientemente en conversaciones del mismo
+    /// arnés. Esto mantiene las opciones cercanas a los proveedores/cuentas
+    /// configurados localmente y evita depender de catálogos genéricos caducos.
+    fn add_model_history(&self, harness: Harness, fields: &mut [Field]) {
+        let Some(field) = fields.iter_mut().find(|field| field.id == FieldId::Model) else {
+            return;
+        };
+        let FieldKind::Cycle { opts, .. } = &mut field.kind else {
+            return;
+        };
+        let mut models = self
+            .catalog
+            .sessions
+            .iter()
+            .filter(|session| session.meta.harness == harness)
+            .filter_map(|session| {
+                session
+                    .meta
+                    .model
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|model| !model.is_empty())
+                    .map(|model| (session.meta.mtime_ms, model.to_string()))
+            })
+            .collect::<Vec<_>>();
+        models.sort_by_key(|(mtime, _)| std::cmp::Reverse(*mtime));
+        let mut known = std::collections::HashSet::new();
+        let mut at = 1.min(opts.len());
+        for (_, model) in models {
+            if known.insert(model.clone()) && !opts.iter().any(|(value, _)| value == &model) {
+                opts.insert(at, (model.clone(), model));
+                at += 1;
+                if at >= 32 {
+                    break;
+                }
+            }
+        }
+    }
+
     /// Cambia el harness del modal: rehace los campos que dependen de él y
     /// conserva el resto (destino, shell, título, nombre…).
-    fn set_modal_harness(&self, m: &mut OptionsModal, h: Harness) {
+    fn set_modal_harness(&mut self, m: &mut OptionsModal, h: Harness) {
         let old_color = self.tab_color(m.harness);
         m.harness = h;
         let existing = match &mut m.purpose {
@@ -2202,6 +3030,7 @@ impl App {
                 *own = LaunchOptions::default();
                 *session != SessionRef::New
             }
+            OptPurpose::Chat { .. } => false,
         };
         let old: Vec<Field> = std::mem::take(&mut m.fields);
         let typed: HashMap<FieldId, String> = old
@@ -2215,6 +3044,8 @@ impl App {
         }
         let start = m.defaults.clone().unwrap_or_default();
         let mut fresh = harness_fields(h, existing, &start, m.defaults.as_ref());
+        self.add_model_history(h, &mut fresh);
+        m.model_catalog_rx = spawn_model_catalog(h, &m.model_cwd());
         for f in &mut fresh {
             if let (Some(v), FieldKind::Text { input, .. }) = (typed.get(&f.id), &mut f.kind) {
                 *input = TextInput::new(v);
@@ -2294,12 +3125,14 @@ impl App {
         // Una sesión nueva empieza con los predeterminados del agente; al
         // reanudar, en blanco: la sesión sigue con lo suyo.
         let defaults = (!existing).then(|| self.cfg.harness_defaults(harness));
-        f.extend(harness_fields(
+        let mut dependent = harness_fields(
             harness,
             existing,
             &defaults.clone().unwrap_or_default(),
             defaults.as_ref(),
-        ));
+        );
+        self.add_model_history(harness, &mut dependent);
+        f.extend(dependent);
         f
     }
 
@@ -2325,6 +3158,7 @@ impl App {
             focus: 0,
             harness,
             defaults: None,
+            model_catalog_rx: spawn_model_catalog(harness, &s.launch_cwd),
         };
         self.open_modal(Modal::Options(modal));
     }
@@ -2348,6 +3182,7 @@ impl App {
             focus: 0,
             harness,
             defaults: Some(self.cfg.harness_defaults(harness)),
+            model_catalog_rx: spawn_model_catalog(harness, &r.root),
         };
         self.open_modal(Modal::Options(modal));
     }
@@ -2363,7 +3198,290 @@ impl App {
             Modal::Usage(m) => self.limits_panel_key(m, key),
             Modal::Handoff(m) => self.handoff_key(m, key),
             Modal::BranchPicker(m) => self.branch_picker_key(m, key),
+            Modal::Proposals(m) => self.proposals_key(m, key),
+            Modal::TaskBoard(m) => self.task_board_key(m, key),
+            Modal::Language(m) => self.language_key(m, key),
+            Modal::OutputLog(mut m) => {
+                match key.code {
+                    KeyCode::Esc | KeyCode::Char('l') => return,
+                    KeyCode::Char('r') => self.refresh_output_log(&mut m),
+                    KeyCode::Up | KeyCode::Char('k') => m.scroll = m.scroll.saturating_sub(1),
+                    KeyCode::Down | KeyCode::Char('j') => m.scroll = m.scroll.saturating_add(1),
+                    KeyCode::PageUp => m.scroll = m.scroll.saturating_sub(10),
+                    KeyCode::PageDown => m.scroll = m.scroll.saturating_add(10),
+                    _ => {}
+                }
+                self.modal = Some(Modal::OutputLog(m));
+            }
         }
+    }
+
+    fn task_board_key(&mut self, mut modal: TaskBoardModal, key: KeyEvent) {
+        let previous = modal.selected;
+        if modal.assigning {
+            match key.code {
+                KeyCode::Esc | KeyCode::Char('a') => modal.assigning = false,
+                KeyCode::Up | KeyCode::Char('k') => {
+                    modal.member_selected = modal.member_selected.saturating_sub(1);
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    modal.member_selected =
+                        (modal.member_selected + 1).min(modal.members.len().saturating_sub(1));
+                }
+                KeyCode::Enter => {
+                    if let (Some(task), Some(member)) = (
+                        modal.tasks.get_mut(modal.selected),
+                        modal.members.get(modal.member_selected),
+                    ) {
+                        match crate::coordination::Store::user_assign_chat_task(
+                            &modal.identity,
+                            &task.task_id,
+                            &member.member_id,
+                        ) {
+                            Ok(()) => {
+                                task.assignee_id = member.member_id.clone();
+                                task.assignee = member.name.clone();
+                                self.toast(
+                                    ToastKind::Success,
+                                    format!("Tarea asignada a {}", member.name),
+                                );
+                                modal.assigning = false;
+                            }
+                            Err(error) => self.toast(
+                                ToastKind::Error,
+                                format!("No se pudo reasignar la tarea: {error:#}"),
+                            ),
+                        }
+                    }
+                }
+                _ => {}
+            }
+            self.modal = Some(Modal::TaskBoard(modal));
+            return;
+        }
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('t') => return,
+            KeyCode::Char('a') => {
+                if let Some(task) = modal.tasks.get(modal.selected) {
+                    if task.pending_handoff {
+                        self.toast(
+                            ToastKind::Warn,
+                            "No puedes reasignar mientras el traspaso está pendiente",
+                        );
+                    } else {
+                        modal.member_selected = modal
+                            .members
+                            .iter()
+                            .position(|member| member.member_id == task.assignee_id)
+                            .unwrap_or(0);
+                        modal.assigning = !modal.members.is_empty();
+                    }
+                }
+            }
+            KeyCode::Char('1'..='4') => {
+                let status = match key.code {
+                    KeyCode::Char('1') => "todo",
+                    KeyCode::Char('2') => "in_progress",
+                    KeyCode::Char('3') => "blocked",
+                    KeyCode::Char('4') => "done",
+                    _ => unreachable!(),
+                };
+                if let Some(task) = modal.tasks.get_mut(modal.selected) {
+                    if task.pending_handoff {
+                        self.toast(
+                            ToastKind::Warn,
+                            "No puedes cambiar el estado mientras el traspaso está pendiente",
+                        );
+                    } else {
+                        match crate::coordination::Store::user_update_chat_task(
+                            &modal.identity,
+                            &task.task_id,
+                            status,
+                        ) {
+                            Ok(()) => {
+                                task.status = status.to_string();
+                                self.toast(
+                                    ToastKind::Success,
+                                    format!("Estado actualizado: {}", task.title),
+                                );
+                            }
+                            Err(error) => self.toast(
+                                ToastKind::Error,
+                                format!("No se pudo cambiar el estado: {error:#}"),
+                            ),
+                        }
+                    }
+                }
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                modal.selected = modal.selected.saturating_sub(1);
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                modal.selected = (modal.selected + 1).min(modal.tasks.len().saturating_sub(1));
+            }
+            _ => {}
+        }
+        if modal.selected != previous
+            && let Some(task) = modal.tasks.get(modal.selected)
+        {
+            modal.member_selected = modal
+                .members
+                .iter()
+                .position(|member| member.member_id == task.assignee_id)
+                .unwrap_or(0);
+            modal.instructions.clear();
+            match crate::coordination::Store::chat_task_details(&modal.identity, &task.task_id) {
+                Ok(Some(instructions)) => modal.instructions = instructions,
+                Ok(None) => {}
+                Err(error) => self.toast(
+                    ToastKind::Error,
+                    format!("No se pudo cargar el detalle de la tarea: {error:#}"),
+                ),
+            }
+        }
+        self.modal = Some(Modal::TaskBoard(modal));
+    }
+
+    fn language_key(&mut self, mut modal: LanguageModal, key: KeyEvent) {
+        if key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+        {
+            self.modal = Some(Modal::Language(modal));
+            return;
+        }
+        match key.code {
+            KeyCode::Esc => return,
+            KeyCode::Enter if modal.selected < 3 => {
+                modal.selected = (modal.selected + 1).min(3);
+            }
+            KeyCode::Up | KeyCode::BackTab => modal.selected = modal.selected.saturating_sub(1),
+            KeyCode::Down | KeyCode::Tab => modal.selected = (modal.selected + 1).min(3),
+            KeyCode::Enter if modal.selected == 3 => {
+                let locale = modal.locale.value.trim();
+                if (modal.enforce || modal.auto_translate) && !valid_locale(locale) {
+                    self.toast(
+                        ToastKind::Warn,
+                        "Indica un locale BCP 47 válido, por ejemplo es-VE",
+                    );
+                    self.modal = Some(Modal::Language(modal));
+                    return;
+                }
+                self.cfg.language.response_locale = locale.to_string();
+                self.cfg.language.enforce = modal.enforce;
+                self.cfg.language.auto_translate = modal.auto_translate;
+                self.cfg.language.provider = modal.auto_translate.then(|| "google".into());
+                if self.save_config() {
+                    self.toast(ToastKind::Success, "Preferencia de idioma guardada");
+                }
+                return;
+            }
+            KeyCode::Char(' ') | KeyCode::Left | KeyCode::Right if modal.selected == 1 => {
+                modal.enforce = !modal.enforce
+            }
+            KeyCode::Char(' ') | KeyCode::Left | KeyCode::Right if modal.selected == 2 => {
+                modal.auto_translate = !modal.auto_translate
+            }
+            _ if modal.selected == 0 => {
+                modal.locale.handle(&key);
+            }
+            _ => {}
+        }
+        self.modal = Some(Modal::Language(modal));
+    }
+
+    fn proposals_key(&mut self, mut modal: ProposalQueueModal, key: KeyEvent) {
+        if key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+        {
+            self.modal = Some(Modal::Proposals(modal));
+            return;
+        }
+        match key.code {
+            KeyCode::Esc => return,
+            KeyCode::Up | KeyCode::Char('k') => {
+                modal.selected = modal.selected.saturating_sub(1);
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                modal.selected = (modal.selected + 1).min(modal.proposals.len().saturating_sub(1));
+            }
+            KeyCode::Char('r') => match proposal_previews_for(&modal.identity) {
+                Ok(proposals) => {
+                    modal.proposals = proposals;
+                    modal.selected = modal.selected.min(modal.proposals.len().saturating_sub(1));
+                }
+                Err(error) => self.toast(
+                    ToastKind::Error,
+                    format!("No se pudieron actualizar: {error:#}"),
+                ),
+            },
+            KeyCode::Char('a') | KeyCode::Char('d') => {
+                let Some(proposal) = modal.proposals.get(modal.selected) else {
+                    self.modal = Some(Modal::Proposals(modal));
+                    return;
+                };
+                let id = proposal.id.clone();
+                let decision = if key.code == KeyCode::Char('a') {
+                    "approved"
+                } else {
+                    "rejected"
+                };
+                let decision_label = if decision == "approved" {
+                    "aprobada"
+                } else {
+                    "rechazada"
+                };
+                match crate::coordination::decide_proposal(&id, decision) {
+                    Ok(approved_set) => {
+                        self.toast(ToastKind::Success, format!("Propuesta {decision_label}"));
+                        if let Some(name) = approved_set {
+                            let (config, error) = Config::load();
+                            if let Some(error) = error {
+                                self.toast(
+                                    ToastKind::Error,
+                                    format!("El set se guardó, pero no se pudo cargar: {error}"),
+                                );
+                            } else if let Some(index) =
+                                config.sets.iter().position(|set| set.name == name)
+                            {
+                                self.cfg = config;
+                                self.launch_set(index);
+                            } else {
+                                self.toast(
+                                    ToastKind::Error,
+                                    format!(
+                                        "El set aprobado «{name}» no aparece en la configuración"
+                                    ),
+                                );
+                            }
+                        }
+                        match proposal_previews_for(&modal.identity) {
+                            Ok(proposals) if !proposals.is_empty() => {
+                                modal.proposals = proposals;
+                                modal.selected = modal.selected.min(modal.proposals.len() - 1);
+                                self.modal = Some(Modal::Proposals(modal));
+                            }
+                            Ok(_) => self.toast(ToastKind::Info, "No quedan propuestas pendientes"),
+                            Err(error) => self.toast(
+                                ToastKind::Error,
+                                format!("No se pudieron actualizar: {error:#}"),
+                            ),
+                        }
+                    }
+                    Err(error) => {
+                        self.toast(
+                            ToastKind::Error,
+                            format!("No se pudo decidir la propuesta: {error:#}"),
+                        );
+                        self.modal = Some(Modal::Proposals(modal));
+                    }
+                }
+                return;
+            }
+            _ => {}
+        }
+        self.modal = Some(Modal::Proposals(modal));
     }
 
     fn options_key(&mut self, mut m: OptionsModal, key: KeyEvent) {
@@ -2478,7 +3596,13 @@ impl App {
         m.defaults = Some(d.clone());
         for f in &mut m.fields {
             let fresh = match f.id {
-                FieldId::Model => model_field(h, &f.value(), d.model.as_deref()),
+                FieldId::Model => {
+                    let mut field = model_field(h, &f.value(), d.model.as_deref());
+                    if let Some(field) = field.as_mut() {
+                        self.add_model_history(h, std::slice::from_mut(field));
+                    }
+                    field
+                }
                 FieldId::Permission => {
                     permission_field(h, &f.value(), d.permission_mode.as_deref())
                 }
@@ -2526,6 +3650,7 @@ impl App {
                     label,
                     title,
                     harness,
+                    lead: false,
                     file,
                     shell: opts.shell.unwrap_or(self.default_shell()),
                     tab_color: Some(self.tab_color(harness)),
@@ -2600,6 +3725,10 @@ impl App {
                     cwd,
                     branch,
                     session,
+                    lead: ctx
+                        .replace
+                        .and_then(|i| self.cfg.sets.get(ctx.set)?.entries.get(i))
+                        .is_some_and(|existing| existing.lead),
                     harness,
                     title,
                     tab_color: color,
@@ -2640,6 +3769,82 @@ impl App {
                             "Sesión añadida al set"
                         },
                     );
+                }
+            }
+            OptPurpose::Chat {
+                cwd,
+                label,
+                from_chat,
+            } => {
+                let Some(command) = self
+                    .env
+                    .as_ref()
+                    .ok()
+                    .and_then(|env| env.commands.get(&harness))
+                    .cloned()
+                else {
+                    self.toast(
+                        ToastKind::Error,
+                        format!("No se encontró el ejecutable de {}", harness.label()),
+                    );
+                    return;
+                };
+                let known_sessions = self
+                    .chat
+                    .conversations
+                    .iter()
+                    .filter(|conversation| {
+                        conversation.harness == harness
+                            && crate::paths::key(&conversation.cwd) == crate::paths::key(&cwd)
+                    })
+                    .filter_map(|conversation| conversation.thread_id.as_deref())
+                    .collect::<Vec<_>>();
+                let coordination =
+                    match self.chat_coordination_identity(harness, &cwd, &known_sessions) {
+                        Ok(identity) => identity,
+                        Err(error) => {
+                            self.toast(ToastKind::Warn, format!("No se abrió el chat: {error:#}"));
+                            return;
+                        }
+                    };
+                let id = format!("{}:new:{}", harness.id(), uuid::Uuid::new_v4());
+                let model = raw.model;
+                match harness {
+                    Harness::Codex => self.chat.add_codex(
+                        id,
+                        format!("Nuevo chat · {label}"),
+                        cwd,
+                        None,
+                        model,
+                        command,
+                        coordination,
+                        self.cfg.language.instruction(),
+                    ),
+                    Harness::Claude => self.chat.add_claude(
+                        id,
+                        format!("Nuevo chat Claude · {label}"),
+                        cwd,
+                        None,
+                        None,
+                        model,
+                        command,
+                        coordination,
+                        self.cfg.language.instruction(),
+                    ),
+                    Harness::Opencode => self.chat.add_opencode(
+                        id,
+                        format!("Nuevo chat OpenCode · {label}"),
+                        cwd,
+                        None,
+                        model,
+                        command,
+                        coordination,
+                        self.cfg.language.instruction(),
+                    ),
+                    _ => unreachable!("se filtraron arneses externos"),
+                }
+                if !from_chat {
+                    self.push(Screen::Chat { row: 0 });
                 }
             }
         }
@@ -2777,6 +3982,7 @@ impl App {
             label,
             title: s.meta.title().to_string(),
             harness,
+            lead: false,
             file: Some(s.meta.file.clone()),
             shell: opts.shell.unwrap_or(self.default_shell()),
             tab_color: Some(self.tab_color(harness)),
@@ -2835,6 +4041,7 @@ impl App {
             label: r.name.clone(),
             title: new_session_title(&r.name, harness),
             harness,
+            lead: false,
             file: None,
             shell: self.default_shell(),
             tab_color: Some(self.tab_color(harness)),
@@ -2854,6 +4061,13 @@ impl App {
     }
 
     pub fn launch_set(&mut self, set: usize) {
+        self.launch_set_after_refresh(set, true);
+    }
+
+    pub(crate) fn launch_set_after_refresh(&mut self, set: usize, allow_refresh: bool) {
+        if self.pending_set_refresh.is_some() {
+            return;
+        }
         let Some(s) = self.cfg.sets.get(set).cloned() else {
             return;
         };
@@ -2864,8 +4078,25 @@ impl App {
             );
             return;
         }
+        if allow_refresh
+            && self.pending_set_refresh.is_none()
+            && s.entries.iter().any(|entry| {
+                matches!(&entry.session, SessionRef::Id(id) if self.catalog.session(id).is_none())
+            })
+            && let Some(worker) = self.worker.as_ref()
+        {
+            if worker.send(WorkerCmd::Refresh).is_ok() {
+                self.pending_set_refresh = Some(set);
+                self.toast(
+                    ToastKind::Info,
+                    format!("Actualizando sesiones antes de abrir {}…", s.name),
+                );
+                return;
+            }
+        }
         let mut items = Vec::new();
         let mut skipped = Vec::new();
+        let mut recovered = Vec::new();
         for e in &s.entries {
             let dir = if let Some(branch) = &e.branch {
                 let repo_root = paths::expand(&e.repo);
@@ -2923,8 +4154,8 @@ impl App {
                     Some(x) => Some(x),
                     None => {
                         let short: String = id.chars().take(8).collect();
-                        skipped.push(format!("{repo_name} (sesión {short} no encontrada)"));
-                        continue;
+                        recovered.push(format!("{repo_name} (sesión {short} no encontrada)"));
+                        None
                     }
                 },
             };
@@ -2954,6 +4185,7 @@ impl App {
                 cwd: dir,
                 label: repo_name,
                 harness,
+                lead: e.lead,
                 file: found.map(|x| x.meta.file.clone()),
                 fixed_title: e.title.is_some(),
                 title,
@@ -2970,6 +4202,15 @@ impl App {
         }
         if !skipped.is_empty() {
             self.toast(ToastKind::Warn, format!("Omitidas: {}", skipped.join(", ")));
+        }
+        if !recovered.is_empty() {
+            self.toast(
+                ToastKind::Warn,
+                format!(
+                    "Se abrirán sesiones nuevas para las entradas cuyo historial no aparece: {}",
+                    recovered.join(", ")
+                ),
+            );
         }
         if items.is_empty() {
             return;
@@ -3069,18 +4310,23 @@ impl App {
                     harness: p.harness,
                     args,
                     title: p.title.clone(),
-                    set_name: if matches!(req.placement, Placement::Set(..)) {
-                        Some(req.label.clone())
-                    } else {
-                        None
-                    },
+                    set_name: p
+                        .first_prompt
+                        .as_ref()
+                        .and_then(|fp| fp.set_name.clone())
+                        .or_else(|| {
+                            matches!(req.placement, Placement::Set(..)).then(|| req.label.clone())
+                        }),
                     label: p.label.clone(),
                     shell: p.shell,
                     tab_color: p.tab_color.clone(),
                     fixed_title: p.fixed_title,
                     session_id,
                     first_prompt: p.first_prompt.is_some(),
-                    coordination: None,
+                    coordination: p
+                        .first_prompt
+                        .as_ref()
+                        .and_then(|fp| fp.coordination.clone()),
                 }
             })
             .collect();
@@ -3120,7 +4366,12 @@ impl App {
             let lead_index = req
                 .items
                 .iter()
-                .position(|planned| matches!(&planned.mode, Mode::Resume(_) | Mode::Fork(_)))
+                .position(|planned| planned.lead)
+                .or_else(|| {
+                    req.items.iter().position(|planned| {
+                        matches!(&planned.mode, Mode::Resume(_) | Mode::Fork(_))
+                    })
+                })
                 .unwrap_or(0);
             let members: Vec<_> = items
                 .iter()
@@ -3233,6 +4484,11 @@ impl App {
 
     fn mouse_select(&mut self, list: ListId, idx: usize) {
         match list {
+            ListId::ChatRows => {
+                if let Some(Screen::Chat { row }) = self.stack.last_mut() {
+                    *row = idx;
+                }
+            }
             ListId::Panel(p) => {
                 self.focus_panel(p);
                 let keys = self.panel_keys(p, self.home.filter.text());
@@ -3287,6 +4543,9 @@ impl App {
                             *row = idx;
                         }
                     }
+                    Some(Screen::Chat { row }) => {
+                        *row = idx.min(self.catalog.sessions.len().saturating_sub(1));
+                    }
                     None => {}
                 }
                 self.stack = stack;
@@ -3331,6 +4590,7 @@ impl App {
                             } else {
                                 SessionRef::Latest
                             },
+                            lead: i == 0,
                             harness: Harness::Claude,
                             title: None,
                             tab_color: Some(super::theme::TAB_COLORS[i].0.into()),
@@ -3362,10 +4622,12 @@ impl App {
             "map" => self.stack.push(Screen::Map {
                 sel: None,
                 window: 1,
+                set: None,
             }),
             "map-week" => self.stack.push(Screen::Map {
                 sel: None,
                 window: 2,
+                set: None,
             }),
             "bypass" => self.ask_bypass(),
             "limits" => self.open_limits_panel(),
@@ -3490,6 +4752,14 @@ fn harness_fields(
                 "opcional",
             ));
         }
+        if info.worktree {
+            f.push(Field::text(
+                FieldId::Worktree,
+                "Worktree",
+                o.worktree.as_deref().unwrap_or(""),
+                "opcional",
+            ));
+        }
     }
     f
 }
@@ -3500,7 +4770,7 @@ fn follows_default(shown: &str) -> String {
     format!("predeterminado ({shown})")
 }
 
-/// Campo de modelo: lista cerrada, texto libre o nada, según el harness.
+/// Campo de modelo en ciclo: opciones fijas, sugerencias y valor configurado.
 fn model_field(h: Harness, current: &str, default: Option<&str>) -> Option<Field> {
     match h.info().model {
         ModelInput::Choice(models) => {
@@ -3524,14 +4794,49 @@ fn model_field(h: Harness, current: &str, default: Option<&str>) -> Option<Field
             }
             Some(Field::cycle(FieldId::Model, "Modelo", opts, current))
         }
-        ModelInput::Free(example) => {
-            let placeholder = default.map_or_else(
-                || format!("por defecto · p. ej. {example}"),
-                follows_default,
-            );
-            Some(Field::text(FieldId::Model, "Modelo", current, &placeholder))
+        ModelInput::Suggested(example) => {
+            let blank = default.map_or_else(|| "por defecto".to_string(), follows_default);
+            let mut opts = vec![(String::new(), blank)];
+            for model in [current, example] {
+                if !model.is_empty() && !opts.iter().any(|(value, _)| value == model) {
+                    opts.push((model.to_string(), model.to_string()));
+                }
+            }
+            Some(Field::cycle(FieldId::Model, "Modelo", opts, current))
         }
-        ModelInput::None => None,
+    }
+}
+
+fn merge_model_catalog(field: &mut Field, catalog: Vec<crate::model_catalog::ModelChoice>) {
+    let FieldKind::Cycle { opts, idx } = &mut field.kind else {
+        return;
+    };
+    let selected = opts.get(*idx).map(|(value, _)| value.clone());
+    let mut at = 1.min(opts.len());
+    for choice in catalog {
+        if choice.value.is_empty() {
+            continue;
+        }
+        if let Some((_, label)) = opts.iter_mut().find(|(value, _)| value == &choice.value) {
+            *label = choice.label;
+        } else {
+            opts.insert(at, (choice.value, choice.label));
+            at += 1;
+        }
+    }
+    if let Some(selected) = selected
+        && let Some(index) = opts.iter().position(|(value, _)| value == &selected)
+    {
+        *idx = index;
+    }
+}
+
+fn proposal_previews_for(
+    identity: &Option<crate::coordination::Identity>,
+) -> anyhow::Result<Vec<crate::coordination::ProposalPreview>> {
+    match identity {
+        Some(identity) => crate::coordination::chat_pending_proposal_previews(identity),
+        None => crate::coordination::pending_proposal_previews(),
     }
 }
 
@@ -3595,6 +4900,21 @@ pub fn folder_name(p: &str) -> String {
         .unwrap_or_else(|| p.to_string())
 }
 
+fn valid_locale(locale: &str) -> bool {
+    if locale.len() > 35 {
+        return false;
+    }
+    let mut parts = locale.split('-');
+    let Some(language) = parts.next() else {
+        return false;
+    };
+    (2..=3).contains(&language.len())
+        && language.bytes().all(|b| b.is_ascii_alphabetic())
+        && parts.all(|part| {
+            (2..=8).contains(&part.len()) && part.bytes().all(|b| b.is_ascii_alphanumeric())
+        })
+}
+
 /// «repo · claude», «repo · codex»…: el agente se nombra siempre (Claude ya no
 /// es el implícito), así dos pestañas del mismo repo con agentes distintos no
 /// se llaman igual.
@@ -3655,12 +4975,7 @@ mod tests {
             "{}: modo",
             info.id
         );
-        assert_eq!(
-            has(FieldId::Model),
-            info.model != ModelInput::None,
-            "{}: modelo",
-            info.id
-        );
+        assert_eq!(has(FieldId::Model), true, "{}: modelo", info.id);
         assert_eq!(
             has(FieldId::Permission),
             info.permissions.len() > 1,
@@ -3802,7 +5117,7 @@ mod tests {
         let (items, placement, _) = &launched(&app)[0];
         assert_eq!(
             *placement,
-            Placement::Set(SetLayout::Tabs, SetWindow::New, PaneArrangement::Tiled, 60)
+            Placement::Set(SetLayout::Tabs, SetWindow::New, PaneArrangement::Tiled, 0)
         );
         assert_eq!(items[0].cwd, beta);
         assert_eq!(items[0].args, vec!["-r", "s3"]);
@@ -3948,6 +5263,7 @@ mod tests {
             cwd: None,
             branch: None,
             session,
+            lead: false,
             harness,
             title: None,
             tab_color: None,
@@ -4381,27 +5697,24 @@ mod tests {
     }
 
     #[test]
-    fn a_blank_field_follows_the_default() {
-        let (mut app, _a, _b) = mixed("predeterminados-texto");
+    fn a_blank_model_choice_follows_the_default() {
+        let (mut app, _a, _b) = mixed("predeterminados-modelo");
         set_defaults(&mut app, Harness::Codex, Some("gpt-5.6"), None);
         app.new_harness = Harness::Codex;
         app.on_key(key(KeyCode::Enter)); // beta
         app.on_key(ch('o'));
-        let field = |app: &App| match &options(app).field(FieldId::Model).unwrap().kind {
-            FieldKind::Text { input, placeholder } => (input.value.clone(), placeholder.clone()),
-            FieldKind::Cycle { .. } => panic!("Codex escribe el modelo"),
-        };
         assert_eq!(
-            field(&app),
-            (
-                "gpt-5.6".to_string(),
-                "predeterminado (gpt-5.6)".to_string()
-            )
+            options(&app).field(FieldId::Model).unwrap().value(),
+            "gpt-5.6"
         );
-        // Borrado a mano, sigue al predeterminado: se lanza con él.
+        // La primera opción deja que claunch siga el predeterminado.
         focus_field(&mut app, FieldId::Model);
-        app.on_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
-        assert_eq!(field(&app).0, "");
+        app.on_key(key(KeyCode::Left));
+        assert_eq!(options(&app).field(FieldId::Model).unwrap().value(), "");
+        assert_eq!(
+            cycle_labels(options(&app), FieldId::Model)[0],
+            "predeterminado (gpt-5.6)"
+        );
         assert!(
             options(&app).preview().contains("--model gpt-5.6"),
             "{}",
@@ -4421,6 +5734,7 @@ mod tests {
             cwd: None,
             branch: None,
             session,
+            lead: false,
             harness: Harness::Codex,
             title: None,
             tab_color: None,
@@ -4490,6 +5804,7 @@ mod tests {
             cwd: None,
             branch: None,
             session: SessionRef::New,
+            lead: false,
             harness: Harness::Claude,
             title: None,
             tab_color: None,
@@ -4563,15 +5878,19 @@ mod tests {
         };
         let f = footer(&mut app, 100);
         assert!(
-            f.contains(" u ") && f.contains("límites") && f.contains("continuar en…"),
+            f.contains(" u ") && f.contains("límites") && f.contains("chat central"),
             "{f}"
         );
         // Lo que no cabe entero no sale: ningún atajo cortado a mitad.
-        assert!(f.trim_end().ends_with("continuar en…"), "{f}");
-        assert!(footer(&mut app, 140).contains("bypass"));
+        assert!(f.trim_end().ends_with("límites"), "{f}");
+        assert!(
+            footer(&mut app, 260).contains("bypass"),
+            "{}",
+            footer(&mut app, 260)
+        );
         // Sin Claude, el bypass global (que es suyo) no se ofrece.
         app.env = Ok(test_env(&[Harness::Codex, Harness::Pi]));
-        assert!(!footer(&mut app, 140).contains("bypass"));
+        assert!(!footer(&mut app, 260).contains("bypass"));
     }
 
     #[test]

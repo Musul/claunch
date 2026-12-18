@@ -58,6 +58,11 @@ pub struct Edge {
     pub cross_set: bool,
     pub coordination: bool,
     pub delegation: bool,
+    /// Estado durable de una conexión de coordinación; los enlaces históricos
+    /// de conversación no tienen estado de entrega.
+    pub delivery_status: Option<String>,
+    pub delivery_error: Option<String>,
+    pub target_activity: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -245,6 +250,9 @@ pub fn build(
                 cross_set: false,
                 coordination: false,
                 delegation: false,
+                delivery_status: None,
+                delivery_error: None,
+                target_activity: None,
             })
         })
         .collect();
@@ -279,6 +287,9 @@ pub fn build(
                 cross_set: link.kind == "cross_set",
                 coordination: true,
                 delegation: link.kind == "delegation",
+                delivery_status: Some(link.status),
+                delivery_error: link.delivery_error,
+                target_activity: link.target_state,
             });
         }
     }
@@ -445,6 +456,15 @@ mod tests {
                 ..Default::default()
             },
         );
+        // El mapa operativo solo dibuja procesos vivos: A también lo está.
+        live.insert(
+            "A".to_string(),
+            LiveSession {
+                session_id: "A".into(),
+                status: "idle".into(),
+                ..Default::default()
+            },
+        );
         let mut aliases = Aliases::new();
         aliases.insert("uds:pipe-a".into(), "A".into());
         let g = build(&catalog, &live, &aliases, 1_000, 10_000, 20);
@@ -453,7 +473,7 @@ mod tests {
         assert_eq!(g.edges[0].count, 2);
         let from = &g.nodes[g.edges[0].from];
         assert_eq!(from.session_id.as_deref(), Some("A"));
-        assert_eq!(from.status, Status::Closed);
+        assert_eq!(from.status, Status::Idle);
         assert_eq!(g.nodes[g.edges[0].to].status, Status::Busy);
     }
 
@@ -489,10 +509,10 @@ mod tests {
                 .unwrap()
         };
         // Claude se nombra como los demás.
-        assert!(sub("A").starts_with("claude · "), "{}", sub("A"));
-        assert!(sub("X").starts_with("codex · "), "{}", sub("X"));
+        assert!(sub("A").starts_with("Claude Code · "), "{}", sub("A"));
+        assert!(sub("X").starts_with("Codex · "), "{}", sub("X"));
         // Abierta por claunch y aún sin sesión en el índice: el agente y la carpeta.
-        assert_eq!(sub("claunch:9"), "pi · app");
+        assert_eq!(sub("claunch:9"), "Pi · app");
         assert!(g.nodes.iter().all(|n| n.status == Status::Idle));
     }
 
@@ -507,11 +527,22 @@ mod tests {
             ],
         );
         let catalog = Catalog::build(&[a], &[]);
+        // El historial por sí solo no dibuja nodos: solo hay procesos vivos.
         let g = build(&catalog, &HashMap::new(), &Aliases::new(), 1_000, 500, 20);
-        // El viejo queda fuera de la ventana; «Directorio» se resuelve al remoto.
-        assert_eq!(g.nodes.len(), 2, "{:?}", g.nodes);
-        assert_eq!(g.edges.len(), 2);
-        let remote = g.nodes.iter().find(|n| n.status == Status::Remote).unwrap();
-        assert_eq!(remote.label, "Directorio");
+        assert!(g.nodes.is_empty() && g.edges.is_empty(), "{:?}", g.nodes);
+        // Con A viva, los pares que no corren (remotos o cerrados) no se pintan,
+        // y el enlace antiguo queda fuera de la ventana.
+        let mut live = HashMap::new();
+        live.insert(
+            "A".to_string(),
+            LiveSession {
+                session_id: "A".into(),
+                status: "idle".into(),
+                ..Default::default()
+            },
+        );
+        let g = build(&catalog, &live, &Aliases::new(), 1_000, 500, 20);
+        assert_eq!(g.nodes.len(), 1, "{:?}", g.nodes);
+        assert!(g.edges.is_empty());
     }
 }

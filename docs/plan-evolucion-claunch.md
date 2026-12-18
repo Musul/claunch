@@ -1,6 +1,6 @@
 # Plan de evolución de claunch: chat, orquestación y continuidad
 
-Fecha: 2026-12-17. Estado: implementación incremental; el progreso de cada frente se registra en la sección 11.
+Fecha: 2026-12-18. Estado: implementación incremental; el progreso de cada frente se registra en la sección 11.
 
 Este documento define el resultado buscado, la arquitectura propuesta, las reglas
 operativas y la evidencia necesaria para dar cada etapa por terminada. Algunas
@@ -20,6 +20,7 @@ arneses sin perder decisiones, procesos ni contexto operativo.
 | Orquestación | Un agente principal designado o agentes autorizados proponen y ejecutan planes de sets mediante MCP, dentro de una aprobación explícita del usuario. |
 | Continuidad | Derivar trabajo al alcanzar porcentajes configurables por arnés, con destino, alcance y condiciones conocidos. |
 | Panel de uso | Comparar cuotas en una tabla visual por arnés, con segmentos de 5 horas, semanal y mensual según compatibilidad, reinicios y calidad del dato. |
+| Mapa de sesiones | Mostrar el mapa del set seleccionado desde el panel Sets y permitir volver al mapa general. El mapa debe incluir solo los miembros vivos de ese set y sus conexiones internas. |
 | Supervisión | Vincular comandos y programas con tareas, sesiones y ejecuciones de sets; recuperar su estado después de caídas locales o remotas. |
 | Idioma | Fijar el idioma de respuesta y traducir automáticamente la prosa cuando el agente no lo respete. |
 
@@ -79,9 +80,10 @@ El repositorio está en la versión 0.5.0 de `Cargo.toml` y ya contiene:
   listar hilos cargados como abiertos/en reposo, sin afirmar cuál está
   seleccionado.
 
-Faltan el chat propio, las herramientas MCP de escritura/orquestación con
-aprobación, un supervisor persistente de trabajos, la derivación automática y la
-política de idioma. El MCP de consulta ya existe. El traspaso actual
+Faltan adaptadores y recuperación de chat, partes de MCP de escritura/orquestación,
+un ejecutor de trabajos uniforme y la derivación autónoma segura. Ya hay supervisor,
+continuidad por umbral, instrucciones básicas de idioma y traducción optativa en
+el chat Codex integrado, todos parciales. El MCP de consulta ya existe. El traspaso actual
 exporta mensajes y referencias de herramientas, pero no sus salidas completas ni
 el estado operativo de los programas. Sus plantillas piden al receptor explicar el
 estado antes de modificar nada; no equivalen a continuación autónoma.
@@ -230,9 +232,12 @@ sin integración suficiente.
 
 ### 6.1 Designación y aprobación explícita
 
-El usuario puede designar un agente principal por set o proyecto. Otros agentes
-pueden tener capacidades acotadas por tarea. Conectarse al MCP no convierte a un
-agente en principal ni lo autoriza a abrir más agentes.
+El usuario puede designar un agente principal por set o proyecto. En el editor
+de sets, `p` marca el miembro seleccionado como principal; solo se permite uno.
+Si no se marca ninguno, por compatibilidad se usa la primera conversación
+reanudada o, si todas son nuevas, la primera entrada. Otros agentes pueden tener
+capacidades acotadas por tarea. Conectarse al MCP no convierte a un agente en
+principal ni lo autoriza a abrir más agentes.
 
 Para un set multi-repo, cada miembro tiene una identidad estable, su propio
 worktree y una tarea con dependencias. El principal coordina por el buzón de
@@ -335,6 +340,11 @@ El conector mac-build debe proporcionar:
 - Codex abierto en reposo continúa listado como `idle`; un daemon con locks
   huérfanos no se presenta como conversación activa. El estado desconocido se
   distingue del cerrado cuando no haya evidencia suficiente.
+- Cada conversación nueva o reanudada abierta dentro de un set queda vinculada
+  a su miembro; `coordination_context` muestra todos sus IDs y no asigna a una
+  conversación que ya esté en otro set activo.
+- Si varios miembros o sets pueden reclamar un chat nuevo para el mismo repo y
+  arnés, claunch no lo abre sin vínculo ni elige uno de forma arbitraria.
 
 ## 7. Frente 3: derivación por límites de cada arnés
 
@@ -631,6 +641,33 @@ proceso muerto ni declarar entrega sólo por escribir en un log.
 
 ## 9. Frente 5: idioma fijo y traducción automática
 
+Estado de implementación: `[language] response_locale` y `enforce` se pueden
+configurar desde `L` en Inicio y se pasan a Claude y Pi CLI mediante su
+argumento de sistema, al Codex App Server en `thread/start`/`thread/resume`, a los clientes
+MCP que consumen sus instrucciones de servidor y al primer prompt/checkpoint de
+traspasos manuales o automáticos. El chat Codex
+integrado puede traducir una respuesta completa con Google Cloud Translation
+cuando `auto_translate=true` y existe `CLAUNCH_GOOGLE_TRANSLATE_API_KEY`; envía
+la clave en header, conserva el original y permite alternar con `v`. El envío a Google es explícito en dos
+pasos (activar y proporcionar credencial), sin fallback. No se ha probado en
+vivo. La instrucción ahora prohíbe cambiar de idioma por petición conversacional;
+la configuración `L` es la única forma de cambiar la preferencia. La traducción
+funciona en el chat central integrado para Codex, Claude y OpenCode, y protege bloques de código, código en
+línea, URLs y rutas detectadas con marcadores. Con traducción activada, la TUI
+oculta los mensajes Codex sin traducir hasta que termina el intento; el usuario
+puede revelar el original con `v`. Otros consumidores todavía reciben el texto
+original y la opción no filtra eventos antes de persistirlos. Conserva
+subcódigos regionales/script del locale al llamar al proveedor y rechaza etiquetas
+mal formadas; faltan segmentación estructural/validación byte a byte, reintento
+y verificación del idioma de salida. Codex CLI ahora recibe `developer_instructions`
+como configuración por invocación; no tiene traducción de presentación en el
+flujo de terminal externo. OpenCode externo aún no recibe instrucción por sesión
+ni traducción de presentación. Antigravity recibe la política si tiene
+configurado el MCP claunch; su CLI descubre reglas persistentes `AGENTS.md` /
+`GEMINI.md`, pero claunch no modifica esos archivos para imponer una preferencia
+por sesión. Antigravity permanece incluido en el selector de modelos y el panel
+de uso. La traducción automática fuera del chat central integrado sigue pendiente.
+
 ### 9.1 Comportamiento
 
 Configurar un idioma global mediante etiqueta BCP 47, por ejemplo `es` o `es-VE`.
@@ -683,9 +720,11 @@ y [precios oficiales](https://cloud.google.com/products/translate/pricing).
 
 ### 9.3 Decisión propuesta y evaluación
 
-Definir un contrato `TranslationProvider` intercambiable desde el inicio. No
-seleccionar un proveedor obligatorio antes de comparar calidad, privacidad,
-latencia y costo con mensajes reales anonimizados del proyecto.
+El primer adaptador es Google Cloud Translation Basic v2, configurado con
+credencial en variable de entorno y timeout; el contrato sigue pequeño para
+permitir adaptadores alternativos. Google se eligió como primer camino directo,
+no como proveedor obligatorio ni predeterminado: el usuario debe habilitar
+`auto_translate` y entregar la clave.
 
 Comparar al menos API directa/Google, un modelo mediante OpenCode y un motor
 libre. Usar un conjunto de mensajes en español/inglés con Markdown, términos
@@ -772,25 +811,51 @@ fallback PTY no se contabiliza como chat estructurado terminado.
 
 | Entrega | Estado actual | Evidencia |
 |---|---|---|
-| Captura PTY de salida de sesiones administradas | Parcialmente implementada en Unix interactivo: retransmite entrada/salida y resize; registra la salida del arnés hasta 8 MiB, con permisos 0600 y limpieza tras 30 días. El MCP permite lectura en fragmentos solo al miembro vinculado al evento. Falta verificación interactiva en plataformas Unix, visor central en la TUI y captura estructurada separada de cada llamada de herramienta; en sesiones sin TTY no se activa. | `src/runtime/pty.rs`, `src/launch.rs`, `src/coordination.rs`, `src/mcp.rs`, `docs/supervisor.md`, `docs/mcp.md`. |
+| Captura PTY de salida de sesiones administradas | Parcialmente implementada en Unix interactivo: retransmite entrada/salida y resize; registra la salida del arnés hasta 8 MiB, con permisos 0600 y limpieza tras 30 días. El MCP permite lectura en fragmentos solo al miembro vinculado al evento y ofrece listado/lectura acotada de ejecuciones estructuradas Codex y OpenCode para las sesiones enlazadas a ese miembro. Las ejecuciones estructuradas guardan `set_run_id` y `member_id`; al observar por primera vez el comando capturan una tarea solo si hay exactamente una tarea activa asignada al miembro, y MCP declara `task_link_kind=unique_active_assignee` para esa atribución. El chat central muestra esos vínculos resumidos en el estado del comando. El chat central abre con `l` el log más reciente de la sesión seleccionada y permite actualizarlo con `r`; presenta hasta 8 KiB recientes al abrir y desplazar el contenido. El log es una captura agregada del terminal, no separa cada herramienta ni se transmite automáticamente al chat. Falta verificación interactiva en plataformas Unix y captura estructurada separada; en sesiones sin TTY no se activa. | `src/runtime/pty.rs`, `src/launch.rs`, `src/coordination.rs`, `src/mcp.rs`, `src/chat/mod.rs`, `src/ui/app.rs`, `src/ui/draw.rs`, `docs/supervisor.md`, `docs/mcp.md`. |
 | Panel comparativo de límites | Implementado; tabla por arnés para ventanas de 5 horas, semanal y mensual cuando la fuente las soporta, más detalle sin repetir las mismas ventanas. | `src/ui/limits_view.rs`; `docs/limites.md`. |
+| Configuración, evaluación visible y checkpoint base | Parcialmente implementada: políticas opt-in validadas, selección de ventana, descarte de cuotas vencidas o inexistentes, avisos al cruzar los niveles y vista del valor/umbrales/destinos. El traspaso manual genera checkpoint con metadatos, estado Git, tareas abiertas del miembro vinculado y, cuando el marcador administrado es único y reciente, inventario de procesos. Falta estructurar pendientes fuera de tareas del set, seleccionar/reservar destino, pausar el origen y transferir responsabilidad. | `src/config.rs`, `src/continuity.rs`, `src/ui/limits_view.rs`, `src/handoff/mod.rs`, `src/data/live.rs`, `src/coordination.rs`, `docs/continuidad.md`, `docs/traspaso.md`. |
+| Transferencia durable de tareas | Parcialmente implementada: reserva idempotente por tarea y generación; el receptor confirma y el dueño pasa atómicamente al nuevo miembro, tras lo cual el anterior no puede actualizar la tarea mediante MCP. Aún falta el monitor que compruebe el cese del origen, exporte y lance el destino, reintente reservas pendientes y muestre el estado en la TUI. | `src/coordination.rs`, `src/mcp.rs`, `docs/mcp.md`. |
 | CLI de sesiones y sets en JSON | Implementado para consultar inventario desde scripts y agentes. | `claunch sessions --json`, `claunch sets --json` en `src/main.rs`. |
+| Preflight aislado antes de aprobar/instalar | Implementado en primera versión: redirige HOME/XDG y rutas de datos/configuración conocidas a temporales, elimina credenciales comunes, verifica comandos JSON, handshake MCP local, ciclo del supervisor en Unix y versiones de los CLIs locales; informa PASS/FAIL/SKIP, limita tiempo/salida y limpia procesos sin instalar. Servicios autenticados y sesiones reales quedan explícitamente fuera de cobertura; falta añadir probes live solo lectura con autorización y límites. | `src/preflight.rs`, `docs/preflight.md`. |
 | Estimación de contexto al editar sets | Implementada por miembro y acumulada: instrucciones `CLAUDE.md`/equivalentes, metadatos de skills, contenido de skills bajo demanda y servidores MCP configurados. Es una aproximación local; no inicia servidores ni suma prompt base, historial o código. | `src/data/context_estimate.rs`, editor de sets en `src/ui/app.rs` y `src/ui/draw.rs`. |
-| MCP stdio de consulta y coordinación | Parcialmente implementado. La identidad temporal limita las acciones al set y miembro; registra el ID de conversación cuando el arnés lo conoce, además de tareas, mensajes, consultas entre sets, skills locales como contexto, delegaciones explícitas y propuestas de sets nuevos. Al abrir, la primera conversación existente reanudada es principal; si todas son nuevas, lo es la primera. Una aprobación humana guarda la definición; el usuario todavía abre el set manualmente. Falta el ciclo visual de propuesta, revisión y ejecución de planes desde el chat central. | `src/mcp.rs`, `src/coordination.rs`, `src/data/context_estimate.rs`, `docs/mcp.md`, `skills/claunch-coordination/SKILL.md`. |
-| Sets multi-repo y ramas aisladas | Implementado en configuración y editor: cada entrada puede fijar una rama local; al abrir se prepara/reutiliza su worktree. Las conversaciones existentes conservan la rama observada. | `src/config.rs`, `src/git.rs`, `src/launch.rs`, editor de sets y `README.md`. |
-| Supervisor local IPC/SQLite en Unix | Parcialmente implementado: daemon independiente, socket Unix privado, protocolo IPC versionado, comandos `status/start/stop`, migración SQLite y tabla transaccional de eventos idempotentes. La TUI/CLI/MCP replican eventos allí y reconcilian con el historial JSON por conversación. Falta named pipe en Windows, más entidades F1, arranque/recuperación integral y prueba de caída/múltiples clientes. | `src/runtime/`, `src/main.rs`, `docs/supervisor.md`. |
-| Sondeo persistente de procesos locales | Parcialmente implementado: `claunch run` activa el supervisor Unix, que sondea cada 500 ms los árboles de sesiones administradas y persiste sus transiciones aunque cierre la TUI. El proceso raíz se registra al arrancar y conserva el exit code observado por `wait`; los hijos dependen del sondeo. No guarda argv ni salida y puede omitir procesos más breves que el intervalo; aún no registra intención completa ni reconcilia procesos tras reiniciar el host. | `src/data/live.rs`, `src/data/mod.rs`, `src/launch.rs`, `src/runtime/ipc.rs`, `docs/supervisor.md`. |
+| Selección de modelo por arnés | Parcialmente implementada: el formulario ofrece un selector para Codex, OpenCode, Pi y Antigravity con catálogos locales consultados en segundo plano (App Server `model/list`, `opencode models`, `pi --list-models`, `agy models`), más el modelo fijado y los vistos en sesiones previas como respaldo. Las consultas tienen timeout y no bloquean la TUI. Para Antigravity se conserva el id seleccionable y la etiqueta del CLI, incluso en modelos Orchestrator cuyos ids no llevan versión numérica. OpenCode inicia/reanuda en su interfaz Mini cuando se fija un modelo porque la TUI raíz v2 no acepta `--model`. El catálogo de Codex puede ser bundled/cached y no confirma entitlement; falta refresco por proveedor/cuenta y contrastar en vivo las interfaces de cada versión soportada. | `src/model_catalog.rs`, `src/harness/{codex,opencode,pi,antigravity}.rs`, `src/ui/app.rs`, `src/ui/draw.rs`. |
+| MCP stdio de consulta y coordinación | Parcialmente implementado. La identidad temporal limita las acciones al set y miembro; una tabla durable asocia varias conversaciones al mismo miembro y `coordination_context` las enumera. Los chats Codex nuevos y reabiertos heredan la identidad del miembro conocido o una coincidencia única por repo/arnés. Al abrir un set con una conversación fijada que falta del catálogo, la TUI solicita reindexado y luego la resuelve; si el historial ya no existe, informa y abre una conversación nueva para no omitir el miembro. Reabrir una configuración idéntica con un run activo reutiliza sus tokens y miembros MCP. El chat central recupera hasta 50 mensajes entrantes recientes y sigue los siguientes por cursor, acotado al run/member. Si falla el reenvío de variables, el servidor MCP recupera la identidad activa del marcador claunch en su cadena de procesos padre; `CLAUNCH_DATA_DIR` se propaga para hallar los marcadores creados por el TUI aun dentro de tmux. Las sesiones externas también se enlazan cuando arnés y repositorio identifican un único miembro activo; si hay ambigüedad no se adivina. `claunch integrations status` contrasta ruta y variables, consulta `enabled`/`auth_status` de Codex por separado y lanza un probe local acotado de `initialize` + `tools/list`; el probe valida el proceso configurado, no el estado vivo que Codex muestra en `/mcp`. El nuevo `claunch integrations install-codex` repara solo Codex; se instaló el binario actual en `~/.local/bin/claunch`, se actualizó `~/.codex/config.toml` y el estado local confirma ruta vigente, cuatro variables de identidad, MCP habilitado y handshake con 28 herramientas. La sesión activa de este chat no pertenece a un set y no pudo validar `coordination_context`; debe reiniciarse Codex y abrirse desde el set. También ofrece tareas, mensajes, consultas entre sets con espera por `request_id` de hasta 120 segundos, skills locales como contexto, delegaciones explícitas y propuestas de sets nuevos. La TUI permite revisar propuestas pendientes desde Inicio (`P`) o las de la conversación/set actual desde el chat central (`P`), aprobar o rechazar explícitamente y abrir el set aprobado; el CLI ofrece el mismo ciclo. Al abrir, la primera conversación existente reanudada es principal; si todas son nuevas, lo es la primera. Falta ejecutar dentro del chat planes de cambios compartidos que no sean sets y un selector para elegir entre varios sets que comparten repo/arnés. | `src/mcp.rs`, `src/coordination.rs`, `src/data/mod.rs`, `src/data/context_estimate.rs`, `src/integrations.rs`, `src/ui/app.rs`, `src/ui/draw.rs`, `docs/mcp.md`, `skills/claunch-coordination/SKILL.md`. |
+| Sets multi-repo, principal y ramas aisladas | Implementado en configuración y editor: `p` designa un único principal persistente por set y lo muestra en la revisión; si no hay selección explícita se conserva la elección automática histórica. Cada entrada puede fijar una rama local; al abrir se prepara/reutiliza su worktree. Las conversaciones existentes conservan la rama observada. | `src/config.rs`, `src/ui/app.rs`, `src/ui/draw.rs`, `src/coordination.rs`, `src/git.rs`, `src/launch.rs`, `README.md`. |
+| Supervisor local IPC/SQLite en Unix | Parcialmente implementado: daemon independiente, socket Unix privado, lock `flock` exclusivo para evitar daemons duplicados durante inicios concurrentes, protocolo IPC versionado, comandos `status/start/stop`, migración SQLite y tabla transaccional de eventos idempotentes. La TUI/CLI/MCP replican eventos allí y reconcilian con el historial JSON por conversación. Falta named pipe en Windows, más entidades F1, arranque/recuperación integral y validación de caídas/múltiples clientes. | `src/runtime/`, `src/main.rs`, `docs/supervisor.md`. |
+| Sondeo persistente de procesos locales | Parcialmente implementado: `claunch run` activa el supervisor Unix, que sondea cada 500 ms los árboles de sesiones administradas y persiste sus transiciones aunque cierre la TUI. El proceso raíz se registra al arrancar y conserva el exit code observado por `wait`; los hijos dependen del sondeo. El Codex App Server del chat central publica ahora un marcador vinculado al thread id y activa el mismo supervisor. No guarda argv ni salida y puede omitir procesos más breves que el intervalo; aún no registra intención completa ni reconcilia procesos tras reiniciar el host. | `src/data/live.rs`, `src/data/mod.rs`, `src/launch.rs`, `src/chat/codex.rs`, `src/runtime/ipc.rs`, `docs/supervisor.md`. |
 | Entrega de eventos de proceso a agentes del set | Parcialmente implementada: el supervisor publica eventos locales con identidad de set/miembro en un buzón privado, consultable con cursor MCP `coordination_runtime_events_read`. No es push ni cubre procesos sin identidad MCP o trabajos remotos; salida y argv siguen excluidos. | `src/coordination.rs`, `src/data/process_history.rs`, `src/mcp.rs`, `docs/mcp.md`. |
-| Historial y eventos de procesos observados | Implementado parcialmente: los marcadores archivan PID, PPID, nombre, identidad, estado y transiciones con secuencia por sesión/set; conserva eventos al terminar el arnés o descubrir que murió, se recupera tras reiniciar claunch y aparece en el mapa y `sessions --json`/MCP, con réplica SQLite y sondeo del daemon Unix. No guarda argv ni salida y el muestreo puede omitir procesos muy breves; faltan suscripciones, cobertura total y captura supervisada de ejecución/salida. | `src/data/process_history.rs`, `src/data/live.rs`, `src/data/mod.rs`, `src/launch.rs`, `src/ui/draw.rs`, `src/ui/mod.rs`, `src/runtime/`. |
-| Chat central, ejecución durable, derivación automática por umbral, recuperación integral y política/traducción de idioma | Pendiente; son los siguientes frentes del programa. La coordinación MCP y el registro de eventos actuales no sustituyen el chat central ni la supervisión durable completa descrita en este plan. | F2–F3, F5–F7 y sus criterios de aceptación. |
+| Historial y eventos de procesos observados | Implementado parcialmente: los marcadores archivan PID, PPID, nombre, identidad, estado y transiciones con secuencia por sesión/set; conserva eventos al terminar el arnés o descubrir que murió, se recupera tras reiniciar claunch y aparece en el chat central, el mapa y `sessions --json`/MCP, con réplica SQLite y sondeo del daemon Unix. En Linux, compara el `boot_id` de la identidad de proceso y registra `local_process_lost_after_host_restart`; el chat/mapa lo separa de una finalización normal, muestra el último sondeo o fin observado en tiempo relativo y aclara que un trabajo remoto no está comprobado. El archivo JSON y SQLite conservan cada uno las 2.000 transiciones más recientes por conversación. No guarda argv ni salida por comando y el muestreo puede omitir procesos muy breves; faltan suscripciones, cobertura total y captura supervisada de ejecución/salida. | `src/data/process_history.rs`, `src/data/live.rs`, `src/data/mod.rs`, `src/launch.rs`, `src/ui/draw.rs`, `src/ui/mod.rs`, `src/runtime/`, `docs/supervisor.md`. |
+| Continuidad automática por umbral | Parcialmente implementada: selección de destino con métrica fresca, checkpoint, reserva durable de tarea, identidad MCP para el receptor, confirmación transaccional y recuperación de reservas tras reiniciar. Solo deriva tareas inequívocas cuando el origen y todos sus procesos observados terminaron y no hay un escritor vivo en la misma carpeta. El evaluador común también rechaza políticas apagadas, aunque se invoque directamente. El receptor se revisa por identidad: una sesión viva espera confirmación, y actividad previa sin confirmación queda pendiente con aviso en vez de relanzarse a ciegas. Los marcadores sin id de conversación se archivan bajo identidad provisional; al asociar el id real, claunch migra el historial local y deduplica eventos con claves estables. No detiene procesos activos; quedan por cubrir pausado/fencing supervisado, proveedores remotos y validación de caída/no duplicación. | `src/continuity.rs`, `src/coordination.rs`, `src/data/process_history.rs`, `src/ui/handoff_view.rs`, `src/handoff/`, `docs/continuidad.md`. |
+| Chat central y primeros adaptadores | Parcial: vista desde `i` que reanuda Codex, Claude u OpenCode, permite crear una conversación con el arnés de la fila seleccionada, alternar conversaciones, enviar texto, interrumpir y abrir la terminal del arnés. Al crear chat, el selector conecta opciones del arnés, catálogo disponible y modelos observados recientemente; Codex y Claude reciben el modelo seleccionado y OpenCode conserva su soporte existente. Codex App Server transmite historial, texto, herramientas, salida de comandos, exit code y solicitudes de permisos contestables desde la vista. Claude Code usa `--print` con entrada/salida `stream-json`, reanuda por session id, carga historial con el exportador sanitizado existente y transmite texto, uso de herramientas y resultados de Bash; su salida de comando se limita a 64 KiB. Para que la sesión no espere por un host de aprobación inexistente, la CLI Claude recibe `--permission-prompts none`; una acción que requiera permiso se deniega y se debe resolver en la terminal. `l` abre el log PTY reciente de la sesión activa con `r` para refrescarlo. Los mensajes MCP entrantes y una fotografía de tareas aparecen en la conversación; `t` abre la ficha navegable con estado, responsable, instrucciones y handoff pendiente. El usuario puede cambiar estados con `1`–`4` y reasignar con `a`, con eventos auditables y bloqueo durante un handoff pendiente. Los mensajes/tareas validan la identidad del miembro y muestran no leídos. Codex App Server supervisa comandos estructurados y OpenCode registra eventos Bash JSONL cuando incluyen comando, estado o salida; ambos persisten y restauran hasta 64 KiB por ejecución desde SQLite, con horas de inicio/fin observadas y expuestas al chat y a `coordination_command_executions_list`; los registros heredados conservan estado/salida y dejan esos tiempos como desconocidos. Claude reporta resultados Bash que aparezcan en el flujo, sin exit code salvo que venga del arnés. Los procesos recientes se muestran con estado y exit code observado. Faltan el host de aprobación Claude y los adaptadores Pi/Antigravity, historial propio para proveedores que no lo persisten, alta nueva con aprobación, captura PTY estructurada y el panel integral de ejecución. `cargo check --offline` y la instalación local offline con lockfile se completaron en Linux; la compilación macOS no se pudo repetir porque la Mac está fuera de red. | `src/chat/`, `src/ui/app.rs`, `src/ui/draw.rs`, `src/data/live.rs`, `src/coordination.rs`, `docs/chat.md`. |
+| Subagentes y mensajes de coordinación | Parcialmente implementado: las sesiones auxiliares usan rol `subagent`, conservan vínculo al principal y se abren en segundo plano en tmux. `coordination_message_send` y `coordination_cross_set_send` aceptan `delivery="principal"` (predeterminado, conserva el mensaje para el siguiente turno y no crea una conversación extra) o `delivery="subagent"` (elección explícita). La sesión principal con actividad viva no se sustituye; el mensaje espera en su buzón. `coordination_messages_read` expone estado, modo, motivo/error y respuesta; cada respuesta puede enlazarse al `notification_id` original con `reply_to`. `coordination_task_create` devuelve id de notificación, estado, motivo y error literal. `coordination_cross_set_reply` separa la respuesta registrada (`request_status`) del estado real de la notificación al solicitante y recupera el mismo id en reintentos idempotentes. Las sesiones externas se vinculan automáticamente solo cuando arnés y ruta pertenecen a un único miembro de un set activo; ante ambigüedad no se adivina. El estado `busy/idle` se sincroniza con lectores de arnés y agrega conversaciones vinculadas. `coordination_message_retry` informa si el modo principal sigue en buzón y solo crea una sub sesión si se solicita expresamente y el destino está disponible. El lanzador vuelve a resolver `claunch` desde `PATH` si el ejecutable capturado fue reemplazado; los scripts ya creados por una instancia antigua no cambian, por lo que esa instancia debe reiniciarse para generar scripts nuevos. Falta intercambio en vivo verificado con los tres arneses y foco de fondo fuera de tmux. | `src/coordination.rs`, `src/launch.rs`, `src/paths.rs`, `src/data/mod.rs`, `src/data/graph.rs`, `src/ui/draw.rs`, `src/mcp.rs`, `docs/mcp.md`. |
+| Mapa por set | Implementado en la TUI: `m` abre el mapa del set seleccionado independientemente del panel enfocado; `M` abre el mapa general, y dentro del mapa `g` cambia al general. El mapa por set filtra sesiones y conexiones; navegación, selección, apertura y handoff usan el mismo grafo filtrado que el dibujo. Las conexiones de coordinación muestran cola, entrega, respuesta o error con color y detalle; el mapa sigue refrescando mientras haya mensajes pendientes. Si no hay un set seleccionado, muestra una indicación. El inventario depende de que claunch haya registrado las sesiones bajo el set. | `src/ui/app.rs`, `src/ui/draw.rs`, `src/data/graph.rs`, `README.md`. |
+| Ejecución gestionada y política/traducción de idioma | Parcial. `L` configura locale, cumplimiento y Google opcional; Claude y Pi CLI reciben la instrucción mediante su argumento de sistema, Codex CLI mediante `developer_instructions` por invocación, y Codex App Server en `thread/start`/`thread/resume`. Los clientes MCP reciben una guía en `initialize`, y los traspasos manuales/automáticos la incluyen en su primer prompt y checkpoint. La traducción queda conectada al fin de turno de los chats integrados Codex, Claude y OpenCode; también encola los mensajes de coordinación recibidos en el chat central. Al reabrir, traduce la respuesta histórica más reciente de estos tres arneses sin recorrer todo el historial. Conserva el original y tiene timeout, límite local y verificación de marcadores. Con traducción activa, la TUI oculta la prosa pendiente del agente o miembro del set hasta tener traducción; cuando el proveedor falla, deja de ocultarla y marca explícitamente el mensaje como fallo de traducción. `v` alterna manualmente al original y a la traducción cuando existe. OpenCode integrado recibe la instrucción de idioma en el prompt de cada turno y participa en la traducción del chat central; no tiene un mensaje de sistema separado en este transporte. Antigravity recibe la política al conectar MCP claunch y descubre reglas de idioma existentes en `AGENTS.md`/`GEMINI.md`, pero claunch no las modifica por sesión. OpenCode externo aún no recibe instrucción por sesión. Aún faltan traducción para turnos externos, filtrado antes de persistir o exponer el evento a otros consumidores, evaluación real de calidad/coste/privacidad y una interfaz de proveedor/presupuesto completa. El supervisor tampoco reemplaza el ejecutor gestionado de F2. | `src/config.rs`, `src/launch.rs`, `src/handoff/`, `src/language.rs`, `src/mcp.rs`, `src/chat/`, `src/ui/app.rs`, `src/ui/draw.rs`, `docs/idioma.md`; F2–F3 y F6–F7. |
 
-F0-U y las primeras entregas de F4 ya están disponibles antes del chat central:
-el panel de uso conserva fuentes independientes por arnés, la estimación de
-contexto es informativa y no inicia servidores MCP, y las acciones de
-coordinación se limitan al set activo. El MCP puede enumerar y entregar el texto
-de skills locales como contexto, sin instalarlas ni ejecutarlas. F1–F3 y F5–F7
-siguen siendo necesarios para ofrecer chat integrado, ejecución supervisada,
-derivación automática, recuperación integral y traducción.
+**Verificación local del 2026-12-18 (Linux x86_64).** `cargo test --offline`:
+339 de 340 pruebas pasan. Se corrigieron 21 pruebas desactualizadas o
+dependientes del equipo: los fixtures de la TUI ahora fijan `scan_roots`
+(la lista de repos solo incluye repos dentro del ámbito configurado), las de
+grafo/demo reflejan que el mapa dibuja únicamente procesos vivos y usa la
+etiqueta del arnés, y la de marcadores ya no depende de que haya un supervisor
+real en marcha (`#[cfg(test)]` fuerza el sondeo local). Sigue fallando
+`data::external::tests::a_thread_that_passes_to_a_service_stops_being_external`
+(rama de simulación Windows de `src/data/external.rs`, archivo sin cambios en
+esta rama): no se ha diagnosticado; no hay evidencia de que sea regresión de
+esta rama. `claunch preflight`: PASS en CLI, MCP (29 herramientas), supervisor
+aislado y versiones de Claude 2.1.352, Codex 0.179.0, OpenCode 2.5.1 y
+Antigravity 1.5.32; Pi y los servicios/sesiones reales son `SKIP`. La limitación
+de aprobaciones de Claude Code (`--permission-prompts none`) se mantiene y está
+documentada en `docs/chat.md`. Mac de build sin red: sin compilación macOS.
+
+F0-U y las primeras entregas de F4 ya están disponibles: el panel de uso conserva
+fuentes independientes por arnés, la estimación de contexto es informativa y no
+inicia servidores MCP, y las acciones de coordinación se limitan al set activo.
+El MCP puede enumerar y entregar el texto de skills locales como contexto, sin
+instalarlas ni ejecutarlas. La presencia del chat integrado y del supervisor
+local no cierra F1–F3: faltan recuperación durable del turno, host de permisos,
+ejecutor uniforme y evidencia de caída. F5–F7 también siguen parciales en
+derivación con fencing, recuperación integral y traducción con evaluación y
+políticas completas.
 
 ### 11.1 Organización de código candidata
 
@@ -860,7 +925,7 @@ nuevo; proporcionar exportación o restauración compatible.
 
 | Decisión | Propuesta inicial | Resolver |
 |---|---|---|
-| Primer arnés con chat estructurado | Elegir por capacidad real, permisos y estabilidad de contrato; evaluar OpenCode entre los candidatos. | F0, antes de comprometer el adaptador de F3. |
+| Primer arnés con chat estructurado | Codex App Server como primer adaptador estructurado; su API está marcada experimental y requiere matriz de versión/capacidad. OpenCode y los demás se habilitan al verificar sus protocolos. | Resuelto para el primer corte de F3; revalidar por versión. |
 | Runtime de PTY e IPC en Rust | Comparar mantenimiento y soporte Linux/Windows; no añadir dependencias por intuición. | F0/F1. |
 | Cobertura total por arnés | Sólo anunciarla con ejecución canalizada/instrumentada y pruebas de hijos/desacople. | F0 y salida de F2/F3 por arnés. |
 | Principal y especialistas iniciales | Designación del usuario dentro de la propuesta de set concreta. | F4, antes de ejecutar el set. |

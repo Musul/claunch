@@ -1,10 +1,14 @@
 //! Dibujo de pantallas, modales y avisos.
 
+use std::collections::HashMap;
+
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Margin, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Paragraph, Wrap};
+use ratatui::widgets::{
+    Block, BorderType, Borders, List, ListItem, ListState as RatatuiListState, Paragraph, Wrap,
+};
 
 use super::app::*;
 use super::theme::{self, *};
@@ -57,7 +61,10 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         }) => draw_repo(f, app, body, key, list, filter, pick.is_some()),
         Some(Screen::PickRepo { list, filter, .. }) => draw_pick(f, app, body, list, filter),
         Some(Screen::SetEditor { set, row, name }) => draw_editor(f, app, body, *set, *row, name),
-        Some(Screen::Map { sel, window }) => draw_map(f, app, body, sel, *window),
+        Some(Screen::Map { sel, window, set }) => {
+            draw_map(f, app, body, sel, *window, set.as_deref())
+        }
+        Some(Screen::Chat { row }) => draw_chat(f, app, body, *row),
     }
     app.stack = stack;
     draw_footer(f, app, footer);
@@ -72,6 +79,385 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         draw_modal(f, app, area);
     }
     app.fx.process(f.buffer_mut(), area);
+}
+
+fn draw_chat(f: &mut Frame, app: &mut App, area: Rect, selected_row: usize) {
+    let [nav, conversation] =
+        Layout::horizontal([Constraint::Percentage(30), Constraint::Percentage(70)]).areas(area);
+    let mut items = app
+        .chat
+        .conversations
+        .iter()
+        .map(|chat| {
+            let mut spans = vec![
+                Span::styled(
+                    "codex  ",
+                    Style::new().fg(theme::harness_color(Harness::Codex)),
+                ),
+                Span::raw(chat.title.chars().take(26).collect::<String>()),
+            ];
+            if chat.unread_coordination > 0 {
+                spans.push(Span::styled(
+                    format!("  ●{}", chat.unread_coordination),
+                    Style::new().fg(AMBER).add_modifier(Modifier::BOLD),
+                ));
+            } else {
+                spans.push(Span::styled(" [abierto]", faint()));
+            }
+            ListItem::new(Line::from(spans))
+        })
+        .collect::<Vec<_>>();
+    let sessions = app
+        .catalog
+        .sessions
+        .iter()
+        .filter(|session| {
+            !app.chat
+                .conversations
+                .iter()
+                .any(|chat| chat.thread_id.as_deref() == Some(session.meta.id.as_str()))
+        })
+        .take(300)
+        .collect::<Vec<_>>();
+    items.extend(sessions.iter().map(|session| {
+        let tag = session.meta.harness.tag();
+        let title = session.meta.title();
+        let name = if title.chars().count() > 34 {
+            format!("{}…", title.chars().take(31).collect::<String>())
+        } else {
+            title.to_string()
+        };
+        let support = if session.meta.harness == Harness::Codex {
+            "[chat]"
+        } else {
+            "[externo]"
+        };
+        ListItem::new(Line::from(vec![
+            Span::styled(
+                format!("{tag:<7}"),
+                Style::new().fg(theme::harness_color(session.meta.harness)),
+            ),
+            Span::raw(name),
+            Span::styled(format!(" {support}"), faint()),
+        ]))
+    }));
+    let mut state = RatatuiListState::default();
+    if !items.is_empty() {
+        state.select(Some(selected_row.min(items.len() - 1)));
+    }
+    let count = items.len();
+    let nav_block = Block::bordered().title(" Chats y sesiones ");
+    let nav_inner = nav_block.inner(nav);
+    f.render_stateful_widget(
+        List::new(items)
+            .block(nav_block)
+            .highlight_style(Style::new().fg(BG).bg(ACCENT).add_modifier(Modifier::BOLD)),
+        nav,
+        &mut state,
+    );
+    if app.modal.is_none() && count > 0 {
+        app.hits.push(Hit {
+            list: ListId::ChatRows,
+            rect: nav_inner,
+            idx: None,
+            offset: 0,
+            item_h: 1,
+            count,
+        });
+    }
+
+    let [transcript, composer, status_area] = Layout::vertical([
+        Constraint::Fill(1),
+        Constraint::Length(5),
+        Constraint::Length(2),
+    ])
+    .areas(conversation);
+    if let Some(chat) = app.chat.selected() {
+        let title = format!(" {} · {} ", chat.title, chat.cwd.display());
+        let mut lines = Vec::new();
+        if chat.coordination_tasks_loaded {
+            lines.push(Line::from(Span::styled(
+                format!("Tareas del set · {}", chat.coordination_tasks.len()),
+                bold(AMBER),
+            )));
+            if chat.coordination_tasks.is_empty() {
+                lines.push(Line::from(Span::styled("Sin tareas asignadas.", faint())));
+            }
+            for task in chat.coordination_tasks.iter().take(12) {
+                let status = match task.status.as_str() {
+                    "todo" => "pendiente",
+                    "in_progress" => "en curso",
+                    "blocked" => "bloqueada",
+                    "done" => "lista",
+                    other => other,
+                };
+                let handoff = if task.pending_handoff {
+                    task.pending_handoff_to
+                        .as_deref()
+                        .map(|destination| match destination.split_once(" · ") {
+                            Some((name, harness)) => {
+                                format!(" · espera de recepción por {name} ({harness})")
+                            }
+                            None => format!(" · espera de recepción por {destination}"),
+                        })
+                        .unwrap_or_else(|| " · espera de recepción".to_string())
+                } else {
+                    String::new()
+                };
+                lines.push(Line::from(format!(
+                    "· [{status}] {} — {}{handoff}",
+                    task.title, task.assignee
+                )));
+            }
+            if chat.coordination_tasks.len() > 12 {
+                lines.push(Line::from(Span::styled(
+                    format!("… y {} tareas más", chat.coordination_tasks.len() - 12),
+                    faint(),
+                )));
+            }
+            lines.push(Line::raw(""));
+        }
+        lines.extend(
+            chat.messages
+                .iter()
+                .enumerate()
+                .flat_map(|(index, message)| {
+                    let translation_failed = chat.translation_failed(index);
+                    let strict_translation = app.cfg.language.auto_translate
+                        && (message.role == chat.assistant_role
+                            || message.role.starts_with("Set · "))
+                        && chat.show_translation
+                        && message.translation.is_none()
+                        && !translation_failed;
+                    let displayed = if strict_translation {
+                        "Respuesta original oculta mientras se traduce. Pulsa v para verla."
+                    } else if chat.show_translation {
+                        message.translation.as_deref().unwrap_or(&message.text)
+                    } else {
+                        &message.text
+                    };
+                    let role = if strict_translation {
+                        format!("{} · traducción pendiente", message.role)
+                    } else if translation_failed && chat.show_translation {
+                        format!("{} · traducción falló; original", message.role)
+                    } else if chat.show_translation && message.translation.is_some() {
+                        format!("{} · traducción", message.role)
+                    } else {
+                        message.role.clone()
+                    };
+                    std::iter::once(Line::from(Span::styled(format!("{role}:"), bold(ACCENT))))
+                        .chain(displayed.lines().map(|line| Line::from(line.to_string())))
+                        .chain(std::iter::once(Line::raw("")))
+                }),
+        );
+        let max_scroll = lines
+            .len()
+            .saturating_sub(transcript.height.saturating_sub(2) as usize);
+        let scroll = max_scroll
+            .saturating_sub(app.chat.scroll)
+            .min(u16::MAX as usize) as u16;
+        f.render_widget(
+            Paragraph::new(lines)
+                .block(Block::bordered().title(title))
+                .wrap(Wrap { trim: false })
+                .scroll((scroll, 0)),
+            transcript,
+        );
+        let composer_text = if app.chat.compose.is_empty() {
+            "Escribe un mensaje…"
+        } else {
+            &app.chat.compose
+        };
+        f.render_widget(
+            Paragraph::new(composer_text)
+                .block(Block::bordered().title(" Mensaje · Ctrl+Enter agrega línea "))
+                .wrap(Wrap { trim: false }),
+            composer,
+        );
+        let (process_status, processes_running) = chat_process_status(
+            &app.live,
+            &app.catalog,
+            &chat.executions,
+            chat.thread_id.as_deref(),
+            status_area.width as usize,
+        );
+        if processes_running {
+            app.needs_tick = true;
+        }
+        f.render_widget(
+            Paragraph::new(vec![
+                Line::from(Span::styled(chat.status.as_str(), dim())),
+                Line::from(Span::styled(
+                    util::truncate(&process_status, status_area.width as usize),
+                    faint(),
+                )),
+            ]),
+            status_area,
+        );
+    } else {
+        f.render_widget(Paragraph::new(vec![
+            Line::from(Span::styled("Chat centralizado", bold(ACCENT))),
+            Line::raw(""),
+            Line::raw("Elige una sesión Codex para reanudarla o pulsa n para crear una nueva."),
+            Line::raw("Claude, OpenCode, Antigravity y Pi siguen disponibles en su terminal mientras se implementan sus adaptadores."),
+        ]).block(Block::bordered().title(" Conversación ")).wrap(Wrap { trim: true }), transcript);
+        f.render_widget(
+            Paragraph::new("n nuevo Codex · Enter abrir · i integrar · Esc volver")
+                .block(Block::bordered().title(" Mensaje ")),
+            composer,
+        );
+        f.render_widget(
+            Paragraph::new(vec![
+                Line::from(Span::styled(app.chat.status.as_str(), dim())),
+                Line::from(Span::styled("Procesos: selecciona una sesión", faint())),
+            ]),
+            status_area,
+        );
+    }
+}
+
+fn chat_process_status(
+    live_sessions: &HashMap<String, crate::data::LiveSession>,
+    catalog: &crate::data::Catalog,
+    executions: &[crate::chat::CommandExecution],
+    thread_id: Option<&str>,
+    width: usize,
+) -> (String, bool) {
+    let Some(thread_id) = thread_id else {
+        return (
+            "Procesos: esperando identificación de la sesión".into(),
+            false,
+        );
+    };
+    let live = live_sessions.get(thread_id);
+    let archived = catalog.session(thread_id);
+    let processes = live
+        .map(|session| session.processes.as_slice())
+        .filter(|processes| !processes.is_empty())
+        .or_else(|| archived.map(|session| session.processes.as_slice()))
+        .unwrap_or_default();
+    let running = processes
+        .iter()
+        .filter(|process| process.state == "running")
+        .count();
+    let lost_on_restart = processes
+        .iter()
+        .filter(|process| {
+            archived
+                .is_some_and(|session| process_lost_on_restart(&session.process_events, process))
+        })
+        .count();
+    let latest_execution = executions
+        .iter()
+        .rev()
+        .find(|execution| matches!(execution.status.as_str(), "inProgress" | "running"))
+        .or_else(|| executions.last());
+    if processes.is_empty() {
+        if let Some(execution) = latest_execution {
+            return (
+                command_execution_label(execution, width),
+                matches!(execution.status.as_str(), "inProgress" | "running"),
+            );
+        }
+        return ("Procesos observados: ninguno".into(), false);
+    }
+    let mut recent = processes.iter().rev().take(3).map(|process| {
+        let state = match process.state.as_str() {
+            "running" => "activo",
+            "ended"
+                if archived.is_some_and(|session| {
+                    process_lost_on_restart(&session.process_events, process)
+                }) =>
+            {
+                "proceso local perdido al reiniciar; remoto sin comprobar"
+            }
+            "ended" => "finalizó",
+            "detached" => "separado",
+            _ => process.state.as_str(),
+        };
+        let exit = process
+            .exit_code
+            .map(|code| format!(" · exit {code}"))
+            .unwrap_or_default();
+        let activity_ms = if process.state == "ended" {
+            process.ended_ms.unwrap_or(process.last_seen_ms)
+        } else {
+            process.last_seen_ms
+        };
+        let activity_label = if process.state == "ended" {
+            "fin"
+        } else {
+            "visto"
+        };
+        let activity_time = util::relative_time(activity_ms, util::now_ms());
+        format!(
+            "{} {state} · pid {}{exit} · {activity_label} {activity_time}",
+            process.name, process.pid,
+        )
+    });
+    let first = recent.next().unwrap_or_default();
+    let details = std::iter::once(first)
+        .chain(recent)
+        .collect::<Vec<_>>()
+        .join(" | ");
+    if let Some(execution) = latest_execution {
+        (
+            command_execution_label(execution, width),
+            running > 0 || matches!(execution.status.as_str(), "inProgress" | "running"),
+        )
+    } else {
+        (
+            format!(
+                "Procesos observados: {details} · {lost_on_restart} procesos locales perdidos al reiniciar; estado remoto sin comprobar"
+            ),
+            running > 0,
+        )
+    }
+}
+
+fn process_lost_on_restart(
+    events: &[crate::data::process_history::ProcessEvent],
+    process: &crate::data::live::TrackedProcess,
+) -> bool {
+    events.iter().rev().any(|event| {
+        event.kind == "local_process_lost_after_host_restart"
+            && event.pid == process.pid
+            && event.process_start == process.proc_start
+    })
+}
+
+fn command_execution_label(execution: &crate::chat::CommandExecution, width: usize) -> String {
+    let state = match execution.status.as_str() {
+        "inProgress" | "running" => "ejecutándose",
+        "completed" if execution.exit_code.is_some_and(|code| code != 0) => "falló",
+        "completed" => "finalizó",
+        "failed" => "falló",
+        "declined" => "rechazado",
+        "interrupted" => "interrumpido",
+        other => other,
+    };
+    let exit = execution
+        .exit_code
+        .map(|code| format!(" · exit {code}"))
+        .unwrap_or_default();
+    let duration = execution
+        .duration_ms
+        .map(|ms| format!(" · {:.1}s", ms as f64 / 1000.0))
+        .unwrap_or_default();
+    let prefix = "Comando: ";
+    let observed = execution
+        .ended_ms
+        .or(execution.started_ms)
+        .map(|ms| format!(" · {}", util::relative_time(ms, util::now_ms())))
+        .unwrap_or_default();
+    let suffix = format!(" · {state}{exit}{duration}{observed}");
+    let command_width = width
+        .saturating_sub(util::width(prefix))
+        .saturating_sub(util::width(&suffix));
+    format!(
+        "{prefix}{}{suffix}",
+        util::truncate(&execution.command, command_width)
+    )
 }
 
 // ---------------------------------------------------------------- marco
@@ -259,6 +645,34 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
             ("⏎", "anclar"),
             ("esc", "volver"),
         ],
+        (Some(Modal::Proposals(_)), _) => vec![
+            ("↑↓", "propuesta"),
+            ("a", "aprobar y abrir"),
+            ("d", "rechazar"),
+            ("r", "actualizar"),
+            ("esc", "volver"),
+        ],
+        (Some(Modal::TaskBoard(m)), _) if m.assigning => {
+            vec![("↑↓", "responsable"), ("⏎", "asignar"), ("esc", "cancelar")]
+        }
+        (Some(Modal::TaskBoard(_)), _) => vec![
+            ("↑↓", "tarea"),
+            ("a", "reasignar"),
+            ("1-4", "cambiar estado"),
+            ("esc", "volver al chat"),
+        ],
+        (Some(Modal::OutputLog(_)), _) => vec![
+            ("↑↓", "desplazar"),
+            ("r", "actualizar salida"),
+            ("esc", "cerrar"),
+        ],
+        (Some(Modal::Language(_)), _) => vec![
+            ("↑↓", "campo"),
+            ("←→/espacio", "activar"),
+            ("tab", "siguiente"),
+            ("enter", "guardar"),
+            ("esc", "cancelar"),
+        ],
         (Some(Modal::Options(m)), _) => {
             let mut v = vec![("↑↓", "campo"), ("←→", "cambiar"), ("⏎", "confirmar")];
             // Solo donde se aplican los predeterminados: una sesión nueva.
@@ -291,9 +705,13 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
             Panel::Sets => vec![
                 ("↑↓", "mover"),
                 ("⏎", "abrir set"),
+                ("m", "mapa del set"),
+                ("M", "mapa general"),
                 ("e", "editar"),
                 ("n", "nuevo"),
                 ("d", "borrar"),
+                ("P", "propuestas"),
+                ("L", "idioma"),
                 ("⇥", "panel"),
                 ("/", "filtrar"),
                 ("?", "ayuda"),
@@ -304,10 +722,14 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
                     ("↑↓", "mover"),
                     ("⏎", "abrir"),
                     ("o", "opciones"),
+                    ("i", "chat central"),
                     ("⇥", "panel"),
                     ("/", "filtrar"),
-                    ("m", "mapa"),
+                    ("m", "mapa del set"),
+                    ("M", "mapa general"),
                     ("n", "nuevo set"),
+                    ("P", "propuestas"),
+                    ("L", "idioma"),
                 ];
                 // El bypass global es de Claude Code: sin él solo se ofrece para apagarlo.
                 if app.installed().contains(&Harness::Claude)
@@ -332,6 +754,7 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
                     ("↑↓", "mover"),
                     ("⏎", "abrir"),
                     ("o", "opciones"),
+                    ("i", "chat central"),
                     ("/", "filtrar"),
                     ("r", "refrescar"),
                     ("esc", "volver"),
@@ -355,10 +778,25 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
                 ("↑↓", "elegir sesión"),
                 ("⏎", "ir al repo"),
                 ("t", "ventana de tiempo"),
+                ("g", "mapa general"),
                 ("r", "refrescar"),
                 ("esc", "volver"),
             ]
         }
+        (None, Some(Screen::Chat { .. })) => vec![
+            ("↑↓", "sesiones"),
+            ("⏎", "abrir Codex"),
+            ("o", "abrir externo"),
+            ("n", "nuevo chat"),
+            ("t", "tareas del set"),
+            ("P", "propuestas del set"),
+            ("Ctrl+⏎", "nueva línea"),
+            ("⏎", "enviar"),
+            ("Ctrl+x", "interrumpir"),
+            ("v", "original/traducción"),
+            ("a/d", "aprobar/rechazar"),
+            ("esc", "volver"),
+        ],
         (None, Some(Screen::SetEditor { row, set, .. })) => {
             let entry_selected = app
                 .editor_rows(*set)
@@ -371,7 +809,7 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
                 ("a", "añadir"),
             ];
             if entry_selected {
-                v.push(("b", "anclar rama"));
+                v.extend([("b", "anclar rama"), ("p", "elegir principal")]);
             }
             v.extend([("⇧↑↓", "reordenar"), ("d", "quitar"), ("esc", "volver")]);
             v
@@ -1101,6 +1539,9 @@ fn draw_editor(
                 };
                 // El agente siempre, también Claude (el de una sesión concreta es el suyo).
                 let mut meta = vec![app.entry_harness(e).label().to_string(), what];
+                if e.lead {
+                    meta.push("★ principal".into());
+                }
                 // La shell solo se elige en Windows.
                 if cfg!(windows) {
                     meta.push(
@@ -1495,8 +1936,9 @@ fn status_word(st: Status) -> &'static str {
     }
 }
 
-/// Centros de las fichas (en celdas, relativos a `area`): elipse inicial y luego
-/// separación iterativa para que no se pisen. `sizes`: ancho y alto de cada ficha.
+/// Centros de las fichas (en celdas, relativos a `area`). Los grafos pequeños
+/// forman grupos compactos; los más grandes se expanden y se separan si se pisan.
+/// `sizes`: ancho y alto de cada ficha.
 fn map_layout(sizes: &[(f64, f64)], area: Rect) -> Vec<(f64, f64)> {
     let n = sizes.len();
     let (w, h) = (area.width as f64, area.height as f64);
@@ -1505,11 +1947,22 @@ fn map_layout(sizes: &[(f64, f64)], area: Rect) -> Vec<(f64, f64)> {
         return vec![(cx, cy)];
     }
     let max_w = sizes.iter().map(|s| s.0).fold(0.0, f64::max);
-    let rx = ((w - max_w) / 2.0 - 1.0).max(1.0);
-    let ry = ((h - 2.0) / 2.0 - 0.5).max(1.0);
+    let compactness = match n {
+        2 => 0.0,
+        3 => 0.38,
+        4..=6 => 0.68,
+        _ => 1.0,
+    };
+    let rx = (((w - max_w) / 2.0 - 1.0).max(1.0)) * compactness;
+    let ry = (((h - 2.0) / 2.0 - 0.5).max(1.0)) * compactness;
     let stagger = n > 10;
     let mut pos: Vec<(f64, f64)> = (0..n)
         .map(|i| {
+            if n == 2 {
+                let gap = 3.0;
+                let span = (sizes[0].0 + sizes[1].0) / 2.0 + gap;
+                return (cx + if i == 0 { -span / 2.0 } else { span / 2.0 }, cy);
+            }
             let a = -std::f64::consts::FRAC_PI_2 + std::f64::consts::TAU * i as f64 / n as f64;
             let k = if stagger && i % 2 == 1 { 0.55 } else { 1.0 };
             (cx + rx * k * a.cos(), cy + ry * k * a.sin())
@@ -1517,7 +1970,7 @@ fn map_layout(sizes: &[(f64, f64)], area: Rect) -> Vec<(f64, f64)> {
         .collect();
     let clamp = |p: &mut (f64, f64), s: (f64, f64)| {
         p.0 = p.0.clamp(s.0 / 2.0, (w - s.0 / 2.0).max(s.0 / 2.0));
-        p.1 = p.1.clamp(1.0, (h - 1.0).max(1.0));
+        p.1 = p.1.clamp(s.1 / 2.0, (h - s.1 / 2.0).max(s.1 / 2.0));
     };
     for _ in 0..400 {
         let mut moved = false;
@@ -1552,9 +2005,16 @@ fn map_layout(sizes: &[(f64, f64)], area: Rect) -> Vec<(f64, f64)> {
     pos
 }
 
-fn draw_map(f: &mut Frame, app: &mut App, area: Rect, sel: &mut Option<String>, window: usize) {
+fn draw_map(
+    f: &mut Frame,
+    app: &mut App,
+    area: Rect,
+    sel: &mut Option<String>,
+    window: usize,
+    set: Option<&str>,
+) {
     use ratatui::widgets::canvas::{Canvas, Line as CLine};
-    let g = app.graph(window);
+    let g = app.graph_for_set(window, set);
     let ms = app.started.elapsed().as_millis();
     let now = app.now_ms();
     let wlabel = MAP_WINDOWS[window.min(MAP_WINDOWS.len() - 1)].1;
@@ -1583,7 +2043,11 @@ fn draw_map(f: &mut Frame, app: &mut App, area: Rect, sel: &mut Option<String>, 
         (area, None)
     };
     let links = g.edges.len();
-    let mut block = widgets::panel("Mapa de sesiones", Some(g.nodes.len()), app.modal.is_none());
+    let title = set.map_or_else(
+        || "Mapa de sesiones".to_string(),
+        |name| format!("Mapa del set · {name}"),
+    );
+    let mut block = widgets::panel(&title, Some(g.nodes.len()), app.modal.is_none());
     block = block.title_bottom(Line::from(vec![
         Span::styled(
             format!(
@@ -1629,10 +2093,15 @@ fn draw_map(f: &mut Frame, app: &mut App, area: Rect, sel: &mut Option<String>, 
                 .min(inner.width)
         })
         .collect();
-    let sizes: Vec<(f64, f64)> = chip_ws.iter().map(|&w| (w as f64, 2.0)).collect();
+    let sizes: Vec<(f64, f64)> = chip_ws.iter().map(|&w| (w as f64, 5.0)).collect();
     let centers = map_layout(&sizes, inner);
     let hot_any = g.edges.iter().any(|e| now - e.last_ms < HOT_MS);
-    if hot_any || g.nodes.iter().any(|n| n.status == Status::Busy) {
+    if hot_any
+        || g.nodes.iter().any(|n| n.status == Status::Busy)
+        || g.edges
+            .iter()
+            .any(|e| matches!(e.delivery_status.as_deref(), Some("pending" | "launching")))
+    {
         app.needs_tick = true;
     }
 
@@ -1649,7 +2118,17 @@ fn draw_map(f: &mut Frame, app: &mut App, area: Rect, sel: &mut Option<String>, 
             return GREEN;
         }
         if e.coordination {
-            return ACCENT_SOFT;
+            if e.delivery_error.is_some() {
+                return RED;
+            }
+            return match e.delivery_status.as_deref() {
+                Some("pending") => AMBER,
+                Some("launching") => ACCENT,
+                Some("delivered") => ACCENT_SOFT,
+                Some("answered") | Some("linked") => GREEN,
+                _ if e.delivery_error.is_some() => RED,
+                _ => ACCENT_SOFT,
+            };
         }
         let base = if age < HOT_MS {
             hot
@@ -1713,46 +2192,65 @@ fn draw_map(f: &mut Frame, app: &mut App, area: Rect, sel: &mut Option<String>, 
             .round()
             .max(inner.x as f64) as u16;
         let left_x = left_x.min(inner.right().saturating_sub(cwid));
-        let top = (inner.y as f64 + y - 0.5).round().max(inner.y as f64) as u16;
-        let top = top.min(inner.bottom().saturating_sub(2));
-        let rect = Rect::new(left_x, top, cwid, 2.min(inner.height));
+        let top = (inner.y as f64 + y - 2.5).round().max(inner.y as f64) as u16;
+        let top = top.min(inner.bottom().saturating_sub(5));
+        let rect = Rect::new(left_x, top, cwid, 5.min(inner.height));
         let selected = Some(i) == si;
         let bg = if selected { SURFACE_HI } else { SURFACE };
-        f.render_widget(ratatui::widgets::Clear, rect);
-        f.buffer_mut().set_style(rect, Style::new().bg(bg));
-        let (icon, istyle) = status_icon(node.status, ms);
-        let gutter = if selected {
-            Span::styled("▌", accent())
-        } else {
-            Span::raw(" ")
-        };
-        let tw = cwid.saturating_sub(4) as usize;
-        let l1 = vec![
-            gutter.clone(),
-            Span::styled(format!("{icon} "), istyle),
-            Span::styled(
-                util::truncate(&node.label, tw),
-                if selected { bold(TEXT) } else { text() },
-            ),
-        ];
+        let border = if selected { ACCENT } else { TEXT_FAINT };
         let mut sub = node.sub.clone();
         if node.subagents > 0 {
             sub = format!("↳{} · {sub}", node.subagents);
         }
-        let l2 = vec![
-            gutter,
-            Span::styled(format!("  {}", util::truncate(&sub, tw)), faint()),
-        ];
+        let connections: Vec<_> = g
+            .edges
+            .iter()
+            .filter(|edge| edge.from == i || edge.to == i)
+            .collect();
+        let messages = connections.iter().map(|edge| edge.count).sum::<u32>();
+        let (icon, istyle) = status_icon(node.status, ms);
+        let status = format!(
+            "{icon} {}  ·  {} conexiones  ·  {messages} mensajes",
+            status_word(node.status),
+            connections.len()
+        );
+        let content = Rect::new(left_x, top, cwid, 5.min(inner.height));
+        f.render_widget(ratatui::widgets::Clear, rect);
+        f.buffer_mut().set_style(rect, Style::new().bg(bg));
         f.render_widget(
-            Paragraph::new(vec![Line::from(l1), Line::from(l2)]).style(Style::new().bg(bg)),
-            rect,
+            Block::default()
+                .borders(Borders::ALL)
+                .border_type(BorderType::Rounded)
+                .border_style(Style::new().fg(border))
+                .style(Style::new().bg(bg)),
+            content,
+        );
+        let body = Rect::new(
+            left_x.saturating_add(1),
+            top.saturating_add(1),
+            cwid.saturating_sub(2),
+            3,
+        );
+        let tw = body.width as usize;
+        let l1 = Line::from(vec![
+            Span::styled(format!("{icon} "), istyle),
+            Span::styled(
+                util::truncate(&node.label, tw.saturating_sub(2)),
+                bold(TEXT),
+            ),
+        ]);
+        let l2 = Line::from(Span::styled(util::truncate(&sub, tw), faint()));
+        let l3 = Line::from(Span::styled(util::truncate(&status, tw), dim()));
+        f.render_widget(
+            Paragraph::new(vec![l1, l2, l3]).style(Style::new().bg(bg)),
+            body,
         );
         app.hits.push(Hit {
             list: ListId::MapNodes,
             rect,
             idx: Some(i),
             offset: 0,
-            item_h: 2,
+            item_h: 5,
             count: n,
         });
     }
@@ -1886,10 +2384,19 @@ fn draw_map_detail(
                 if !processes.is_empty() {
                     let running = processes.iter().filter(|p| p.state == "running").count();
                     let ended = processes.iter().filter(|p| p.state == "ended").count();
+                    let lost_on_restart = archived.map_or(0, |session| {
+                        processes
+                            .iter()
+                            .filter(|process| {
+                                process_lost_on_restart(&session.process_events, process)
+                            })
+                            .count()
+                    });
                     let detached = processes.iter().filter(|p| p.state == "detached").count();
                     lines.push(Line::from(Span::styled(
                         format!(
-                            "Procesos · {running} activos · {ended} finalizados · {detached} separados"
+                            "Procesos · {running} activos · {} finalizados · {detached} separados · {lost_on_restart} locales perdidos al reiniciar",
+                            ended.saturating_sub(lost_on_restart)
                         ),
                         bold(TEXT_DIM),
                     )));
@@ -1903,10 +2410,28 @@ fn draw_map_detail(
                             .exit_code
                             .map(|code| format!(" · exit {code}"))
                             .unwrap_or_default();
+                        let state = if archived.is_some_and(|session| {
+                            process_lost_on_restart(&session.process_events, proc)
+                        }) {
+                            "local perdido al reiniciar; remoto sin comprobar"
+                        } else {
+                            proc.state.as_str()
+                        };
+                        let activity_ms = if proc.state == "ended" {
+                            proc.ended_ms.unwrap_or(proc.last_seen_ms)
+                        } else {
+                            proc.last_seen_ms
+                        };
+                        let activity_label = if proc.state == "ended" {
+                            "fin"
+                        } else {
+                            "visto"
+                        };
+                        let activity_time = util::relative_time(activity_ms, now);
                         lines.push(Line::from(Span::styled(
                             format!(
-                                "↳ {} · pid {} · {}{}{}",
-                                proc.name, proc.pid, proc.state, exit, set
+                                "↳ {} · pid {} · {}{}{} · {activity_label} {activity_time}",
+                                proc.name, proc.pid, state, exit, set,
                             ),
                             dim(),
                         )));
@@ -1942,6 +2467,49 @@ fn draw_map_detail(
                     "sin mensajes con otras sesiones",
                     faint(),
                 )));
+            } else {
+                for edge in mine.iter().filter(|edge| edge.coordination).take(8) {
+                    let outgoing = edge.from == i;
+                    let other = if outgoing { edge.to } else { edge.from };
+                    let arrow = if outgoing { "→" } else { "←" };
+                    let state = match edge.delivery_status.as_deref() {
+                        Some("pending") if edge.delivery_error.is_some() => "error al iniciar",
+                        Some("pending") if edge.target_activity.as_deref() == Some("busy") => {
+                            "pendiente · receptor ocupado"
+                        }
+                        Some("pending") if edge.target_activity.as_deref() == Some("waiting") => {
+                            "pendiente · receptor espera entrada"
+                        }
+                        Some("pending") => "pendiente",
+                        Some("launching") => "abriendo receptor",
+                        Some("delivered") => "entregado · sin respuesta aún",
+                        Some("answered") => "respondido",
+                        Some("failed") => "falló",
+                        Some("linked") => "vinculado",
+                        _ => "estado desconocido",
+                    };
+                    let mut detail = format!(
+                        "{arrow} {} · {state}",
+                        util::truncate(&g.nodes[other].label, w.saturating_sub(28))
+                    );
+                    if let Some(error) = edge.delivery_error.as_deref() {
+                        detail.push_str(" · error: ");
+                        detail.push_str(&util::truncate(
+                            error,
+                            w.saturating_sub(util::width(&detail)),
+                        ));
+                    }
+                    let color = if edge.delivery_error.is_some() {
+                        RED
+                    } else {
+                        match edge.delivery_status.as_deref() {
+                            Some("pending" | "launching") => AMBER,
+                            Some("answered" | "linked") => GREEN,
+                            _ => TEXT_DIM,
+                        }
+                    };
+                    lines.push(Line::from(Span::styled(detail, Style::new().fg(color))));
+                }
             }
             let room = (inner.height as usize).saturating_sub(lines.len() + 5);
             let (claude, _, _) = map_colors();
@@ -2044,9 +2612,321 @@ fn draw_modal(f: &mut Frame, app: &mut App, area: Rect) {
         Modal::Usage(m) => super::limits_view::draw_panel(f, area, app, m),
         Modal::Handoff(m) => super::handoff_view::draw_modal(f, area, app, m),
         Modal::BranchPicker(m) => draw_branch_picker(f, area, app, m),
+        Modal::Proposals(m) => draw_proposals(f, area, m),
+        Modal::TaskBoard(m) => draw_task_board(f, area, m),
+        Modal::Language(m) => draw_language(f, area, m),
+        Modal::OutputLog(m) => draw_output_log(f, area, m),
     };
     app.fx.modal(rect);
     app.modal = Some(modal);
+}
+
+fn draw_output_log(f: &mut Frame, area: Rect, modal: &OutputLogModal) -> Rect {
+    let rect = widgets::centered(area, 112, 26.min(area.height.saturating_sub(2)));
+    let title = Line::from(vec![
+        Span::styled(" ▤ ", bold(ACCENT)),
+        Span::styled(
+            format!("Salida de terminal · {}", modal.session),
+            bold(TEXT),
+        ),
+    ]);
+    let inner = widgets::modal_frame(f, rect, title, ACCENT);
+    let mut lines = vec![Line::from(Span::styled(
+        format!(
+            "Log de sesión · {} / {} bytes · la salida capturada puede incluir texto de varias herramientas",
+            modal.cursor, modal.total
+        ),
+        faint(),
+    ))];
+    if let Some(error) = &modal.error {
+        lines.push(Line::from(Span::styled(error, Style::new().fg(AMBER))));
+    } else if modal.content.is_empty() {
+        lines.push(Line::from(Span::styled(
+            "Todavía no hay salida capturada.",
+            faint(),
+        )));
+    } else {
+        lines.extend(modal.content.lines().map(Line::raw));
+    }
+    f.render_widget(
+        Paragraph::new(lines)
+            .wrap(Wrap { trim: false })
+            .scroll((modal.scroll, 0)),
+        inner,
+    );
+    rect
+}
+
+fn draw_proposals(f: &mut Frame, area: Rect, modal: &ProposalQueueModal) -> Rect {
+    let rect = widgets::centered(area, 112, 24.min(area.height.saturating_sub(2)));
+    let title = Line::from(vec![
+        Span::styled(" ◈ ", bold(ACCENT)),
+        Span::styled(
+            if modal.identity.is_some() {
+                "Propuestas del set actual"
+            } else {
+                "Propuestas de agentes"
+            },
+            bold(TEXT),
+        ),
+        Span::styled(format!(" · {} pendientes", modal.proposals.len()), faint()),
+    ]);
+    let inner = widgets::modal_frame(f, rect, title, ACCENT);
+    if modal.proposals.is_empty() {
+        f.render_widget(
+            Paragraph::new(Span::styled("No hay propuestas pendientes.", faint())),
+            inner,
+        );
+        return rect;
+    }
+    let list_height = (modal.proposals.len().min(5) as u16 + 1).min(inner.height / 2);
+    let [list_area, detail_area] =
+        Layout::vertical([Constraint::Length(list_height), Constraint::Min(3)]).areas(inner);
+    let selected = modal.selected.min(modal.proposals.len() - 1);
+    let items: Vec<ListItem> = modal
+        .proposals
+        .iter()
+        .enumerate()
+        .map(|(i, p)| {
+            let prefix = if i == selected { "▌ " } else { "  " };
+            ListItem::new(Line::from(vec![
+                Span::styled(prefix, accent()),
+                Span::styled(
+                    format!("{} · ", p.set_name),
+                    if i == selected { bold(TEXT) } else { text() },
+                ),
+                Span::styled(
+                    util::truncate(&p.title, 48),
+                    if i == selected { bold(TEXT) } else { text() },
+                ),
+                Span::styled(format!(" · {}", p.author), faint()),
+            ]))
+        })
+        .collect();
+    let mut state = RatatuiListState::default();
+    state.select(Some(selected));
+    f.render_stateful_widget(List::new(items), list_area, &mut state);
+
+    let p = &modal.proposals[selected];
+    let mut details = vec![Line::from(vec![Span::styled(
+        format!("{} · {} · por {}", p.kind, p.set_name, p.author),
+        bold(ACCENT),
+    )])];
+    if p.kind == "set" {
+        match serde_json::from_str::<crate::config::SessionSet>(&p.body) {
+            Ok(set) => {
+                details.push(Line::from(Span::styled(
+                    format!("Set «{}» · {} miembros", set.name, set.entries.len()),
+                    text(),
+                )));
+                for entry in set.entries.iter().take(4) {
+                    let repo = std::path::Path::new(&entry.repo)
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or(&entry.repo);
+                    let branch = entry
+                        .branch
+                        .as_deref()
+                        .map(|b| format!(" · rama {b}"))
+                        .unwrap_or_default();
+                    let principal = if entry.lead { " · principal" } else { "" };
+                    let session = match &entry.session {
+                        SessionRef::New => "nueva".to_string(),
+                        SessionRef::Latest => "última".to_string(),
+                        SessionRef::Id(id) => format!("retoma {}", &id[..id.len().min(8)]),
+                    };
+                    details.push(Line::from(Span::styled(
+                        util::truncate(
+                            &format!(
+                                "• {repo} · {} · {session}{branch}{principal}",
+                                entry.harness.label()
+                            ),
+                            inner.width as usize,
+                        ),
+                        dim(),
+                    )));
+                }
+                if set.entries.len() > 4 {
+                    details.push(Line::from(Span::styled(
+                        format!("… y {} miembros más", set.entries.len() - 4),
+                        faint(),
+                    )));
+                }
+            }
+            Err(_) => details.push(Line::from(Span::styled(
+                "El contenido de la propuesta no se pudo interpretar.",
+                dim(),
+            ))),
+        }
+    } else {
+        details.push(Line::from(Span::styled(
+            util::truncate(&p.body, inner.width as usize),
+            dim(),
+        )));
+    }
+    details.push(Line::from(Span::styled(
+        format!(
+            "ID {} · creada {}",
+            p.id,
+            util::relative_time(p.created_ms, util::now_ms())
+        ),
+        faint(),
+    )));
+    f.render_widget(
+        Paragraph::new(details).wrap(Wrap { trim: true }),
+        detail_area,
+    );
+    rect
+}
+
+fn draw_task_board(f: &mut Frame, area: Rect, modal: &TaskBoardModal) -> Rect {
+    let rect = widgets::centered(area, 112, 24.min(area.height.saturating_sub(2)));
+    let title = Line::from(vec![
+        Span::styled(" ◉ ", bold(ACCENT)),
+        Span::styled("Tareas del set", bold(TEXT)),
+        Span::styled(format!(" · {}", modal.tasks.len()), faint()),
+    ]);
+    let inner = widgets::modal_frame(f, rect, title, ACCENT);
+    if modal.tasks.is_empty() {
+        f.render_widget(
+            Paragraph::new(Span::styled(
+                "Este set todavía no tiene tareas asignadas.",
+                faint(),
+            )),
+            inner,
+        );
+        return rect;
+    }
+    let list_height = (modal.tasks.len().min(6) as u16 + 1).min(inner.height / 2);
+    let [list_area, detail_area] =
+        Layout::vertical([Constraint::Length(list_height), Constraint::Min(3)]).areas(inner);
+    let selected = modal.selected.min(modal.tasks.len() - 1);
+    let items = modal
+        .tasks
+        .iter()
+        .enumerate()
+        .map(|(index, task)| {
+            let prefix = if index == selected { "▌ " } else { "  " };
+            let status = match task.status.as_str() {
+                "todo" => "pendiente",
+                "in_progress" => "en curso",
+                "blocked" => "bloqueada",
+                "done" => "lista",
+                other => other,
+            };
+            ListItem::new(Line::from(vec![
+                Span::styled(prefix, accent()),
+                Span::styled(format!("[{status}] "), faint()),
+                Span::styled(util::truncate(&task.title, 66), text()),
+                Span::styled(format!(" · {}", task.assignee), faint()),
+            ]))
+        })
+        .collect::<Vec<_>>();
+    let mut state = RatatuiListState::default();
+    state.select(Some(selected));
+    f.render_stateful_widget(List::new(items), list_area, &mut state);
+
+    let task = &modal.tasks[selected];
+    let mut details = vec![Line::from(vec![
+        Span::styled(task.title.clone(), bold(ACCENT)),
+        Span::styled(format!(" · responsable {}", task.assignee), faint()),
+    ])];
+    details.push(Line::raw(format!("ID {}", task.task_id)));
+    if modal.assigning {
+        details.push(Line::from(Span::styled(
+            "Selecciona un miembro del set para asignar esta tarea:",
+            bold(ACCENT),
+        )));
+        for (index, member) in modal.members.iter().enumerate() {
+            let selected = index == modal.member_selected;
+            details.push(Line::from(vec![
+                Span::styled(if selected { "▌ " } else { "  " }, accent()),
+                Span::styled(
+                    format!("{} · {}", member.name, member.harness),
+                    if selected { bold(TEXT) } else { dim() },
+                ),
+            ]));
+        }
+    }
+    if task.pending_handoff {
+        details.push(Line::from(Span::styled(
+            task.pending_handoff_to.as_deref().map_or_else(
+                || "Transferencia pendiente de confirmación del receptor.".to_string(),
+                |destination| format!("Transferencia pendiente de confirmación por {destination}."),
+            ),
+            bold(AMBER),
+        )));
+        details.push(Line::from(Span::styled(
+            "Los cambios de estado se habilitan al confirmar o cancelar el traspaso.",
+            faint(),
+        )));
+    }
+    details.push(Line::raw(""));
+    details.extend(
+        modal
+            .instructions
+            .lines()
+            .map(|line| Line::raw(line.to_string())),
+    );
+    f.render_widget(
+        Paragraph::new(details).wrap(Wrap { trim: true }),
+        detail_area,
+    );
+    rect
+}
+
+fn draw_language(f: &mut Frame, area: Rect, modal: &LanguageModal) -> Rect {
+    let rect = widgets::centered(area, 76, 14);
+    let title = Line::from(vec![
+        Span::styled(" 文 ", bold(ACCENT)),
+        Span::styled("Idioma y traducción", bold(TEXT)),
+    ]);
+    let inner = widgets::modal_frame(f, rect, title, ACCENT);
+    let rows = [
+        format!("Idioma preferido   {}", modal.locale.value),
+        format!(
+            "Exigir idioma      {}",
+            if modal.enforce { "[x]" } else { "[ ]" }
+        ),
+        format!(
+            "Traducir respuestas {}",
+            if modal.auto_translate { "[x]" } else { "[ ]" }
+        ),
+        "Guardar preferencias".to_string(),
+    ];
+    let mut lines = rows
+        .iter()
+        .enumerate()
+        .map(|(i, row)| {
+            Line::from(vec![
+                Span::styled(if i == modal.selected { "▌ " } else { "  " }, accent()),
+                Span::styled(
+                    row.clone(),
+                    if i == modal.selected {
+                        bold(TEXT)
+                    } else {
+                        text()
+                    },
+                ),
+                if i == 0 && modal.selected == 0 {
+                    Span::styled("▏", accent())
+                } else {
+                    Span::raw("")
+                },
+            ])
+        })
+        .collect::<Vec<_>>();
+    lines.push(Line::raw(""));
+    lines.push(Line::from(Span::styled(
+        "Google Cloud Translation requiere CLAUNCH_GOOGLE_TRANSLATE_API_KEY.",
+        faint(),
+    )));
+    lines.push(Line::from(Span::styled(
+        "Al activarlo, el texto de respuestas Codex se envía a Google al terminar cada turno.",
+        dim(),
+    )));
+    f.render_widget(Paragraph::new(std::mem::take(&mut lines)), inner);
+    rect
 }
 
 fn draw_branch_picker(f: &mut Frame, area: Rect, app: &App, m: &BranchPickerModal) -> Rect {
@@ -2151,7 +3031,11 @@ fn draw_options(f: &mut Frame, area: Rect, m: &OptionsModal) -> Rect {
                 spans.extend(input.spans(focused, placeholder, value_w.min(36)));
             }
         }
-        let hint = field.hint();
+        let hint = if field.id == FieldId::Model && m.model_catalog_rx.is_some() {
+            "consultando modelos disponibles…"
+        } else {
+            field.hint()
+        };
         if focused && !hint.is_empty() {
             let used: usize = spans.iter().map(|s| s.width()).sum();
             if used + 4 + util::width(hint) <= w {
@@ -2169,10 +3053,10 @@ fn draw_options(f: &mut Frame, area: Rect, m: &OptionsModal) -> Rect {
         ),
     ]));
     lines.push(Line::raw(""));
-    let action = if matches!(m.purpose, OptPurpose::Entry { .. }) {
-        "Guardar en el set"
-    } else {
-        "Abrir"
+    let action = match m.purpose {
+        OptPurpose::Entry { .. } => "Guardar en el set",
+        OptPurpose::Chat { .. } => "Iniciar chat",
+        _ => "Abrir",
     };
     lines.push(Line::from(vec![
         Span::styled(
@@ -2378,6 +3262,7 @@ fn draw_help(f: &mut Frame, area: Rect) -> Rect {
             "Global",
             &[
                 ("m", "mapa: cómo se comunican las sesiones"),
+                ("L", "idioma fijo y traducción del chat Codex"),
                 ("B", "bypass global de permisos de Claude (settings.json)"),
                 ("q  ctrl+c", "salir"),
             ],

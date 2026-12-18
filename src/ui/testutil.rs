@@ -38,7 +38,6 @@ pub fn test_env(installed: &[Harness]) -> Env {
         problems: Default::default(),
         git_bash: None,
         terminal: crate::launch::Terminal::Unavailable,
-        self_exe: PathBuf::from("claunch"),
         general: crate::config::General::default(),
     }
 }
@@ -90,6 +89,7 @@ pub fn fixture_with(
     }
     let mut cfg = Config::default();
     cfg.general.animations = false;
+    cfg.general.scan_roots = vec![base.to_string_lossy().into_owned()];
     let mut app = App::new(cfg, None, None);
     app.env = Ok(test_env(installed));
     app.catalog = Arc::new(Catalog::build(&metas, &[]));

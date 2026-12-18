@@ -148,10 +148,16 @@ fn event_loop(
                     app.progress = None;
                     app.sync_lists();
                 }
+                WorkerMsg::RefreshComplete => {
+                    if let Some(set) = app.pending_set_refresh.take() {
+                        app.launch_set_after_refresh(set, false);
+                    }
+                }
                 WorkerMsg::Live(l) => app.live = l,
                 WorkerMsg::Aliases(a) => app.aliases = a,
                 WorkerMsg::Limits(h, st) => {
                     app.limits.insert(h, st);
+                    app.update_continuity(h);
                 }
                 // Con un filtro escrito, las filas que coinciden pueden cambiar.
                 WorkerMsg::Prompts(p) => {
@@ -303,6 +309,7 @@ fn load_blocking(cfg: Config, cfg_error: Option<String>, usage: bool) -> anyhow:
                 app.limits.insert(h, st);
             }
             Ok(WorkerMsg::Prompts(p)) => app.prompts = p,
+            Ok(WorkerMsg::RefreshComplete) => {}
             Ok(WorkerMsg::Progress { .. }) => saw_progress = true,
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
                 anyhow::bail!("el indexador terminó sin catálogo")

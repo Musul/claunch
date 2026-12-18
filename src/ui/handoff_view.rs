@@ -9,6 +9,7 @@
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::sync::{Arc, Weak};
+use std::time::{Duration, Instant};
 
 use ratatui::Frame;
 use ratatui::crossterm::event::{KeyCode, KeyEvent};
@@ -32,6 +33,65 @@ use crate::{paths, util};
 
 /// Más allá de esto, mandar el historial entero a Pi (sin herramientas) se avisa.
 const PI_INLINE_WARN: usize = 100 * 1024;
+
+fn source_quiescent(
+    app: &App,
+    session: &Session,
+    session_id: &str,
+    run_id: &str,
+    member_id: &str,
+    repo: &std::path::Path,
+) -> bool {
+    if !session.cwd_exists
+        || app.live.contains_key(session_id)
+        || session.processes.is_empty()
+        || session
+            .processes
+            .iter()
+            .any(|process| process.state != "ended")
+        || session.processes.iter().any(|process| {
+            process
+                .coordination_run_id
+                .as_deref()
+                .is_some_and(|id| id != run_id)
+                || process
+                    .coordination_member_id
+                    .as_deref()
+                    .is_some_and(|id| id != member_id)
+        })
+    {
+        return false;
+    }
+    let root_key = paths::key(repo);
+    !app.live.values().any(|live| {
+        if live.session_id == session_id {
+            return true;
+        }
+        let cwd_key = paths::key(std::path::Path::new(&live.cwd));
+        cwd_key == root_key || cwd_key.starts_with(&format!("{root_key}{}", paths::SEP))
+    })
+}
+
+fn destination_has_capacity(
+    app: &App,
+    destination: Harness,
+    policy: &crate::config::ContinuityPolicy,
+    now_ms: i64,
+) -> bool {
+    if !app.installed().contains(&destination)
+        || !matches!(&app.env, Ok(env) if env.command(destination).is_ok())
+    {
+        return false;
+    }
+    let Some(usage) = app.limits.get(&destination).and_then(|state| state.usage()) else {
+        return false;
+    };
+    let age = now_ms.saturating_sub(usage.fetched_ms);
+    age >= 0
+        && age <= i64::from(policy.max_metric_age_seconds).saturating_mul(1_000)
+        && crate::continuity::selected_percent(usage, policy.window_selection, now_ms)
+            .is_some_and(|pct| pct <= f64::from(policy.destination_max_used_percent))
+}
 
 /// Estado del modal «Continuar en…».
 #[derive(Debug)]
@@ -65,6 +125,19 @@ struct Job {
     cwd: PathBuf,
     label: String,
     title: String,
+    auto: Option<AutoTransfer>,
+}
+
+#[derive(Debug, Clone)]
+struct AutoTransfer {
+    source_session_id: String,
+    source_run_id: String,
+    source_member_id: String,
+    repo: PathBuf,
+    task_id: String,
+    idempotency_key: String,
+    max_hops: u8,
+    prepared: Option<crate::coordination::PreparedTaskHandoff>,
 }
 
 /// Lo que el traspaso guarda entre teclas y `tick`. Vive en `App::handoff`.
@@ -80,6 +153,10 @@ pub struct HandoffState {
     /// puede no tener las sesiones más recientes (se guarda cada 20 s) ni las
     /// de un agente recién activado, y con él se podarían enlaces vivos.
     indexed: bool,
+    last_auto_poll: Instant,
+    auto_attempts: std::collections::HashMap<String, Instant>,
+    launched_transfers: std::collections::HashSet<String>,
+    unresolved_transfers: std::collections::HashSet<String>,
 }
 
 impl Default for HandoffState {
@@ -89,6 +166,10 @@ impl Default for HandoffState {
             jobs: Vec::new(),
             seen: Weak::new(),
             indexed: false,
+            last_auto_poll: Instant::now(),
+            auto_attempts: std::collections::HashMap::new(),
+            launched_transfers: std::collections::HashSet::new(),
+            unresolved_transfers: std::collections::HashSet::new(),
         }
     }
 }
@@ -231,6 +312,7 @@ impl App {
             title: m.title.clone(),
             folder: s.launch_cwd.to_string_lossy().into_owned(),
             dest,
+            language_instruction: self.cfg.language.instruction(),
             template: m.template,
             one_line,
             base: self.handoff.base.clone(),
@@ -250,6 +332,7 @@ impl App {
             cwd: s.launch_cwd.clone(),
             label,
             title: m.title,
+            auto: None,
         });
         self.toast(ToastKind::Info, "Exportando la conversación…");
     }
@@ -306,9 +389,420 @@ impl App {
         }
     }
 
+    /// Ejecuta la derivación por cuota solo cuando la política está activada,
+    /// hay una tarea inequívoca y el proceso origen ya terminó.
+    pub(crate) fn poll_auto_continuity(&mut self) {
+        let now = Instant::now();
+        if now.duration_since(self.handoff.last_auto_poll) < Duration::from_millis(750) {
+            return;
+        }
+        self.handoff.last_auto_poll = now;
+        if self.read_only || self.demo || self.dry_run.is_some() || !self.loaded {
+            return;
+        }
+
+        let now_ms = self.now_ms();
+        let installed = self.installed();
+        let pending = match crate::coordination::Store::pending_task_handoffs() {
+            Ok(pending) => pending,
+            Err(error) => {
+                crate::warn_log!("continuidad: no se pudieron recuperar handoffs: {error:#}");
+                Vec::new()
+            }
+        };
+        for prepared in pending {
+            if self
+                .handoff
+                .launched_transfers
+                .contains(&prepared.transfer_id)
+                || self
+                    .handoff
+                    .jobs
+                    .iter()
+                    .any(|job| job.session == prepared.source_session_id)
+            {
+                continue;
+            }
+            let destination_live = self.live.values().any(|session| {
+                session.coordination_run_id.as_deref() == Some(prepared.identity.run_id.as_str())
+                    && session.coordination_member_id.as_deref()
+                        == Some(prepared.identity.member_id.as_str())
+            });
+            if destination_live {
+                continue;
+            }
+            match crate::coordination::Store::member_has_observed_processes(
+                &prepared.identity.run_id,
+                &prepared.identity.member_id,
+            ) {
+                Ok(false) => {}
+                Ok(true) => {
+                    if self
+                        .handoff
+                        .unresolved_transfers
+                        .insert(prepared.transfer_id.clone())
+                    {
+                        self.toast(
+                            super::app::ToastKind::Warn,
+                            "El receptor ya inició procesos pero no confirmó el handoff; claunch no lo relanzará automáticamente para evitar duplicar trabajo",
+                        );
+                        crate::warn_log!(
+                            "continuidad: handoff {} tiene actividad previa sin confirmación; requiere revisión explícita",
+                            prepared.transfer_id
+                        );
+                    }
+                    continue;
+                }
+                Err(error) => {
+                    if self
+                        .handoff
+                        .unresolved_transfers
+                        .insert(prepared.transfer_id.clone())
+                    {
+                        crate::warn_log!(
+                            "continuidad: no se pudo comprobar actividad previa del handoff {}; no se relanzará a ciegas: {error:#}",
+                            prepared.transfer_id
+                        );
+                    }
+                    continue;
+                }
+            }
+            let Some(session) = self.catalog.session(&prepared.source_session_id).cloned() else {
+                continue;
+            };
+            let Some(policy) = self.cfg.continuity.policy(session.meta.harness).cloned() else {
+                continue;
+            };
+            if !policy.destinations.contains(&prepared.destination) {
+                if let Err(error) =
+                    crate::coordination::Store::cancel_task_handoff(&prepared.transfer_id)
+                {
+                    crate::warn_log!(
+                        "continuidad: no se pudo cancelar un destino revocado: {error:#}"
+                    );
+                }
+                continue;
+            }
+            if !destination_has_capacity(self, prepared.destination, &policy, now_ms) {
+                continue;
+            }
+            let repo = self
+                .catalog
+                .repo(&session.repo_key)
+                .map(|repo| repo.root.clone())
+                .unwrap_or_else(|| session.launch_cwd.clone());
+            if self.live.contains_key(&prepared.source_session_id)
+                || session
+                    .processes
+                    .iter()
+                    .any(|process| process.state != "ended")
+            {
+                if let Err(error) =
+                    crate::coordination::Store::cancel_task_handoff(&prepared.transfer_id)
+                {
+                    crate::warn_log!(
+                        "continuidad: no se pudo liberar un origen reactivado: {error:#}"
+                    );
+                }
+                continue;
+            }
+            if !source_quiescent(
+                self,
+                &session,
+                &prepared.source_session_id,
+                &prepared.identity.run_id,
+                &prepared.source_member_id,
+                &repo,
+            ) || !installed.contains(&prepared.destination)
+                || !matches!(&self.env, Ok(env) if env.command(prepared.destination).is_ok())
+            {
+                continue;
+            }
+            let Some(dir) = prepared.checkpoint_path.parent().map(PathBuf::from) else {
+                continue;
+            };
+            let file = dir.join(handoff::FILE_NAME);
+            if !prepared.checkpoint_path.is_file() || !file.is_file() {
+                crate::warn_log!(
+                    "continuidad: falta checkpoint de handoff {}",
+                    prepared.transfer_id
+                );
+                continue;
+            }
+            let token = dir
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or_default()
+                .to_string();
+            let first = handoff::FirstPrompt {
+                text: String::new(),
+                dir,
+                file,
+                token,
+                from: (session.meta.harness, prepared.source_session_id.clone()),
+                template: Template::PathOnly,
+                coordination: Some(prepared.identity.clone()),
+                set_name: Some(prepared.set_name.clone()),
+            };
+            let (tx, rx) = std::sync::mpsc::channel();
+            let _ = tx.send(Ok(Exported {
+                first,
+                bytes: 0,
+                unlinked: false,
+            }));
+            let label = self
+                .catalog
+                .repo(&session.repo_key)
+                .map(|repo| repo.name.clone())
+                .unwrap_or_else(|| repo.display().to_string());
+            self.handoff.jobs.push(Job {
+                session: prepared.source_session_id.clone(),
+                rx,
+                dest: prepared.destination,
+                cwd: session.launch_cwd,
+                label,
+                title: session.meta.title().to_string(),
+                auto: Some(AutoTransfer {
+                    source_session_id: prepared.source_session_id.clone(),
+                    source_run_id: prepared.identity.run_id.clone(),
+                    source_member_id: prepared.source_member_id.clone(),
+                    repo,
+                    task_id: prepared.task_id.clone(),
+                    idempotency_key: format!("resume:{}", prepared.transfer_id),
+                    max_hops: 0,
+                    prepared: Some(prepared),
+                }),
+            });
+        }
+        for source in Harness::ALL {
+            let Some(policy) = self.cfg.continuity.policy(source).cloned() else {
+                continue;
+            };
+            if !policy.require_approved_policy {
+                continue;
+            }
+            let Some(source_usage) = self.limits.get(&source) else {
+                continue;
+            };
+            if crate::continuity::evaluate(Some(&policy), source_usage, now_ms).stage
+                != crate::continuity::Stage::Handoff
+            {
+                continue;
+            }
+            let candidate = match crate::coordination::Store::task_handoff_candidate(source) {
+                Ok(Some(candidate)) => candidate,
+                Ok(None) => continue,
+                Err(error) => {
+                    crate::warn_log!("continuidad: no se pudo buscar tarea: {error:#}");
+                    continue;
+                }
+            };
+            let cooldown = Duration::from_secs(u64::from(policy.cooldown_seconds));
+            if self
+                .handoff
+                .auto_attempts
+                .get(&candidate.task_id)
+                .is_some_and(|at| at.elapsed() < cooldown)
+                || self
+                    .handoff
+                    .jobs
+                    .iter()
+                    .any(|job| job.session == candidate.session_id)
+            {
+                continue;
+            }
+            let Some(session) = self.catalog.session(&candidate.session_id).cloned() else {
+                continue;
+            };
+            if session.meta.harness != source
+                || !source_quiescent(
+                    self,
+                    &session,
+                    &candidate.session_id,
+                    &candidate.run_id,
+                    &candidate.member_id,
+                    &candidate.repo,
+                )
+            {
+                continue;
+            }
+
+            let destination = policy.destinations.iter().copied().find(|destination| {
+                installed.contains(destination)
+                    && destination_has_capacity(self, *destination, &policy, now_ms)
+            });
+            let Some(destination) = destination else {
+                continue;
+            };
+            let Some(command) = self
+                .env
+                .as_ref()
+                .ok()
+                .and_then(|env| env.command(destination).ok())
+            else {
+                continue;
+            };
+            let one_line = handoff::launch::newlines_blocked(&command);
+            let label = self
+                .catalog
+                .repo(&session.repo_key)
+                .map(|repo| repo.name.clone())
+                .unwrap_or_else(|| candidate.repo.display().to_string());
+            let title = session.meta.title().to_string();
+            let req = handoff::Request {
+                meta: session.meta.clone(),
+                title: title.clone(),
+                folder: session.launch_cwd.to_string_lossy().into_owned(),
+                dest: destination,
+                language_instruction: self.cfg.language.instruction(),
+                template: Template::PathOnly,
+                one_line,
+                base: self.handoff.base.clone(),
+                now_ms,
+            };
+            let (tx, rx) = std::sync::mpsc::channel();
+            handoff::quiet_isolated_panics();
+            std::thread::spawn(move || {
+                let _ = tx.send(handoff::isolated(|| handoff::export(&req)));
+            });
+            self.handoff
+                .auto_attempts
+                .insert(candidate.task_id.clone(), now);
+            self.handoff.jobs.push(Job {
+                session: candidate.session_id.clone(),
+                rx,
+                dest: destination,
+                cwd: session.launch_cwd,
+                label,
+                title,
+                auto: Some(AutoTransfer {
+                    source_session_id: candidate.session_id,
+                    source_run_id: candidate.run_id,
+                    source_member_id: candidate.member_id,
+                    repo: candidate.repo,
+                    task_id: candidate.task_id,
+                    idempotency_key: uuid::Uuid::new_v4().to_string(),
+                    max_hops: policy.max_hops_per_task,
+                    prepared: None,
+                }),
+            });
+            self.toast(
+                super::app::ToastKind::Info,
+                format!(
+                    "Preparando la continuación de la tarea en {} por uso de cuota",
+                    destination.label()
+                ),
+            );
+        }
+    }
+
     /// Abre la sesión nueva del destino con el primer prompt.
-    fn launch_handoff(&mut self, job: Job, ex: Exported) {
+    fn launch_handoff(&mut self, job: Job, mut ex: Exported) {
         let dest = job.dest;
+        let mut transfer_id = None;
+        if let Some(auto) = &job.auto {
+            let Some(source) = self.catalog.session(&auto.source_session_id).cloned() else {
+                self.toast(
+                    super::app::ToastKind::Warn,
+                    "La sesión origen ya no está indexada; no se lanzó el receptor",
+                );
+                return;
+            };
+            let Some(policy) = self.cfg.continuity.policy(source.meta.harness).cloned() else {
+                return;
+            };
+            if !policy.destinations.contains(&dest) {
+                if let Some(prepared) = &auto.prepared {
+                    let _ = crate::coordination::Store::cancel_task_handoff(&prepared.transfer_id);
+                }
+                self.toast(
+                    super::app::ToastKind::Warn,
+                    "La política ya no autoriza ese arnés receptor",
+                );
+                return;
+            }
+            if !source_quiescent(
+                self,
+                &source,
+                &auto.source_session_id,
+                &auto.source_run_id,
+                &auto.source_member_id,
+                &auto.repo,
+            ) {
+                if let Some(prepared) = &auto.prepared {
+                    let _ = crate::coordination::Store::cancel_task_handoff(&prepared.transfer_id);
+                }
+                self.toast(
+                    super::app::ToastKind::Warn,
+                    "La sesión origen o un proceso del repositorio volvió a estar activo; se canceló la derivación",
+                );
+                return;
+            }
+            if !destination_has_capacity(self, dest, &policy, self.now_ms()) {
+                self.toast(
+                    super::app::ToastKind::Warn,
+                    "La cuota del arnés receptor cambió; la derivación queda pendiente",
+                );
+                return;
+            }
+            let prepared = if let Some(prepared) = &auto.prepared {
+                prepared.clone()
+            } else {
+                let checkpoint = ex.first.dir.join("checkpoint.json");
+                match crate::coordination::Store::prepare_task_handoff(
+                    &auto.source_session_id,
+                    &auto.task_id,
+                    dest,
+                    &auto.idempotency_key,
+                    &checkpoint,
+                    auto.max_hops,
+                ) {
+                    Ok(prepared) => prepared,
+                    Err(error) => {
+                        self.toast(
+                            super::app::ToastKind::Error,
+                            format!("No se pudo preparar la derivación de la tarea: {error:#}"),
+                        );
+                        return;
+                    }
+                }
+            };
+            if prepared.status != "awaiting_confirmation" {
+                self.toast(
+                    super::app::ToastKind::Warn,
+                    "La tarea ya tiene una derivación preparada; no se lanzó otra sesión",
+                );
+                return;
+            }
+            let Some(dir) = prepared.checkpoint_path.parent().map(PathBuf::from) else {
+                let _ = crate::coordination::Store::cancel_task_handoff(&prepared.transfer_id);
+                self.toast(
+                    super::app::ToastKind::Error,
+                    "El checkpoint de continuidad no tiene una carpeta válida",
+                );
+                return;
+            };
+            ex.first.dir = dir.clone();
+            ex.first.file = dir.join(handoff::FILE_NAME);
+            let instruction_preview = prepared
+                .task_instructions
+                .split_whitespace()
+                .take(180)
+                .collect::<Vec<_>>()
+                .join(" ");
+            ex.first.text = format!(
+                "Continúa la tarea «{}» en el set «{}». Lee {} y {}. Antes de editar, llama coordination_task_handoff_confirm con transfer_id=\"{}\" y espera status=confirmed. Después realiza esta tarea: {}",
+                prepared.task_title,
+                prepared.set_name,
+                prepared.checkpoint_path.display(),
+                ex.first.file.display(),
+                prepared.transfer_id,
+                instruction_preview
+            );
+            ex.first.coordination = Some(prepared.identity);
+            ex.first.set_name = Some(prepared.set_name.clone());
+            transfer_id = Some(prepared.transfer_id);
+        }
         // Sin modelo ni permisos en el modal: los predeterminados del destino.
         let mut opts = self.cfg.harness_defaults(dest);
         // Con nombre, el agente la guarda ya con el título del origen. Uno que
@@ -342,6 +836,7 @@ impl App {
             label: job.label,
             title,
             harness: dest,
+            lead: false,
             file: None,
             shell: self.default_shell(),
             tab_color: Some(self.tab_color(dest)),
@@ -357,13 +852,36 @@ impl App {
         if matches!(&self.env, Ok(e) if e.terminal == Terminal::Unavailable) {
             here = true;
         }
+        // Una derivación automática debe arrancar en su propio terminal para
+        // que la nueva identidad MCP y la sesión queden supervisadas.
+        if job.auto.is_some() {
+            here = false;
+        }
         let label = format!("{} en {}", util::truncate(&job.title, 40), dest.label());
+        let batch_count = self.pending_batch_count();
         self.execute(LaunchRequest {
             label,
             items: vec![planned],
             placement,
             here,
         });
+        if let Some(transfer_id) = transfer_id.as_deref() {
+            if self.pending_batch_count() == batch_count {
+                if let Err(error) = crate::coordination::Store::cancel_task_handoff(transfer_id) {
+                    crate::warn_log!(
+                        "continuidad: no se pudo cancelar el handoff fallido: {error:#}"
+                    );
+                }
+                self.toast(
+                    super::app::ToastKind::Error,
+                    "No arrancó el agente receptor; la tarea permanece con el agente anterior",
+                );
+            } else {
+                self.handoff
+                    .launched_transfers
+                    .insert(transfer_id.to_string());
+            }
+        }
     }
 
     /// Apunta en el registro los traspasos de una petición ya lanzada (C-7).
@@ -880,6 +1398,7 @@ mod tests {
             cwd: PathBuf::new(),
             label: String::new(),
             title: String::new(),
+            auto: None,
         });
         app.open_handoff(i);
         assert!(
@@ -907,6 +1426,8 @@ mod tests {
             token: token.into(),
             from: (Harness::Claude, "s3".into()),
             template: Template::PathOnly,
+            coordination: None,
+            set_name: None,
         };
         let mut p = app.planned_for_session(app.catalog.by_id["s3"], Default::default());
         (p.harness, p.mode, p.first_prompt) = (Harness::Pi, Mode::New, Some(first));

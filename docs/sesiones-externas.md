@@ -17,6 +17,20 @@ contadores de la cabecera y el mapa. Si trabaja o no se deduce, como con las
 que abre claunch, de lo último que guardó el agente (y solo si lo guardó ese
 proceso).
 
+## Vinculación automática a sets
+
+Cuando hay un único miembro activo cuyo arnés y repositorio coinciden con la
+sesión externa, claunch la añade a las conversaciones de ese miembro. Así, al
+abrir un set con una sesión ya abierta desde otra terminal, el miembro puede
+reutilizar esa conversación y recibir su identidad MCP. No se cambia el rol
+principal del miembro ni se crea un subagente. La vinculación es idempotente.
+
+Si dos sets activos contienen el mismo arnés y repositorio, claunch conserva la
+sesión como externa y no escoge uno al azar. Para que se vincule, deja activo un
+solo miembro coincidente o abre la conversación desde el set. La TUI muestra
+una sesión no vinculada como externa; los errores de conflicto se escriben en
+el log local de coordinación.
+
 ## Qué se detecta
 
 | Agente | Se une si… | Windows | Linux |

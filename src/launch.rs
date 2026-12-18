@@ -63,6 +63,8 @@ pub struct LaunchItem {
 pub enum Placement {
     NewTab,
     NewWindow,
+    /// Proceso auxiliar que debe quedar abierto sin tomar el foco de tmux.
+    Background,
     Set(SetLayout, SetWindow, PaneArrangement, u8),
 }
 
@@ -118,7 +120,6 @@ pub struct Env {
     #[cfg_attr(not(windows), allow(dead_code))]
     pub git_bash: Option<PathBuf>,
     pub terminal: Terminal,
-    pub self_exe: PathBuf,
     pub general: General,
 }
 
@@ -186,8 +187,6 @@ impl Env {
             problems,
             git_bash,
             terminal,
-            self_exe: std::env::current_exe()
-                .context("no se pudo ubicar el ejecutable de claunch")?,
             general: general.clone(),
         })
     }
@@ -248,7 +247,9 @@ impl Env {
     /// Línea de comandos de la shell que ejecuta `claunch run <spec>`.
     #[cfg(windows)]
     fn shell_cmdline(&self, item: &LaunchItem, spec_path: &Path) -> anyhow::Result<Vec<String>> {
-        let exe = self.self_exe.to_string_lossy().into_owned();
+        let self_exe = paths::claunch_executable()
+            .context("no se pudo resolver un ejecutable vigente de claunch")?;
+        let exe = self_exe.to_string_lossy().into_owned();
         let spec = spec_path.to_string_lossy().into_owned();
         let keep = self.general.keep_shell_open;
         Ok(match item.shell {
@@ -265,7 +266,7 @@ impl Env {
                 body += &format!("cd {} 2>/dev/null\n", q(&paths::to_msys(&item.cwd)));
                 body += &format!(
                     "MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*' {} run {}\n",
-                    q(&paths::to_msys(&self.self_exe)),
+                    q(&paths::to_msys(&self_exe)),
                     q(&spec.replace('\\', "/"))
                 );
                 body += "rm -f -- \"$0\"\n";
@@ -309,6 +310,8 @@ impl Env {
     #[cfg(not(windows))]
     fn shell_cmdline(&self, item: &LaunchItem, spec_path: &Path) -> anyhow::Result<Vec<String>> {
         use crate::terminal::sh_quote as q;
+        let self_exe = paths::claunch_executable()
+            .context("no se pudo resolver un ejecutable vigente de claunch")?;
         let script = spec_path.with_extension("sh");
         let mut body = String::from("# claunch: arranque generado, se borra solo.\n");
         // Ctrl+C llega también a esta shell: sin trap, dash termina al salir
@@ -316,10 +319,13 @@ impl Env {
         // lo heredan los hijos (vuelve al valor por defecto en exec).
         body += "trap : INT\n";
         body += &format!("cd {} 2>/dev/null\n", q(&item.cwd.to_string_lossy()));
+        // Resolve again when the generated shell actually runs. The binary can
+        // be replaced after this script is written (for example, while a set
+        // is open), leaving its captured /proc/self/exe path with "(deleted)".
         body += &format!(
-            "{} run {}\n",
-            q(&self.self_exe.to_string_lossy()),
-            q(&spec_path.to_string_lossy())
+            "if [ -x {exe} ]; then CLAUNCH_BIN={exe}; else CLAUNCH_BIN=$(command -v claunch) || {{ echo 'claunch no está ejecutable y no se encontró en PATH' >&2; exit 127; }}; fi\n\"$CLAUNCH_BIN\" run {spec}\n",
+            exe = q(&self_exe.to_string_lossy()),
+            spec = q(&spec_path.to_string_lossy()),
         );
         body += "rm -f -- \"$0\"\n";
         if self.general.keep_shell_open {
@@ -486,7 +492,7 @@ pub fn wt_invocations(
         SetWindow::Current => "0",
     };
     match placement {
-        Placement::NewTab | Placement::NewWindow => {
+        Placement::NewTab | Placement::NewWindow | Placement::Background => {
             let w = if placement == Placement::NewTab {
                 "0"
             } else {
@@ -637,6 +643,30 @@ fn run_spec(spec: &RunSpec, set_title: bool, markers: &Path) -> anyhow::Result<i
     // puede tardar unos segundos: Ctrl+C aún corta). El aviso se repite al
     // salir, por si el harness limpia la pantalla.
     let mut args = spec.args.clone();
+    if let Some(instructions) = crate::config::Config::load().0.language.instruction() {
+        match spec.harness {
+            Harness::Claude | Harness::Pi => {
+                args.extend(["--append-system-prompt".into(), instructions]);
+            }
+            Harness::Codex => {
+                // Codex CLI supports developer_instructions as a config
+                // override. Put the global flag before `resume`/`fork` so the
+                // same policy applies to new and restored conversations.
+                let value = serde_json::to_string(&instructions)?;
+                args.splice(
+                    0..0,
+                    [
+                        "--config".to_string(),
+                        format!("developer_instructions={value}"),
+                    ],
+                );
+            }
+            // OpenCode has a documented per-session instruction API for its
+            // integrated adapter; Antigravity currently discovers rule files
+            // rather than accepting a verified per-run system instruction.
+            _ => {}
+        }
+    }
     let note = spec
         .harness
         .preflight(&spec.program, &mut args)
@@ -649,6 +679,14 @@ fn run_spec(spec: &RunSpec, set_title: bool, markers: &Path) -> anyhow::Result<i
     let started_ms = crate::util::now_ms();
     let mut command = Command::new(&spec.program);
     command.args(&args).current_dir(&spec.cwd);
+    // En terminales existentes (p. ej. tmux) la pestaña puede no heredar esta
+    // variable del TUI. El marcador se escribió junto al spec, así que pasa al
+    // arnés la misma raíz de datos para que su MCP resuelva ese marcador.
+    if markers.file_name().is_some_and(|name| name == "live")
+        && let Some(data_dir) = markers.parent()
+    {
+        command.env("CLAUNCH_DATA_DIR", data_dir);
+    }
     if let Some(identity) = &spec.coordination {
         command.env("CLAUNCH_COORDINATION_TOKEN", &identity.token);
         command.env("CLAUNCH_SET_RUN_ID", &identity.run_id);
@@ -815,7 +853,6 @@ mod tests {
             problems: BTreeMap::new(),
             git_bash: None,
             terminal: Terminal::Unavailable,
-            self_exe: PathBuf::from("claunch"),
             general: General::default(),
         }
     }

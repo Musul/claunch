@@ -8,6 +8,54 @@ pub mod limits;
 pub mod live;
 pub mod process_history;
 mod procs;
+pub(crate) use procs::ProcDetail;
+pub(crate) use procs::RawProc;
+
+pub(crate) fn process_snapshot_all() -> Vec<RawProc> {
+    procs::list()
+}
+
+pub(crate) fn process_detail(process: &RawProc) -> Option<ProcDetail> {
+    procs::inspect(process)
+}
+
+/// Detecta un arnés abierto en el repo sin guardar argv ni el entorno del
+/// proceso. Sirve para no arrancar un segundo escritor si la sesión se abrió
+/// fuera de claunch y aún no tiene marcador de set.
+pub(crate) fn active_harness_in_repo(harness: Harness, repo: &Path) -> bool {
+    let root = paths::key(repo);
+    process_snapshot_all().iter().any(|process| {
+        let name_matches = |name: &str| {
+            let name = name
+                .rsplit(['/', '\\'])
+                .next()
+                .unwrap_or(name)
+                .trim_end_matches(".exe")
+                .to_ascii_lowercase();
+            let info = harness.info();
+            name == info.id
+                || name == info.tag
+                || name == info.program
+                || name.starts_with(&format!("{}-", info.program))
+        };
+        let is_harness = name_matches(&process.name)
+            || procs::exe(process)
+                .is_some_and(|executable| name_matches(&executable.to_string_lossy()));
+        is_harness
+            && procs::inspect(process)
+                .and_then(|details| details.cwd)
+                .is_some_and(|cwd| paths::key_within(&paths::key(&cwd), &root))
+    })
+}
+
+/// Relación PID→PPID para resolver ancestros de procesos MCP sin exportar
+/// argv ni detalles de procesos fuera del núcleo local.
+pub(crate) fn process_parent_map() -> HashMap<u32, u32> {
+    procs::list()
+        .into_iter()
+        .map(|process| (process.pid, process.ppid))
+        .collect()
+}
 pub mod prompt_index;
 pub mod repos;
 pub mod sessions;
@@ -290,6 +338,8 @@ pub enum WorkerMsg {
         total: usize,
     },
     Catalog(Arc<Catalog>),
+    /// El catálogo terminó un reescaneo solicitado desde la interfaz.
+    RefreshComplete,
     Live(Arc<HashMap<String, LiveSession>>),
     Aliases(Arc<Aliases>),
     /// Límites de uso de un agente (hilo de límites).
@@ -469,7 +519,12 @@ impl State {
         // El supervisor persistente actualiza los árboles aunque esta TUI no
         // esté abierta. Conservamos el sondeo en el cliente como fallback si
         // el supervisor no está disponible (Windows o error de IPC).
-        if !crate::runtime::client::monitoring_active() {
+        // Las pruebas nunca dependen del supervisor real del equipo.
+        #[cfg(test)]
+        let supervised = false;
+        #[cfg(not(test))]
+        let supervised = crate::runtime::client::monitoring_active();
+        if !supervised {
             let process_snapshot = procs::list();
             let now = crate::util::now_ms();
             for marker in &mut markers {
@@ -485,6 +540,7 @@ impl State {
             .collect();
         self.add_markers(&mut live, markers);
         self.external.scan(&self.cfg, &self.metas, &own, &mut live);
+        link_live_sessions_to_sets(&mut live);
         (live, learned)
     }
 
@@ -495,6 +551,7 @@ impl State {
         let (known, unknown): (Vec<_>, Vec<_>) =
             markers.into_iter().partition(|m| m.session_id.is_some());
         for m in known {
+            link_coordination_session(&m);
             let id = m.session_id.clone();
             self.add_marker(live, m, id);
         }
@@ -510,6 +567,7 @@ impl State {
                     crate::warn_log!("process-history: no se pudo vincular el marcador: {err:#}");
                 }
             }
+            link_coordination_session(&m);
             let id = m.session_id.clone();
             self.add_marker(live, m, id);
         }
@@ -625,6 +683,75 @@ impl State {
             }
         }
         out
+    }
+}
+
+fn link_live_sessions_to_sets(live: &mut HashMap<String, LiveSession>) {
+    static WARNED: std::sync::OnceLock<std::sync::Mutex<HashSet<String>>> =
+        std::sync::OnceLock::new();
+    for session in live.values_mut() {
+        if session.coordination_run_id.is_some() || session.coordination_member_id.is_some() {
+            continue;
+        }
+        match crate::coordination::Store::link_live_session_to_active_repo(
+            session.harness,
+            Path::new(&session.cwd),
+            &session.session_id,
+        ) {
+            Ok(Some((identity, set_name))) => {
+                session.set_name = Some(set_name);
+                session.coordination_run_id = Some(identity.run_id);
+                session.coordination_member_id = Some(identity.member_id);
+            }
+            Ok(None) => {}
+            Err(error) => {
+                let key = format!(
+                    "{}:{}",
+                    session.harness.id(),
+                    paths::key(Path::new(&session.cwd))
+                );
+                let warned = WARNED.get_or_init(Default::default);
+                if warned.lock().is_ok_and(|mut seen| seen.insert(key)) {
+                    crate::warn_log!(
+                        "coordination: no se pudo vincular {} al miembro activo de su repo: {error:#}",
+                        session.session_id
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn link_coordination_session(marker: &live::Marker) {
+    static LINKED: std::sync::OnceLock<std::sync::Mutex<HashSet<(String, String, String)>>> =
+        std::sync::OnceLock::new();
+    let (Some(run_id), Some(member_id), Some(session_id)) = (
+        marker.coordination_run_id.as_deref(),
+        marker.coordination_member_id.as_deref(),
+        marker.session_id.as_deref(),
+    ) else {
+        return;
+    };
+    let key = (
+        run_id.to_owned(),
+        member_id.to_owned(),
+        session_id.to_owned(),
+    );
+    let linked = LINKED.get_or_init(Default::default);
+    if linked.lock().is_ok_and(|linked| linked.contains(&key)) {
+        return;
+    }
+    if let Err(error) = crate::coordination::Store::link_member_session(
+        run_id,
+        member_id,
+        marker.harness,
+        session_id,
+    ) {
+        crate::warn_log!(
+            "coordination: no se pudo vincular la conversación del miembro: {error:#}"
+        );
+    } else if let Ok(mut linked) = linked.lock() {
+        linked.insert(key);
     }
 }
 
@@ -827,6 +954,9 @@ fn worker(
     // traer huellas viejas, y leer con ellas sería trabajo perdido.
     st.prompts = prompts;
     let (mut last_live, _) = st.scan_live();
+    if let Err(error) = crate::coordination::Store::sync_member_activity(&last_live) {
+        crate::warn_log!("coordination: no se pudo sincronizar la actividad inicial: {error:#}");
+    }
     let _ = tx.send(WorkerMsg::Live(Arc::new(last_live.clone())));
     let _ = tx.send(WorkerMsg::Aliases(Arc::new(st.aliases.clone())));
     if !st.metas.is_empty() || !st.roots.is_empty() {
@@ -851,6 +981,9 @@ fn worker(
                 if !full(&mut st, &tx) {
                     return;
                 }
+                if tx.send(WorkerMsg::RefreshComplete).is_err() {
+                    return;
+                }
                 continue;
             }
             // Van al hilo de límites (`route`); aquí no llegan.
@@ -860,6 +993,9 @@ fn worker(
         }
         tick = tick.wrapping_add(1);
         let (live, learned) = st.scan_live();
+        if let Err(error) = crate::coordination::Store::sync_member_activity(&live) {
+            crate::warn_log!("coordination: no se pudo sincronizar la actividad: {error:#}");
+        }
         if learned
             && tx
                 .send(WorkerMsg::Aliases(Arc::new(st.aliases.clone())))
