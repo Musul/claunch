@@ -342,6 +342,105 @@ impl Store {
         Ok(dispatched)
     }
 
+    /// Avisa en su prompt a los miembros inactivos con mensajes `principal`
+    /// pendientes que aún no se han avisado. Devuelve cuántos avisos se
+    /// escribieron. No marca nada como leído ni respondido: solo que claunch
+    /// escribió el aviso (`notified_ms`); el intento queda en `wake_status`.
+    #[cfg(unix)]
+    pub fn wake_idle_recipients() -> anyhow::Result<usize> {
+        if std::env::var_os("CLAUNCH_NO_WAKE").is_some() {
+            return Ok(0);
+        }
+        let has_bridges = std::fs::read_dir(paths::data_dir().join("wake"))
+            .map(|d| d.flatten().next().is_some())
+            .unwrap_or(false);
+        if !has_bridges {
+            return Ok(0);
+        }
+        let mut store = Self::open()?;
+        let targets: Vec<(String, String)> = {
+            let mut stmt = store.conn.prepare(
+                "SELECT DISTINCT to_run,to_member FROM routed_message
+                 WHERE status='pending' AND delivery_mode='principal'
+                   AND notified_ms IS NULL AND delivery_error IS NULL",
+            )?;
+            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<Result<_, _>>()?
+        };
+        let mut sent = 0;
+        for (run_id, member_id) in targets {
+            let member = store.member_by_id(&run_id, &member_id)?;
+            if store.wake_member(&member)? {
+                sent += 1;
+            }
+        }
+        Ok(sent)
+    }
+
+    /// Escribe el aviso si el miembro está en reposo. `true` si se escribió.
+    #[cfg(unix)]
+    fn wake_member(&mut self, member: &Member) -> anyhow::Result<bool> {
+        if std::env::var_os("CLAUNCH_NO_WAKE").is_some()
+            || self.activity_state(&member.id)? != "idle"
+        {
+            return Ok(false);
+        }
+        let ids: Vec<(String, String)> = {
+            let mut stmt = self.conn.prepare(
+                "SELECT q.id,s.name FROM routed_message q JOIN set_member s ON s.id=q.from_member
+                 WHERE q.to_run=?1 AND q.to_member=?2 AND q.status='pending'
+                   AND q.delivery_mode='principal' AND q.notified_ms IS NULL
+                   AND q.delivery_error IS NULL ORDER BY q.created_ms LIMIT 20",
+            )?;
+            stmt.query_map(params![member.run_id, member.id], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })?
+            .collect::<Result<_, _>>()?
+        };
+        if ids.is_empty() {
+            return Ok(false);
+        }
+        let mut senders: Vec<&str> = ids.iter().map(|(_, n)| n.as_str()).collect();
+        senders.dedup();
+        let text = format!(
+            "[claunch] Tienes {} mensaje(s) de coordinación sin leer de: {}. Llama a coordination_messages_read, atiéndelos y responde con coordination_message_send (reply_to).",
+            ids.len(),
+            senders.join(", ")
+        );
+        let outcome = crate::runtime::wake::send(&member.id, &text);
+        let status = match &outcome {
+            crate::runtime::wake::Outcome::Sent => "sent".to_string(),
+            crate::runtime::wake::Outcome::Busy => "busy".to_string(),
+            crate::runtime::wake::Outcome::NoSession => "no_session".to_string(),
+            crate::runtime::wake::Outcome::Error(e) => format!("error: {e}"),
+        };
+        let now = crate::util::now_ms();
+        for (id, _) in &ids {
+            if outcome == crate::runtime::wake::Outcome::Sent {
+                self.conn.execute(
+                    "UPDATE routed_message SET notified_ms=?1,wake_status=?2 WHERE id=?3 AND notified_ms IS NULL",
+                    params![now, status, id],
+                )?;
+            } else {
+                self.conn.execute(
+                    "UPDATE routed_message SET wake_status=?1 WHERE id=?2 AND notified_ms IS NULL",
+                    params![status, id],
+                )?;
+            }
+        }
+        Ok(outcome == crate::runtime::wake::Outcome::Sent)
+    }
+
+    #[cfg(not(unix))]
+    pub fn wake_idle_recipients() -> anyhow::Result<usize> {
+        Ok(0)
+    }
+
+    #[cfg(not(unix))]
+    fn wake_member(&mut self, _member: &Member) -> anyhow::Result<bool> {
+        Ok(false)
+    }
+
     pub fn open() -> anyhow::Result<Self> {
         let dir = paths::data_dir().join("coordination");
         std::fs::create_dir_all(&dir)
@@ -561,6 +660,19 @@ impl Store {
                 "ALTER TABLE routed_message ADD COLUMN delivery_mode TEXT NOT NULL DEFAULT 'principal'",
                 [],
             )?;
+        }
+        for (column, definition) in [("notified_ms", "INTEGER"), ("wake_status", "TEXT")] {
+            let exists: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('routed_message') WHERE name=?1)",
+                [column],
+                |row| row.get(0),
+            )?;
+            if !exists {
+                conn.execute(
+                    &format!("ALTER TABLE routed_message ADD COLUMN {column} {definition}"),
+                    [],
+                )?;
+            }
         }
         for (column, definition) in [
             ("event_kind", "TEXT NOT NULL DEFAULT 'status'"),
@@ -1905,6 +2017,11 @@ impl Store {
     fn turn_finished(&mut self, member: &Member) -> anyhow::Result<Value> {
         self.set_activity(&member.id, "idle")?;
         let delivered = self.dispatch_pending_for_member(member)?;
+        // El aviso se escribe cuando el prompt esté en reposo; lo reintenta el
+        // supervisor, así que un fallo aquí solo se registra.
+        if let Err(error) = self.wake_member(member) {
+            crate::warn_log!("coordination: no se pudo avisar a {}: {error:#}", member.id);
+        }
         Ok(
             json!({"state":"idle","launched":delivered,"note":"las notificaciones explícitas `subagent` se abren como sub sesiones; las dirigidas a un principal con una sesión viva quedan en su buzón para su siguiente turno"}),
         )
@@ -2040,7 +2157,7 @@ impl Store {
             "members": members,
             "subagents": subagents,
             "tasks": tasks,
-            "instructions": "Coordina con los miembros de este set. Las sesiones auxiliares aparecen en subagents y no son miembros principales; en tmux corren en segundo plano. coordination_message_send usa delivery=principal por defecto: conserva el mensaje en el buzón del miembro, no crea otra sesión y se lee en el siguiente turno; si el miembro no tiene conversación, claunch puede iniciar su principal. Usa delivery=subagent solo cuando quieras abrir explícitamente una sub sesión auxiliar. coordination_message_retry permite elegir ese modo para una entrega pendiente o fallida. coordination_cross_set_send también acepta delivery=principal o delivery=subagent. La entrega pendiente no significa que el agente haya respondido; lee coordination_messages_read y comprueba delivery_error/pending_reason. Si una tarea tiene pending_handoff_id, no la edites ni actualices: el receptor debe leer su checkpoint y confirmarla con coordination_task_handoff_confirm. Al terminar tu turno llama coordination_turn_finished para liberar la cola. Para delegar implementación, lista ramas con coordination_branches_list y usa coordination_delegate solo cuando el usuario haya pedido explícitamente que uses ese arnés. Comparte solo el contexto escrito para coordinación, nunca historiales privados."
+            "instructions": "Coordina con los miembros de este set. Las sesiones auxiliares aparecen en subagents y no son miembros principales; en tmux corren en segundo plano. coordination_message_send usa delivery=principal por defecto: conserva el mensaje en el buzón del miembro, no crea otra sesión y se lee en el siguiente turno; si el miembro no tiene conversación, claunch puede iniciar su principal. Usa delivery=subagent solo cuando quieras abrir explícitamente una sub sesión auxiliar. coordination_message_retry permite elegir ese modo para una entrega pendiente o fallida. coordination_cross_set_send también acepta delivery=principal o delivery=subagent. La entrega pendiente no significa que el agente haya respondido; lee coordination_messages_read y comprueba delivery_error/pending_reason. Si una tarea tiene pending_handoff_id, no la edites ni actualices: el receptor debe leer su checkpoint y confirmarla con coordination_task_handoff_confirm. Si el destinatario está en reposo, claunch escribe un aviso fijo en su prompt (response_status=notified_no_reply_yet; solo indica que el aviso se escribió, no que lo leyera). Al terminar tu turno llama coordination_turn_finished para liberar la cola. Para delegar implementación, lista ramas con coordination_branches_list y usa coordination_delegate solo cuando el usuario haya pedido explícitamente que uses ese arnés. Comparte solo el contexto escrito para coordinación, nunca historiales privados."
         }))
     }
 
@@ -2359,7 +2476,7 @@ impl Store {
                     q.id,q.status,q.delivery_error,
                     (SELECT response.body FROM routed_message response
                      WHERE response.reply_to=q.id ORDER BY response.created_ms DESC LIMIT 1),
-                    activity.state,q.delivery_mode
+                    activity.state,q.delivery_mode,q.notified_ms,q.wake_status
              FROM message m
              LEFT JOIN routed_message q ON q.from_run=m.run_id AND q.from_member=m.sender_id
                AND q.idempotency_key='message:'||m.idempotency_key
@@ -2373,9 +2490,12 @@ impl Store {
             let delivery_error: Option<String> = r.get(8)?;
             let target_state: Option<String> = r.get(10)?;
             let delivery_mode: Option<String> = r.get(11)?;
+            let notified_ms: Option<i64> = r.get(12)?;
+            let wake_status: Option<String> = r.get(13)?;
             let response_status = match status.as_deref() {
                 None => "broadcast",
                 Some("pending") if delivery_error.is_some() => "launch_error",
+                Some("pending") if notified_ms.is_some() => "notified_no_reply_yet",
                 Some("pending") => "queued",
                 Some("launching") => "launching",
                 Some("delivered") => "delivered_no_reply_yet",
@@ -2383,7 +2503,9 @@ impl Store {
                 Some("failed") => "failed",
                 Some(other) => other,
             };
-            let pending_reason = if status.as_deref() == Some("pending")
+            let pending_reason = if status.as_deref() == Some("pending") && notified_ms.is_some() {
+                Some("claunch escribió un aviso en el prompt del destinatario; no implica que lo haya leído o respondido")
+            } else if status.as_deref() == Some("pending")
                 && target_state.as_deref() == Some("busy")
             {
                 Some("el miembro sigue ocupado; claunch lo despachará al detectar reposo o al recibir coordination_turn_finished")
@@ -2416,6 +2538,8 @@ impl Store {
                 "target_state":target_state,
                 "pending_reason":pending_reason,
                 "delivery_error":delivery_error,
+                "notified_ms":notified_ms,
+                "wake_status":wake_status,
                 "reply":r.get::<_,Option<String>>(9)?
             }))
         })?;
@@ -2760,6 +2884,11 @@ impl Store {
             } else {
                 0
             };
+            if delivery_mode == "principal" && state == "idle" {
+                if let Err(error) = self.wake_member(&target) {
+                    crate::warn_log!("coordination: no se pudo avisar a {}: {error:#}", target.id);
+                }
+            }
             let (route_status, delivery_error, stored_mode): (String, Option<String>, String) =
                 self.conn.query_row(
                     "SELECT status,delivery_error,delivery_mode FROM routed_message WHERE id=?1",

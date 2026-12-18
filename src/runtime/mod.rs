@@ -5,6 +5,8 @@ mod ipc;
 #[cfg(unix)]
 pub(crate) mod pty;
 mod store;
+#[cfg(unix)]
+pub(crate) mod wake;
 #[cfg(not(unix))]
 mod ipc {
     pub fn serve() -> anyhow::Result<()> {

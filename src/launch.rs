@@ -700,6 +700,10 @@ fn run_spec(spec: &RunSpec, set_title: bool, markers: &Path) -> anyhow::Result<i
         .spawn()
         .with_context(|| format!("no se pudo ejecutar {}", spec.program.display()))?;
     #[cfg(unix)]
+    if let (Some(session), Some(identity)) = (pty.as_mut(), &spec.coordination) {
+        session.enable_wake(&identity.member_id);
+    }
+    #[cfg(unix)]
     let output_log_id = pty.as_ref().map(crate::runtime::pty::Session::log_id);
     #[cfg(not(unix))]
     let output_log_id: Option<&str> = None;

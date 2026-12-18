@@ -221,3 +221,28 @@ Nunca se usa un modo «sin sandbox». Comprobado con `codex sandbox`: bajo
 fuera del sandbox, por eso `never-ask` no sirve para este caso. No se probó un
 turno real de ninguno de estos modos (consumiría cuota). Los subagentes ya
 abiertos conservan los permisos con que arrancaron: hay que relanzarlos.
+
+## Aviso a un agente inactivo
+
+`delivery=principal` solo deja el mensaje en el buzón. Si el destinatario ya
+terminó su turno, nadie lo leía y el remitente (p. ej. un subagente que
+informa su resultado) nunca obtenía respuesta. Ahora el puente PTY de cada
+sesión con identidad de set (`claunch run`, Unix) escucha en
+`<datos>/wake/<member_id>.sock` (0600, carpeta 0700) y el supervisor revisa cada
+2 s los mensajes `principal` pendientes sin avisar. Si el destinatario está
+`idle`, escribe en su prompt un aviso fijo («Tienes N mensaje(s) de coordinación
+sin leer de …») y lo envía con Enter; el contenido del mensaje no viaja por el
+terminal, se lee por MCP.
+
+- El puente solo escribe si no hubo entrada del usuario en 8 s ni salida del
+  arnés en 3 s; si no, responde `busy` y se reintenta.
+- `coordination_messages_read` muestra `wake_status` (`sent`, `busy`,
+  `no_session`, `error: …`), `notified_ms` y `response_status=notified_no_reply_yet`.
+  Que se haya escrito el aviso **no** significa que el agente lo leyera.
+- `no_session`: no hay puente (sesión cerrada, sin TTY o abierta con un claunch
+  anterior); el mensaje sigue en el buzón. Las sesiones abiertas antes de
+  actualizar hay que reiniciarlas.
+- Riesgo conocido: si el arnés reporta `idle` mientras muestra un diálogo de
+  permisos, el Enter del aviso podría contestarlo. Desactiva el aviso con
+  `CLAUNCH_NO_WAKE=1` en el entorno del supervisor y de `claunch run`.
+- No hay aviso en Windows ni para sesiones sin PTY.

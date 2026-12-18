@@ -21,6 +21,12 @@ pub struct Session {
     log: File,
     log_id: String,
     written: u64,
+    /// Aviso a la sesión inactiva (solo sesiones con identidad de set).
+    wake: Option<super::wake::Listener>,
+    last_user_input: Instant,
+    last_output: Instant,
+    /// Enter diferido tras escribir un aviso (los TUI lo toman como pegado si va junto).
+    deferred_enter: Option<Instant>,
 }
 
 struct RawTerminal {
@@ -43,6 +49,39 @@ impl Session {
         &self.log_id
     }
 
+    /// Activa el aviso a esta sesión con la clave de su miembro de set.
+    pub fn enable_wake(&mut self, key: &str) {
+        match super::wake::Listener::bind(key) {
+            Ok(listener) => self.wake = Some(listener),
+            Err(err) => crate::warn_log!("pty: no se pudo activar el aviso de la sesión: {err:#}"),
+        }
+    }
+
+    /// Atiende un aviso pendiente. Solo escribe si el prompt está en reposo:
+    /// sin entrada reciente del usuario ni salida reciente del arnés, y sin
+    /// bytes pendientes de entrega.
+    fn serve_wake(&mut self, pending_input: &mut Vec<u8>, input_offset: &mut usize) {
+        let Some(listener) = &self.wake else { return };
+        let Some((text, stream)) = listener.next() else {
+            return;
+        };
+        let idle = self.last_user_input.elapsed() >= super::wake::USER_QUIET
+            && self.last_output.elapsed() >= super::wake::OUTPUT_QUIET
+            && pending_input.is_empty()
+            && self.deferred_enter.is_none();
+        let outcome = if text.is_empty() {
+            super::wake::Outcome::Error("texto vacío".into())
+        } else if idle {
+            pending_input.extend_from_slice(text.as_bytes());
+            *input_offset = 0;
+            self.deferred_enter = Some(Instant::now() + Duration::from_millis(400));
+            super::wake::Outcome::Sent
+        } else {
+            super::wake::Outcome::Busy
+        };
+        super::wake::reply(stream, &outcome);
+    }
+
     pub fn wait(&mut self, child: &mut Child) -> anyhow::Result<ExitStatus> {
         let master = self.master.as_raw_fd();
         let mut input_open = true;
@@ -56,6 +95,13 @@ impl Session {
         loop {
             if status.is_none() {
                 status = child.try_wait().context("no se pudo consultar el arnés")?;
+                self.serve_wake(&mut pending_input, &mut input_offset);
+                if self.deferred_enter.is_some_and(|at| Instant::now() >= at)
+                    && input_offset >= pending_input.len()
+                {
+                    self.deferred_enter = None;
+                    pending_input.push(b'\r');
+                }
             }
             let mut fds = [
                 libc::pollfd {
@@ -105,6 +151,7 @@ impl Session {
                 return Err(err).context("falló poll del PTY");
             }
             if fds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
+                self.last_output = Instant::now();
                 master_open =
                     read_available(master, &mut buffer, &mut self.log, &mut self.written)?;
                 if !master_open {
@@ -146,6 +193,7 @@ impl Session {
                 if n == 0 {
                     input_open = false;
                 } else if n > 0 {
+                    self.last_user_input = Instant::now();
                     pending_input.extend_from_slice(&buffer[..n as usize]);
                     input_offset = 0;
                 } else {
@@ -261,6 +309,10 @@ pub fn spawn(command: &mut Command, log_id: &str) -> anyhow::Result<(Child, Opti
         log,
         log_id: log_id.to_string(),
         written: 0,
+        wake: None,
+        last_user_input: Instant::now(),
+        last_output: Instant::now(),
+        deferred_enter: None,
     };
     Ok((child, Some(session)))
 }
