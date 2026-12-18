@@ -1733,6 +1733,11 @@ impl Store {
         env.command(harness)?;
         let opts = crate::config::LaunchOptions {
             name: Some(format!("{} · {}", harness.tag(), repo_name)),
+            // Un subagente trabaja en segundo plano en su propia rama: sin
+            // aprobación automática se quedaría esperando un aviso que nadie ve.
+            permission_mode: subagent
+                .then(|| harness.background_permission().map(String::from))
+                .flatten(),
             ..Default::default()
         };
         let mode = if subagent {

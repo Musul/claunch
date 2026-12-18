@@ -199,3 +199,25 @@ respuesta final para que claunch sepa que puede despachar mensajes en cola.
 Las sub sesiones reciben solo la tarea o consulta en el primer prompt, la
 identidad MCP del set y las instrucciones de repo/rama; no reciben la
 conversación privada del agente padre.
+
+## Permisos de los subagentes en segundo plano
+
+Una sesión auxiliar abierta por `delivery=subagent` o `coordination_delegate`
+corre en segundo plano, en su propia rama: nadie ve sus avisos, así que sin
+aprobación automática se quedaría esperando. claunch la abre con la aprobación
+automática del propio arnés (`Harness::background_permission`), sin saltarse su
+sandbox ni sus políticas:
+
+| Arnés | Modo | Efecto |
+|---|---|---|
+| Codex | `--approve-for-me` | sandbox del proyecto; las solicitudes de escalada (p. ej. `git commit` en un worktree, cuyo gitdir queda fuera del sandbox) las revisa Codex automáticamente |
+| Claude Code | `--permission-mode auto` | clasificador de Claude |
+| OpenCode | `--auto` | aprueba lo que no esté denegado |
+| Antigravity | `--mode auto` | edita y ejecuta comandos en sandbox |
+| Pi | (ninguno) | no tiene avisos de permisos |
+
+Nunca se usa un modo «sin sandbox». Comprobado con `codex sandbox`: bajo
+`workspace-write` un `git commit` en un worktree falla porque su gitdir está
+fuera del sandbox, por eso `never-ask` no sirve para este caso. No se probó un
+turno real de ninguno de estos modos (consumiría cuota). Los subagentes ya
+abiertos conservan los permisos con que arrancaron: hay que relanzarlos.

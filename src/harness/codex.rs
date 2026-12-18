@@ -59,6 +59,11 @@ pub const INFO: Info = Info {
             hint: "nunca pregunta; sandbox en el proyecto",
         },
         Perm {
+            value: "approve-for-me",
+            label: "revisión automática",
+            hint: "sandbox del proyecto; las aprobaciones las revisa Codex solo",
+        },
+        Perm {
             value: "bypass",
             label: "sin sandbox",
             hint: "sin sandbox ni aprobaciones: peligroso",
@@ -666,6 +671,7 @@ fn permission_flags(value: &str) -> &'static [&'static str] {
         "ask" => &["-a", "on-request", "-s", "workspace-write"],
         "read-only" => &["-s", "read-only"],
         "never-ask" => &["-a", "never", "-s", "workspace-write"],
+        "approve-for-me" => &["--approve-for-me"],
         "bypass" => &["--dangerously-bypass-approvals-and-sandbox"],
         _ => &[],
     }

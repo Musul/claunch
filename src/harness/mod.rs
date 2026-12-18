@@ -106,6 +106,21 @@ impl Harness {
         self.info().id
     }
 
+    /// Permisos de una sesión auxiliar (subagente) abierta en segundo plano por
+    /// una delegación: nadie puede responder avisos en esa ventana, así que usa
+    /// la aprobación automática del propio arnés, sin quitar su sandbox ni
+    /// saltarse sus políticas. `None`: el arnés no pregunta o no la ofrece.
+    pub fn background_permission(self) -> Option<&'static str> {
+        match self {
+            Harness::Claude => Some("auto"),
+            Harness::Codex => Some("approve-for-me"),
+            Harness::Opencode => Some("auto"),
+            Harness::Antigravity => Some("auto"),
+            // Pi no tiene avisos de permisos: nunca espera una respuesta.
+            Harness::Pi => None,
+        }
+    }
+
     pub fn label(self) -> &'static str {
         self.info().label
     }
@@ -272,6 +287,31 @@ impl Harness {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn background_permissions_are_valid_options_of_each_harness() {
+        for h in Harness::ALL {
+            if let Some(p) = h.background_permission() {
+                assert!(
+                    h.info().permissions.iter().any(|o| o.value == p),
+                    "{}: «{p}» no es un permiso conocido",
+                    h.id()
+                );
+                // Nunca el modo sin sandbox ni sin preguntas: la aprobación
+                // automática del arnés conserva sus políticas.
+                assert!(!matches!(p, "bypass" | "bypassPermissions"));
+            }
+        }
+        let (args, _) = Harness::Codex.args(
+            &crate::launch::Mode::New,
+            &crate::config::LaunchOptions {
+                permission_mode: Harness::Codex.background_permission().map(String::from),
+                ..Default::default()
+            },
+            None,
+        );
+        assert!(args.contains(&"--approve-for-me".to_string()), "{args:?}");
+    }
+
     use super::*;
 
     #[test]
