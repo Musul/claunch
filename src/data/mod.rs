@@ -158,6 +158,7 @@ impl Catalog {
                 .or_insert_with(|| new_repo(root, RootKind::Git));
         }
 
+        let supervised = crate::runtime::client::event_session_ids();
         let mut sessions = Vec::with_capacity(metas.len());
         for m in metas {
             let cwd = m.cwd.as_deref().unwrap_or_default();
@@ -172,7 +173,7 @@ impl Catalog {
             repo.last_activity_ms = repo.last_activity_ms.max(m.mtime_ms);
             let launch_cwd = m.harness.launch_cwd(Path::new(cwd));
             let (processes, process_set_name, process_events) =
-                process_history::load(m.harness, &m.id);
+                process_history::load(m.harness, &m.id, &supervised);
             sessions.push(Session {
                 cwd_exists: launch_cwd.is_dir(),
                 launch_cwd,

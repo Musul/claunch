@@ -13,6 +13,28 @@ pub struct Store {
 }
 
 impl Store {
+    /// Ids de conversación con eventos replicados. Lectura de solo lectura, sin
+    /// migrar ni pasar por el supervisor: sirve para no hacer una petición IPC
+    /// por cada sesión del catálogo. Sin base de datos devuelve el conjunto vacío.
+    pub fn event_session_ids() -> anyhow::Result<std::collections::HashSet<String>> {
+        let path = crate::paths::data_dir()
+            .join("runtime")
+            .join("supervisor.sqlite3");
+        if !path.exists() {
+            return Ok(Default::default());
+        }
+        let conn = Connection::open_with_flags(
+            &path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        conn.busy_timeout(std::time::Duration::from_secs(2))?;
+        let mut stmt = conn.prepare("SELECT DISTINCT session_id FROM process_event")?;
+        let ids = stmt
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<Result<_, _>>()?;
+        Ok(ids)
+    }
+
     pub fn open() -> anyhow::Result<Self> {
         let dir = crate::paths::data_dir().join("runtime");
         std::fs::create_dir_all(&dir)

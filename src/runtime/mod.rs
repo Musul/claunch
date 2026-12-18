@@ -141,6 +141,15 @@ pub(crate) mod client {
         anyhow::bail!("IPC del supervisor aún no está disponible en esta plataforma")
     }
 
+    /// Conversaciones con eventos en la réplica del supervisor (una sola
+    /// lectura; si falla, se avisa y se trata como vacío).
+    pub fn event_session_ids() -> std::collections::HashSet<String> {
+        super::store::Store::event_session_ids().unwrap_or_else(|err| {
+            crate::warn_log!("supervisor: no se pudo listar conversaciones con eventos: {err:#}");
+            Default::default()
+        })
+    }
+
     #[cfg(unix)]
     pub fn list_events(session_id: &str, after_sequence: u64, limit: usize) -> Vec<ProcessEvent> {
         let result = super::ipc::request(&super::ipc::Request::ListEvents {

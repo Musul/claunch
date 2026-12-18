@@ -326,6 +326,7 @@ fn event(
 pub fn load(
     harness: Harness,
     session_id: &str,
+    supervised: &std::collections::HashSet<String>,
 ) -> (Vec<TrackedProcess>, Option<String>, Vec<ProcessEvent>) {
     let path = history_path(harness, session_id);
     let mut history = match std::fs::read(&path) {
@@ -347,10 +348,9 @@ pub fn load(
         .iter()
         .map(|e| (e.session_id.clone(), e.sequence))
         .collect();
-    let supervisor_db = crate::paths::data_dir()
-        .join("runtime")
-        .join("supervisor.sqlite3");
-    if path.exists() || supervisor_db.exists() {
+    // Solo se consulta al supervisor por las conversaciones con eventos: antes se
+    // hacía una petición IPC por sesión y retrasaba la carga inicial.
+    if path.exists() || supervised.contains(session_id) {
         for event in crate::runtime::client::list_events(session_id, 0, 500) {
             if sequences.insert((event.session_id.clone(), event.sequence)) {
                 history.events.push(event);
