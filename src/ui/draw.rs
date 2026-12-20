@@ -197,6 +197,7 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
     let mut hints: Vec<(&str, &str)> = match (&app.modal, app.stack.last()) {
         (Some(Modal::Usage(m)), _) => super::limits_view::panel_hints(app, m),
         (Some(Modal::Handoff(m)), _) => super::handoff_view::modal_hints(app, m),
+        (Some(Modal::Integrations(m)), _) => super::integrations_view::hints(m),
         (Some(Modal::Options(m)), _) => {
             let mut v = vec![("↑↓", "campo"), ("←→", "cambiar"), ("⏎", "confirmar")];
             // Solo donde se aplican los predeterminados: una sesión nueva.
@@ -1246,6 +1247,7 @@ fn draw_modal(f: &mut Frame, app: &mut App, area: Rect) {
         Modal::Help => draw_help(f, area),
         Modal::Usage(m) => super::limits_view::draw_panel(f, area, app, m),
         Modal::Handoff(m) => super::handoff_view::draw_modal(f, area, app, m),
+        Modal::Integrations(m) => super::integrations_view::draw_modal(f, area, m),
     };
     app.fx.modal(rect);
     app.modal = Some(modal);
@@ -1393,7 +1395,7 @@ fn draw_confirm(f: &mut Frame, area: Rect, m: &ConfirmModal) -> Rect {
 fn draw_help(f: &mut Frame, area: Rect) -> Rect {
     // Alto: las 29 líneas de abajo más marco y margen. En terminales bajas se
     // recorta por abajo, como siempre.
-    let rect = widgets::centered(area, 74, 33);
+    let rect = widgets::centered(area, 74, 34);
     let title = Line::from(vec![Span::styled(" ? ", bold(ACCENT)), Span::styled("Atajos ", bold(TEXT))]);
     let inner = widgets::modal_frame(f, rect, title, ACCENT);
     let mut sessions: Vec<(&str, &str)> = vec![
@@ -1409,7 +1411,7 @@ fn draw_help(f: &mut Frame, area: Rect) -> Rect {
         ("Navegar", &[("↑↓ j k", "mover"), ("⇥ ←→ 1 2 3", "cambiar de panel"), ("⏎", "abrir / entrar"), ("esc", "volver"), ("/", "filtrar, también en los prompts (⏎ abre)"), ("ratón", "click, doble click, rueda")]),
         ("Sesiones", sessions.as_slice()),
         ("Sets", &[("n", "nuevo set"), ("e", "editar"), ("d", "borrar / quitar entrada"), ("a", "añadir sesión"), ("⇧↑↓", "reordenar")]),
-        ("Global", &[("m", "mapa: cómo se comunican las sesiones"), ("B", "bypass global de permisos de Claude (settings.json)"), ("q  ctrl+c", "salir")]),
+        ("Global", &[("I", "integraciones opt-in (Agent Intercom)"), ("m", "mapa: cómo se comunican las sesiones"), ("B", "bypass global de permisos de Claude (settings.json)"), ("q  ctrl+c", "salir")]),
     ];
     let mut lines = Vec::new();
     for (g, keys) in groups {

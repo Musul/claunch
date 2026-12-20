@@ -12,6 +12,7 @@ use tachyonfx::Motion;
 
 use super::fx::Fx;
 use super::handoff_view::{HandoffModal, HandoffState};
+use super::integrations_view::{IntegrationsModal, MenuAction, PendingAction, View as IntegrationsView};
 use super::limits_view::UsagePanel;
 use super::widgets::{ListState, TextInput};
 use crate::config::{Config, LaunchOptions, SessionRef, SessionSet, SetEntry, SetLayout, SetWindow, Shell, Target};
@@ -387,6 +388,9 @@ pub enum Modal {
     Usage(UsagePanel),
     /// «Continuar en…» (tecla `c`).
     Handoff(HandoffModal),
+    /// Integraciones opt-in (tecla `I`): Agent Intercom y lo que requiera
+    /// credenciales o tocar configuración de agentes.
+    Integrations(IntegrationsModal),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1106,6 +1110,7 @@ impl App {
             KeyCode::Char('n') => self.new_set(),
             KeyCode::Char('m') => self.open_map(),
             KeyCode::Char('B') => self.ask_bypass(),
+            KeyCode::Char('I') => self.open_integrations(),
             KeyCode::Char('u') if !key.modifiers.contains(KeyModifiers::CONTROL) => self.open_limits_panel(),
             KeyCode::Char('c') if focus == Panel::Recents => {
                 if let Some(&i) = self.recent_rows(&filter).get(self.home.recents.idx) {
@@ -1716,7 +1721,218 @@ impl App {
             Modal::Confirm(m) => self.confirm_key(m, key),
             Modal::Usage(m) => self.limits_panel_key(m, key),
             Modal::Handoff(m) => self.handoff_key(m, key),
+            Modal::Integrations(m) => self.integrations_key(m, key),
         }
+    }
+
+    fn open_integrations(&mut self) {
+        self.open_modal(Modal::Integrations(IntegrationsModal::new()));
+    }
+
+    fn integrations_key(&mut self, mut m: IntegrationsModal, key: KeyEvent) {
+        let ctrl_alt = key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+        let view = m.view.clone();
+        match view {
+            IntegrationsView::Menu => match key.code {
+                KeyCode::Esc | KeyCode::Char('q') if !ctrl_alt => return,
+                KeyCode::Up | KeyCode::Char('k') => m.step(-1),
+                KeyCode::Down | KeyCode::Char('j') => m.step(1),
+                KeyCode::Char('r') | KeyCode::F(5) => {
+                    m.refresh();
+                    m.error = None;
+                    m.note = Some("Estado actualizado".into());
+                }
+                KeyCode::Enter => match m.selected_action() {
+                    Some(MenuAction::ConnectExisting) => {
+                        m.url = TextInput::new(m.status.hub_url.as_deref().unwrap_or(""));
+                        m.secret = TextInput::new("");
+                        m.error = None;
+                        m.note = None;
+                        m.view = IntegrationsView::Url;
+                    }
+                    Some(MenuAction::CloneRepo) => {
+                        m.error = None;
+                        m.note = None;
+                        m.view = IntegrationsView::Confirm(PendingAction::CloneRepo);
+                    }
+                    Some(MenuAction::StartLocal) => {
+                        m.error = None;
+                        m.note = None;
+                        m.view = IntegrationsView::Confirm(PendingAction::StartLocal);
+                    }
+                    Some(MenuAction::StopLocal) => {
+                        m.error = None;
+                        m.note = None;
+                        m.view = IntegrationsView::Confirm(PendingAction::StopLocal);
+                    }
+                    Some(MenuAction::InstallClients) => {
+                        if !m.status.configured {
+                            m.error = Some("conecta un hub o inicia el hub local primero".into());
+                        } else {
+                            m.clients = m
+                                .status
+                                .available_clients
+                                .iter()
+                                .map(|h| {
+                                    (
+                                        *h,
+                                        m.status.installed_clients.iter().any(|c| c == h.id()),
+                                    )
+                                })
+                                .collect();
+                            m.client_sel = 0;
+                            m.error = None;
+                            m.note = None;
+                            m.view = IntegrationsView::SelectClients;
+                        }
+                    }
+                    Some(MenuAction::RevertClients) => {
+                        m.error = None;
+                        m.note = None;
+                        m.view = IntegrationsView::Confirm(PendingAction::RevertClients);
+                    }
+                    Some(MenuAction::ForgetConnection) => {
+                        m.error = None;
+                        m.note = None;
+                        m.view = IntegrationsView::Confirm(PendingAction::ForgetConnection);
+                    }
+                    Some(MenuAction::Refresh) => {
+                        m.refresh();
+                        m.error = None;
+                        m.note = Some("Estado actualizado".into());
+                    }
+                    Some(MenuAction::Close) | None => return,
+                },
+                _ => {}
+            },
+            IntegrationsView::Url => match key.code {
+                KeyCode::Esc => {
+                    m.view = IntegrationsView::Menu;
+                    m.error = None;
+                }
+                KeyCode::Enter if !ctrl_alt => match crate::integrations::normalize_hub_url(&m.url.value) {
+                    Ok(url) => {
+                        m.url = TextInput::new(&url);
+                        m.secret = TextInput::new("");
+                        m.error = None;
+                        m.view = IntegrationsView::Secret;
+                    }
+                    Err(error) => m.error = Some(format!("{error:#}")),
+                },
+                _ if !ctrl_alt => {
+                    m.url.handle(&key);
+                }
+                _ => {}
+            },
+            IntegrationsView::Secret => match key.code {
+                KeyCode::Esc => {
+                    m.view = IntegrationsView::Url;
+                    m.error = None;
+                }
+                KeyCode::Enter if !ctrl_alt => {
+                    let result = if self.demo || self.read_only {
+                        Err(anyhow::anyhow!("modo demo/solo lectura: no se guarda nada"))
+                    } else {
+                        crate::integrations::connect_existing(&m.url.value, &m.secret.value)
+                    };
+                    match result {
+                        Ok(url) => {
+                            m.refresh();
+                            m.view = IntegrationsView::Menu;
+                            m.error = None;
+                            m.note = Some(format!("Conectado a Agent Intercom en {url}"));
+                            self.toast(ToastKind::Success, format!("Agent Intercom conectado: {url}"));
+                        }
+                        Err(error) => m.error = Some(format!("{error:#}")),
+                    }
+                }
+                _ if !ctrl_alt => {
+                    m.secret.handle(&key);
+                }
+                _ => {}
+            },
+            IntegrationsView::SelectClients => match key.code {
+                KeyCode::Esc => {
+                    m.view = IntegrationsView::Menu;
+                    m.error = None;
+                }
+                KeyCode::Up | KeyCode::Char('k') => m.step(-1),
+                KeyCode::Down | KeyCode::Char('j') => m.step(1),
+                KeyCode::Char(' ') if !m.clients.is_empty() => {
+                    if let Some((_, checked)) = m.clients.get_mut(m.client_sel) {
+                        *checked = !*checked;
+                    }
+                }
+                KeyCode::Char('a') if !m.clients.is_empty() => {
+                    let all_on = m.clients.iter().all(|(_, on)| *on);
+                    for (_, on) in &mut m.clients {
+                        *on = !all_on;
+                    }
+                }
+                KeyCode::Enter if !ctrl_alt => {
+                    let selected: Vec<Harness> = m
+                        .clients
+                        .iter()
+                        .filter(|(_, on)| *on)
+                        .map(|(h, _)| *h)
+                        .collect();
+                    if selected.is_empty() {
+                        m.error = Some("marca al menos un agente con espacio".into());
+                    } else if self.demo || self.read_only {
+                        m.error = Some("modo demo/solo lectura: no se instala nada".into());
+                    } else {
+                        match crate::integrations::install_clients(&selected) {
+                            Ok(note) => {
+                                m.refresh();
+                                m.view = IntegrationsView::Menu;
+                                m.error = None;
+                                m.note = Some(note.clone());
+                                self.toast(ToastKind::Success, note);
+                            }
+                            Err(error) => m.error = Some(format!("{error:#}")),
+                        }
+                    }
+                }
+                _ => {}
+            },
+            IntegrationsView::Confirm(action) => match key.code {
+                KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') => {
+                    m.view = IntegrationsView::Menu;
+                    m.error = None;
+                }
+                KeyCode::Char('s') | KeyCode::Char('y') | KeyCode::Char('S') | KeyCode::Char('Y') | KeyCode::Enter
+                    if !ctrl_alt =>
+                {
+                    let result = if self.demo || self.read_only {
+                        Err(anyhow::anyhow!("modo demo/solo lectura: no se ejecuta"))
+                    } else {
+                        match action {
+                            PendingAction::CloneRepo => crate::integrations::clone_repo()
+                                .map(|path| format!("Agent Intercom clonado en {}", path.display())),
+                            PendingAction::StartLocal => crate::integrations::start_local_hub()
+                                .map(|url| format!("Hub local activo en {url}")),
+                            PendingAction::StopLocal => crate::integrations::stop_local_hub()
+                                .map(|stopped| if stopped { "Hub local detenido".to_string() } else { "El hub local no estaba activo".to_string() }),
+                            PendingAction::RevertClients => crate::integrations::revert_clients(),
+                            PendingAction::ForgetConnection => crate::integrations::forget_connection()
+                                .map(|()| "Conexión de Agent Intercom olvidada".to_string()),
+                        }
+                    };
+                    match result {
+                        Ok(note) => {
+                            m.refresh();
+                            m.view = IntegrationsView::Menu;
+                            m.error = None;
+                            m.note = Some(note.clone());
+                            self.toast(ToastKind::Success, note);
+                        }
+                        Err(error) => m.error = Some(format!("{error:#}")),
+                    }
+                }
+                _ => {}
+            },
+        }
+        self.modal = Some(Modal::Integrations(m));
     }
 
     fn options_key(&mut self, mut m: OptionsModal, key: KeyEvent) {

@@ -5,6 +5,7 @@ pub mod demo;
 mod draw;
 mod fx;
 mod handoff_view;
+mod integrations_view;
 mod limits_view;
 #[cfg(test)]
 pub(crate) mod testutil;

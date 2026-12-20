@@ -6,6 +6,7 @@ mod config;
 mod data;
 mod handoff;
 mod harness;
+mod integrations;
 mod launch;
 mod log;
 mod paths;
@@ -26,6 +27,14 @@ uso:
   claunch agents [--json | --installed]
                                 agentes detectados: ejecutable, datos y sesiones
                                 (--installed: solo los nombres de los instalados)
+  claunch integrations <cmd>    integraciones opt-in (Agent Intercom); nada se
+                                instala solo:
+      status [--json]           estado de conexión, hub local y agentes
+      connect --url URL (--invite URL | --key CLAVE)
+      clone                     clona agent-intercom-hub en datos de claunch
+      hub start|stop|status     hub local (Node >= 24)
+      install --client ID...    instala en clientes explícitos (con instantánea)
+      revert | forget           restaura archivos previos / olvida conexión
   claunch bypass [status|on|off] [--yes]
                                 bypass global de permisos de Claude (~/.claude/settings.json)
   claunch usage [--json] [--agy]
@@ -61,6 +70,7 @@ fn main() -> ExitCode {
         Some("setup") => setup::main(rest),
         Some("open") => open_set(rest),
         Some("agents" | "harness" | "harnesses") => report(ui::agents(rest)),
+        Some("integrations") => integrations::cli(rest),
         Some("usage") => data::limits::cli(rest),
         Some("snapshot") => report(ui::snapshot(rest)),
         Some("demo") => report(ui::run_demo()),

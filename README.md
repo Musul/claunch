@@ -485,4 +485,8 @@ Para ensayar sin publicar (p. ej. tras tocar `release.yml`): Actions → release
 - `install.ps1` / `install.sh`: instaladores de un comando (Windows / Linux).
 - `assets/`: icono del ejecutable (`claunch.ico`, `claunch.res`) y el script que los genera; `build.rs` lo enlaza en Windows.
 - `legacy/cc.sh`: la función `cc` de Git Bash anterior.
-- `docs/`: capturas (`img/`), agentes compatibles (`agentes.md`), límites (`limites.md`), traspaso (`traspaso.md`), sesiones abiertas fuera (`sesiones-externas.md`), diagnóstico del problema de `/resume` y memoria asociada.
+- `docs/`: capturas (`img/`), agentes compatibles (`agentes.md`), límites (`limites.md`), traspaso (`traspaso.md`), sesiones abiertas fuera (`sesiones-externas.md`), integraciones opt-in (`integraciones.md`), diagnóstico del problema de `/resume` y memoria asociada.
+
+## Integraciones opt-in (`I`)
+
+claunch no toca la configuración de tus agentes al arrancar ni durante `claunch setup`. Pulsa `I` en Inicio para abrir el modal **Integraciones opt-in**: conectar un hub de Agent Intercom existente o correr el hub en local, instalarlo en agentes seleccionados (con aviso de qué archivos modifica) y revertir exactamente esos cambios. Agent Intercom es un proyecto aparte; el modal también aloja el resto de opciones opt-in (credenciales, aprobación automática, etc.). Detalles en [docs/integraciones.md](docs/integraciones.md).
