@@ -158,6 +158,7 @@ fn event_loop(
                 WorkerMsg::Aliases(a) => app.aliases = a,
                 WorkerMsg::Limits(h, st) => {
                     app.limits.insert(h, st);
+                    app.update_continuity(h);
                 }
                 // Con un filtro escrito, las filas que coinciden pueden cambiar.
                 WorkerMsg::Prompts(p) => {

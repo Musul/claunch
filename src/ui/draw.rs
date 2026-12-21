@@ -262,6 +262,13 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
             ("esc", "volver"),
         ],
         (Some(Modal::Integrations(m)), _) => super::integrations_view::hints(m),
+        (Some(Modal::Language(_)), _) => vec![
+            ("↑↓", "campo"),
+            ("←→/espacio", "activar"),
+            ("tab", "siguiente"),
+            ("⏎", "guardar"),
+            ("esc", "cancelar"),
+        ],
         (Some(Modal::Options(m)), _) => {
             let mut v = vec![("↑↓", "campo"), ("←→", "cambiar"), ("⏎", "confirmar")];
             // Solo donde se aplican los predeterminados: una sesión nueva.
@@ -299,6 +306,7 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
                 ("e", "editar"),
                 ("n", "nuevo"),
                 ("d", "borrar"),
+                ("L", "idioma"),
                 ("⇥", "panel"),
                 ("/", "filtrar"),
                 ("?", "ayuda"),
@@ -321,6 +329,7 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
                 {
                     v.push(("B", "bypass"));
                 }
+                v.push(("L", "idioma"));
                 v.extend([("?", "ayuda"), ("q", "salir")]);
                 v
             }
@@ -2109,6 +2118,7 @@ fn draw_modal(f: &mut Frame, app: &mut App, area: Rect) {
         Modal::Usage(m) => super::limits_view::draw_panel(f, area, app, m),
         Modal::Handoff(m) => super::handoff_view::draw_modal(f, area, app, m),
         Modal::BranchPicker(m) => draw_branch_picker(f, area, app, m),
+        Modal::Language(m) => draw_language(f, area, m),
         Modal::Integrations(m) => super::integrations_view::draw_modal(f, area, m),
     };
     app.fx.modal(rect);
@@ -2171,6 +2181,60 @@ fn draw_branch_picker(f: &mut Frame, area: Rect, app: &App, m: &BranchPickerModa
         )));
     }
     f.render_widget(Paragraph::new(lines), inner);
+    rect
+}
+
+fn draw_language(f: &mut Frame, area: Rect, modal: &LanguageModal) -> Rect {
+    let rect = widgets::centered(area, 76, 14);
+    let title = Line::from(vec![
+        Span::styled(" 文 ", bold(ACCENT)),
+        Span::styled("Idioma y traducción", bold(TEXT)),
+    ]);
+    let inner = widgets::modal_frame(f, rect, title, ACCENT);
+    let rows = [
+        format!("Idioma preferido   {}", modal.locale.value),
+        format!(
+            "Exigir idioma      {}",
+            if modal.enforce { "[x]" } else { "[ ]" }
+        ),
+        format!(
+            "Traducir respuestas {}",
+            if modal.auto_translate { "[x]" } else { "[ ]" }
+        ),
+        "Guardar preferencias".to_string(),
+    ];
+    let mut lines = rows
+        .iter()
+        .enumerate()
+        .map(|(i, row)| {
+            Line::from(vec![
+                Span::styled(if i == modal.selected { "▌ " } else { "  " }, accent()),
+                Span::styled(
+                    row.clone(),
+                    if i == modal.selected {
+                        bold(TEXT)
+                    } else {
+                        text()
+                    },
+                ),
+                if i == 0 && modal.selected == 0 {
+                    Span::styled("▏", accent())
+                } else {
+                    Span::raw("")
+                },
+            ])
+        })
+        .collect::<Vec<_>>();
+    lines.push(Line::raw(""));
+    lines.push(Line::from(Span::styled(
+        "Google Cloud Translation requiere CLAUNCH_GOOGLE_TRANSLATE_API_KEY.",
+        faint(),
+    )));
+    lines.push(Line::from(Span::styled(
+        "La instrucción se aplica al arrancar Claude/Pi/Codex CLI y en traspasos.",
+        dim(),
+    )));
+    f.render_widget(Paragraph::new(std::mem::take(&mut lines)), inner);
     rect
 }
 
@@ -2445,7 +2509,8 @@ fn draw_help(f: &mut Frame, area: Rect) -> Rect {
         (
             "Global",
             &[
-                ("I", "integraciones opt-in (Agent Intercom)"),
+                ("I", "integraciones opt-in (Agent Intercom, idioma, etc.)"),
+                ("L", "idioma fijo e instrucción de traspasos"),
                 ("m", "mapa del set seleccionado"),
                 ("M", "mapa general de sesiones"),
                 ("B", "bypass global de permisos de Claude (settings.json)"),

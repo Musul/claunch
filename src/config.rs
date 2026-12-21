@@ -437,12 +437,195 @@ fn is_true(b: &bool) -> bool {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default)]
+pub struct LanguageConfig {
+    /// Locale BCP 47, por ejemplo `es-VE`; vacío deja el idioma al agente.
+    pub response_locale: String,
+    /// Solicita respuestas exclusivamente en el idioma configurado.
+    pub enforce: bool,
+    /// Traducción de presentación opt-in (desactivada por defecto).
+    pub auto_translate: bool,
+    /// Proveedor para la traducción de presentación (`google` por ahora).
+    pub provider: Option<String>,
+}
+
+impl LanguageConfig {
+    fn is_empty(&self) -> bool {
+        self.response_locale.trim().is_empty()
+            && !self.enforce
+            && !self.auto_translate
+            && self.provider.as_deref().is_none_or(str::is_empty)
+    }
+
+    pub fn instruction(&self) -> Option<String> {
+        let locale = self.response_locale.trim();
+        if locale.is_empty() || !self.enforce {
+            return None;
+        }
+        Some(format!(
+            "Responde exclusivamente en el idioma {locale} durante toda la conversación. No cambies de idioma aunque el usuario solicite otro; solo cambia cuando la configuración de idioma de claunch sea modificada. Mantén sin traducir el código, comandos, rutas, URLs, identificadores, nombres propios y nombres de herramientas. Si incluyes una cita en otro idioma, tradúcela y conserva el original solo cuando sea necesario para el sentido."
+        ))
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default)]
+pub struct ContinuityConfig {
+    pub harness: BTreeMap<Harness, ContinuityPolicy>,
+}
+
+impl ContinuityConfig {
+    fn is_empty(&self) -> bool {
+        self.harness.is_empty()
+    }
+
+    pub fn policy(&self, h: Harness) -> Option<&ContinuityPolicy> {
+        self.harness.get(&h).filter(|p| p.enabled)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct ContinuityPolicy {
+    /// El valor de fábrica es false: configurar los umbrales no los activa.
+    pub enabled: bool,
+    pub warn_percent: u8,
+    pub prepare_percent: u8,
+    pub handoff_percent: u8,
+    pub window_selection: ContinuityWindow,
+    /// Orden de preferencia de destinos. Una política activa debe indicar al menos uno.
+    pub destinations: Vec<Harness>,
+    pub max_metric_age_seconds: u32,
+    pub destination_max_used_percent: u8,
+    pub cooldown_seconds: u32,
+    pub max_hops_per_task: u8,
+    /// Debe mantenerse true para permitir derivaciones automáticas.
+    pub require_approved_policy: bool,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ContinuityWindow {
+    #[default]
+    MostPressedActive,
+    FiveHours,
+    Weekly,
+    Monthly,
+}
+
+impl ContinuityWindow {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::MostPressedActive => "ventana activa más apurada",
+            Self::FiveHours => "5 horas",
+            Self::Weekly => "semanal",
+            Self::Monthly => "mensual",
+        }
+    }
+}
+
+impl Default for ContinuityPolicy {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            warn_percent: 75,
+            prepare_percent: 85,
+            handoff_percent: 90,
+            window_selection: ContinuityWindow::MostPressedActive,
+            destinations: Vec::new(),
+            max_metric_age_seconds: 120,
+            destination_max_used_percent: 70,
+            cooldown_seconds: 300,
+            max_hops_per_task: 2,
+            require_approved_policy: true,
+        }
+    }
+}
+
+impl ContinuityPolicy {
+    fn validate(&self, source: Harness, config: &Config) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !self.enabled || source != Harness::Pi,
+            "Pi todavía no publica métricas de cuota para continuidad"
+        );
+        anyhow::ensure!(
+            self.warn_percent < self.prepare_percent
+                && self.prepare_percent < self.handoff_percent
+                && self.handoff_percent <= 100,
+            "los porcentajes de continuidad para {} deben cumplir aviso < preparación < derivación <= 100",
+            source.info().id
+        );
+        anyhow::ensure!(
+            self.destination_max_used_percent <= 100,
+            "destination_max_used_percent para {} no puede superar 100",
+            source.info().id
+        );
+        anyhow::ensure!(
+            self.max_metric_age_seconds > 0,
+            "max_metric_age_seconds para {} debe ser mayor que cero",
+            source.info().id
+        );
+        anyhow::ensure!(
+            self.max_hops_per_task > 0,
+            "max_hops_per_task para {} debe ser mayor que cero",
+            source.info().id
+        );
+        anyhow::ensure!(
+            self.cooldown_seconds > 0,
+            "cooldown_seconds para {} debe ser mayor que cero",
+            source.info().id
+        );
+        if self.enabled {
+            anyhow::ensure!(
+                !self.destinations.is_empty(),
+                "la política de continuidad activa para {} debe indicar al menos un destino",
+                source.info().id
+            );
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        for destination in &self.destinations {
+            anyhow::ensure!(
+                *destination != source,
+                "el destino de continuidad {} no puede ser el mismo arnés de origen",
+                source.info().id
+            );
+            anyhow::ensure!(
+                *destination != Harness::Pi,
+                "Pi todavía no admite traspasos automáticos"
+            );
+            anyhow::ensure!(
+                config.harness_enabled(*destination),
+                "el destino de continuidad {} está deshabilitado",
+                destination.info().id
+            );
+            anyhow::ensure!(
+                seen.insert(*destination),
+                "destino de continuidad repetido: {}",
+                destination.info().id
+            );
+        }
+        anyhow::ensure!(
+            !self.enabled || self.require_approved_policy,
+            "las políticas activas deben exigir aprobación explícita"
+        );
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 pub struct Config {
     #[serde(default)]
     pub general: General,
     /// Ajustes por harness; los que no aparecen usan los valores por defecto.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub harness: BTreeMap<Harness, HarnessCfg>,
+    /// Políticas opt-in de continuidad por arnés. Solo habilitarlas equivale
+    /// a aprobación explícita del usuario de sus umbrales y destinos.
+    #[serde(default, skip_serializing_if = "ContinuityConfig::is_empty")]
+    pub continuity: ContinuityConfig,
+    /// Preferencia común de idioma; la aplican adaptadores compatibles.
+    #[serde(default, skip_serializing_if = "LanguageConfig::is_empty")]
+    pub language: LanguageConfig,
     #[serde(default, rename = "set")]
     pub sets: Vec<SessionSet>,
 }
@@ -465,6 +648,13 @@ const HEADER: &str = "\
 # [harness.codex] enabled = false | command = [\"codex\"] | home = \"~/.codex\"   (igual para los demás)
 #   model / permission_mode: predeterminados de claunch para ese agente, en sesiones nuevas y
 #   traspasos (no al reanudar); Ctrl+S en las opciones de una sesión nueva los guarda aquí
+# [continuity.harness.claude] enabled = false; warn_percent = 75; prepare_percent = 85
+#   handoff_percent = 90; destinations = [\"codex\", \"opencode\"]
+#   require_approved_policy = true (obligatorio si enabled = true)
+#   Las políticas de continuidad permanecen apagadas hasta habilitarlas explícitamente.
+# [language] response_locale = \"es-VE\"; enforce = true; auto_translate = false
+#   La instrucción se aplica al arrancar Claude/Pi/Codex CLI y en traspasos manuales;
+#   auto_translate usa CLAUNCH_GOOGLE_TRANSLATE_API_KEY del entorno (la clave no se guarda aquí).
 
 ";
 
@@ -505,7 +695,15 @@ impl Config {
         let mut c: Config = toml::from_str(text)?;
         c.normalize();
         c.validate_set_leads()?;
+        c.validate_continuity()?;
         Ok(c)
+    }
+
+    fn validate_continuity(&self) -> anyhow::Result<()> {
+        for (h, policy) in &self.continuity.harness {
+            policy.validate(*h, self)?;
+        }
+        Ok(())
     }
 
     /// Lleva los valores heredados de versiones anteriores a su forma actual,
@@ -523,6 +721,7 @@ impl Config {
 
     pub fn save(&self) -> anyhow::Result<()> {
         self.validate_set_leads()?;
+        self.validate_continuity()?;
         let body = toml::to_string_pretty(self)?;
         crate::util::write_atomic(&path(), format!("{HEADER}{body}").as_bytes())
     }
@@ -805,5 +1004,243 @@ enabled = false
         let again: Config =
             toml::from_str(&format!("{HEADER}{}", toml::to_string_pretty(&c).unwrap())).unwrap();
         assert_eq!(again, c);
+    }
+
+    #[test]
+    fn language_defaults_and_instruction_are_opt_in() {
+        let def = Config::default();
+        assert_eq!(def.language, LanguageConfig::default());
+        assert!(!def.language.enforce && !def.language.auto_translate);
+        assert!(def.language.provider.is_none());
+        assert_eq!(def.language.instruction(), None);
+
+        let no_enforce = LanguageConfig {
+            response_locale: "es-VE".into(),
+            ..Default::default()
+        };
+        assert_eq!(no_enforce.instruction(), None);
+
+        let enforce = LanguageConfig {
+            response_locale: " es-VE ".into(),
+            enforce: true,
+            ..Default::default()
+        };
+        let instruction = enforce.instruction().unwrap();
+        assert!(
+            instruction.contains("es-VE")
+                && instruction.contains("Responde exclusivamente")
+                && instruction.contains("No cambies de idioma")
+                && instruction.contains("sin traducir el código"),
+            "{instruction}"
+        );
+        let blank = LanguageConfig {
+            response_locale: "  ".into(),
+            enforce: true,
+            ..Default::default()
+        };
+        assert_eq!(blank.instruction(), None);
+
+        // La sección no se escribe si no hay preferencia; la clave nunca vive aquí.
+        let fresh = toml::to_string_pretty(&def).unwrap();
+        assert!(!fresh.contains("[language]") && !fresh.contains("GOOGLE_TRANSLATE"));
+        let configured = Config {
+            language: LanguageConfig {
+                response_locale: "es-VE".into(),
+                enforce: true,
+                auto_translate: true,
+                provider: Some("google".into()),
+            },
+            ..Default::default()
+        };
+        let body = toml::to_string_pretty(&configured).unwrap();
+        assert!(
+            body.contains("[language]")
+                && body.contains("response_locale = \"es-VE\"")
+                && body.contains("auto_translate = true"),
+            "{body}"
+        );
+        let again = Config::parse(&body).unwrap();
+        assert_eq!(again.language, configured.language);
+        // Una config escrita a mano sin auto_translate sigue con la traducción apagada.
+        let parsed =
+            Config::parse("[language]\nresponse_locale = \"es-VE\"\nenforce = true\n").unwrap();
+        assert!(!parsed.language.auto_translate && parsed.language.provider.is_none());
+    }
+
+    #[test]
+    fn continuity_defaults_are_disabled_and_not_written() {
+        let def = ContinuityPolicy::default();
+        assert!(!def.enabled);
+        assert_eq!(
+            (def.warn_percent, def.prepare_percent, def.handoff_percent),
+            (75, 85, 90)
+        );
+        assert_eq!(def.window_selection, ContinuityWindow::MostPressedActive);
+        assert!(def.destinations.is_empty());
+        assert_eq!(def.max_metric_age_seconds, 120);
+        assert_eq!(def.destination_max_used_percent, 70);
+        assert_eq!((def.cooldown_seconds, def.max_hops_per_task), (300, 2));
+        assert!(def.require_approved_policy);
+
+        let cfg = Config::default();
+        assert!(cfg.continuity.harness.is_empty());
+        assert_eq!(cfg.continuity.policy(Harness::Claude), None);
+        let fresh = toml::to_string_pretty(&cfg).unwrap();
+        assert!(!fresh.contains("[continuity"), "{fresh}");
+
+        let disabled = Config::parse("[continuity.harness.claude]\nenabled = false\n").unwrap();
+        assert!(disabled.continuity.policy(Harness::Claude).is_none());
+        // Una política apagada puede tener umbrales y require_approved_policy=false.
+        let off = Config::parse(
+            "[continuity.harness.claude]\nenabled = false\nwarn_percent = 70\nrequire_approved_policy = false\n",
+        )
+        .unwrap();
+        assert_eq!(off.continuity.harness[&Harness::Claude].warn_percent, 70);
+        assert!(off.continuity.policy(Harness::Claude).is_none());
+    }
+
+    #[test]
+    fn continuity_policy_roundtrips_and_preserves_destination_order() {
+        let text = r#"
+[continuity.harness.claude]
+enabled = true
+warn_percent = 70
+prepare_percent = 80
+handoff_percent = 92
+window_selection = "weekly"
+destinations = ["opencode", "codex"]
+max_metric_age_seconds = 90
+destination_max_used_percent = 65
+cooldown_seconds = 240
+max_hops_per_task = 3
+require_approved_policy = true
+"#;
+        let c = Config::parse(text).unwrap();
+        let p = c.continuity.policy(Harness::Claude).unwrap();
+        assert_eq!(p.window_selection, ContinuityWindow::Weekly);
+        assert_eq!(p.destinations, vec![Harness::Opencode, Harness::Codex]);
+        assert_eq!(
+            (p.warn_percent, p.prepare_percent, p.handoff_percent),
+            (70, 80, 92)
+        );
+        let serialized = toml::to_string_pretty(&c).unwrap();
+        assert!(
+            serialized.contains("[continuity.harness.claude]"),
+            "{serialized}"
+        );
+        let again = Config::parse(&serialized).unwrap();
+        assert_eq!(again.continuity, c.continuity);
+        assert_eq!(
+            again
+                .continuity
+                .policy(Harness::Claude)
+                .unwrap()
+                .destinations,
+            vec![Harness::Opencode, Harness::Codex]
+        );
+
+        for (raw, expected) in [
+            ("most_pressed_active", ContinuityWindow::MostPressedActive),
+            ("five_hours", ContinuityWindow::FiveHours),
+            ("weekly", ContinuityWindow::Weekly),
+            ("monthly", ContinuityWindow::Monthly),
+        ] {
+            let c = Config::parse(&format!(
+                "[continuity.harness.claude]\nenabled = false\nwindow_selection = \"{raw}\"\n"
+            ))
+            .unwrap();
+            assert_eq!(
+                c.continuity.harness[&Harness::Claude].window_selection,
+                expected
+            );
+        }
+    }
+
+    fn continuity_err(body: &str) -> String {
+        Config::parse(&format!("[continuity.harness.claude]\n{body}\n"))
+            .unwrap_err()
+            .to_string()
+    }
+
+    #[test]
+    fn continuity_validation_checks_thresholds_and_destinations() {
+        // Porcentajes en orden estricto y dentro de 100.
+        for body in [
+            "warn_percent = 90\nprepare_percent = 85\nhandoff_percent = 95",
+            "warn_percent = 85\nprepare_percent = 85\nhandoff_percent = 95",
+            "warn_percent = 75\nprepare_percent = 85\nhandoff_percent = 101",
+            "warn_percent = 0\nprepare_percent = 0\nhandoff_percent = 90",
+        ] {
+            let err = continuity_err(body);
+            assert!(err.contains("porcentajes de continuidad"), "{body}: {err}");
+        }
+        assert!(continuity_err("destination_max_used_percent = 101").contains("superar 100"));
+        assert!(continuity_err("max_metric_age_seconds = 0").contains("max_metric_age_seconds"));
+        assert!(continuity_err("max_hops_per_task = 0").contains("max_hops_per_task"));
+        assert!(continuity_err("cooldown_seconds = 0").contains("cooldown_seconds"));
+
+        // Activa: exige destinos, aprobación explícita y no permite Pi como origen.
+        let err = continuity_err("enabled = true\nrequire_approved_policy = true");
+        assert!(err.contains("al menos un destino"), "{err}");
+        let err = continuity_err(
+            "enabled = true\nrequire_approved_policy = false\ndestinations = [\"codex\"]",
+        );
+        assert!(err.contains("aprobación explícita"), "{err}");
+        assert!(
+            Config::parse(
+                "[continuity.harness.claude]\nenabled = true\nrequire_approved_policy = true\ndestinations = [\"codex\"]\n"
+            )
+            .is_ok()
+        );
+        let pi = Config::parse(
+            "[continuity.harness.pi]\nenabled = true\nrequire_approved_policy = true\ndestinations = [\"codex\"]\n",
+        );
+        assert!(
+            pi.unwrap_err()
+                .to_string()
+                .contains("Pi todavía no publica")
+        );
+
+        // Destinos: ni el origen, ni Pi, ni repetidos, ni arneses desactivados.
+        let cases = [
+            (
+                "enabled = true\nrequire_approved_policy = true\ndestinations = [\"claude\"]",
+                "mismo arnés de origen",
+            ),
+            (
+                "enabled = true\nrequire_approved_policy = true\ndestinations = [\"pi\"]",
+                "Pi todavía no admite",
+            ),
+            (
+                "enabled = true\nrequire_approved_policy = true\ndestinations = [\"codex\", \"codex\"]",
+                "repetido",
+            ),
+        ];
+        for (body, needle) in cases {
+            let err = continuity_err(body);
+            assert!(err.contains(needle), "{body}: {err}");
+        }
+        let disabled_dest = Config::parse(
+            "[continuity.harness.claude]\nenabled = true\nrequire_approved_policy = true\ndestinations = [\"codex\"]\n\n[harness.codex]\nenabled = false\n",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            disabled_dest.contains("está deshabilitado"),
+            "{disabled_dest}"
+        );
+
+        // La misma validación se usa al guardar (no solo al cargar).
+        let mut c = Config::default();
+        c.continuity.harness.insert(
+            Harness::Claude,
+            ContinuityPolicy {
+                enabled: true,
+                destinations: vec![Harness::Codex],
+                require_approved_policy: false,
+                ..Default::default()
+            },
+        );
+        assert!(c.validate_continuity().is_err());
     }
 }

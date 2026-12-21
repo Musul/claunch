@@ -5,7 +5,8 @@ ejecutar `claunch setup`. Todo lo que instala un MCP, una skill, hooks o requier
 credenciales vive en el modal **Integraciones** (tecla `I` en Inicio) y en
 comandos explícitos `claunch integrations ...`. Las acciones que modifican
 archivos de agentes se muestran primero en una pantalla de aviso y se pueden
-revertir.
+revertir. El mismo modal descubre y consulta los opt-in de idioma/traducción y
+de continuidad, que guardan sus preferencias en `config.toml`.
 
 ## Modal Integraciones (`I`)
 
@@ -32,11 +33,25 @@ aparecen las que tienen sentido con el estado actual.
   (contenido anterior o ausencia) y elimina los creados por el instalador.
 - **Olvidar conexión guardada**: borra URL y clave de claunch; no toca agentes ni
   detiene el hub local.
+- **Idioma y traducción…**: muestra el locale, si se exige el idioma y si la
+  traducción opt-in está activa o apagada, además de si la variable
+  `CLAUNCH_GOOGLE_TRANSLATE_API_KEY` existe en el entorno (nunca imprime su
+  valor). La acción abre el mismo modal que la tecla `L`; la preferencia se
+  guarda en `[language]` de `config.toml`. Ver [idioma](idioma.md).
+- **Ver continuidad (config.toml)…**: muestra cuántas políticas hay configuradas
+  y activas y abre una ficha con cada arnés, sus umbrales, ventana y orden de
+  destinos. Las políticas viven en `[continuity.harness.<id>]` de
+  `config.toml` y están apagadas por defecto (`enabled = false`). En esta
+  entrega la TUI solo avisa al cruzar umbrales; la transferencia automática de
+  tareas se integrará con Agent Intercom más adelante. Ver
+  [continuidad](continuidad.md).
 - **Actualizar estado** (`r`).
 
-Los demás opt-in que se añadan a claunch (traducción con clave externa,
-aprobación automática de subagentes, aviso a agentes inactivos, etc.) aparecerán
-en este mismo modal y vendrán desactivados por defecto.
+Los demás opt-in que se añadan a claunch (aprobación automática de subagentes,
+aviso a agentes inactivos, etc.) aparecerán en este mismo modal y vendrán
+desactivados por defecto. Las acciones que escriben se bloquean en modo demo o
+solo lectura; las fichas de estado de idioma y continuidad siguen siendo
+consultables.
 
 ## Qué modifica el instalador de Agent Intercom
 

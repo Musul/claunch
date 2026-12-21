@@ -1,6 +1,6 @@
 //! Estado de la TUI y manejo de eventos.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::Sender;
@@ -508,6 +508,13 @@ pub struct BranchPickerModal {
     pub list: ListState,
 }
 
+pub struct LanguageModal {
+    pub locale: TextInput,
+    pub enforce: bool,
+    pub auto_translate: bool,
+    pub selected: usize,
+}
+
 pub enum Modal {
     Options(OptionsModal),
     Guard(GuardModal),
@@ -518,8 +525,10 @@ pub enum Modal {
     /// «Continuar en…» (tecla `c`).
     Handoff(HandoffModal),
     BranchPicker(BranchPickerModal),
-    /// Integraciones opt-in (tecla `I`): Agent Intercom y lo que requiera
-    /// credenciales o tocar configuración de agentes.
+    /// Idioma y traducción opt-in (tecla `L`); también se abre desde
+    /// Integraciones (`I`).
+    Language(LanguageModal),
+    /// Integraciones opt-in (tecla `I`): Agent Intercom, idioma y continuidad.
     Integrations(IntegrationsModal),
 }
 
@@ -566,6 +575,8 @@ pub struct App {
     /// Límites de uso de cada agente (fila de la cabecera y panel `u`); el
     /// que aún no ha llegado se está consultando.
     pub limits: std::collections::BTreeMap<Harness, crate::data::limits::AgentState>,
+    /// Último nivel notificado para evitar repetir el mismo aviso en cada lectura.
+    continuity_stages: BTreeMap<Harness, crate::continuity::Stage>,
     /// Correos leídos de metadatos locales; nunca tokens ni credenciales.
     pub account_emails: std::collections::BTreeMap<Harness, String>,
     /// Estimaciones de contexto del editor de sets (caducan en pocos segundos).
@@ -645,6 +656,7 @@ impl App {
             live: Arc::new(HashMap::new()),
             aliases: Arc::new(Aliases::new()),
             limits: Default::default(),
+            continuity_stages: BTreeMap::new(),
             account_emails,
             context_estimates: HashMap::new(),
             graph_cache: None,
@@ -777,6 +789,37 @@ impl App {
 
     pub fn now_ms(&self) -> i64 {
         util::now_ms()
+    }
+
+    /// Evalúa la política de continuidad del arnés cuando llega un dato de
+    /// límites y avisa una sola vez por transición de nivel (aviso,
+    /// preparación, umbral crítico). Las políticas apagadas no avisan.
+    pub(crate) fn update_continuity(&mut self, harness: Harness) {
+        let Some(state) = self.limits.get(&harness) else {
+            return;
+        };
+        let evaluation =
+            crate::continuity::evaluate(self.cfg.continuity.policy(harness), state, self.now_ms());
+        let previous = self.continuity_stages.insert(harness, evaluation.stage);
+        if previous == Some(evaluation.stage) {
+            return;
+        }
+        let (kind, text) = match evaluation.stage {
+            crate::continuity::Stage::Warn => (
+                ToastKind::Warn,
+                format!("{} se acerca al límite de cuota", harness.label()),
+            ),
+            crate::continuity::Stage::Prepare => (
+                ToastKind::Warn,
+                format!("{} alcanzó el umbral de preparación", harness.label()),
+            ),
+            crate::continuity::Stage::Handoff => (
+                ToastKind::Warn,
+                format!("{} alcanzó el umbral crítico configurado", harness.label()),
+            ),
+            _ => return,
+        };
+        self.toast(kind, text);
     }
 
     pub fn screen_name(&self) -> Vec<String> {
@@ -1631,6 +1674,7 @@ impl App {
             KeyCode::Char('M') => self.open_map(),
             KeyCode::Char('B') => self.ask_bypass(),
             KeyCode::Char('I') => self.open_integrations(),
+            KeyCode::Char('L') => self.open_language(),
             KeyCode::Char('u') if !key.modifiers.contains(KeyModifiers::CONTROL) => {
                 self.open_limits_panel()
             }
@@ -2474,12 +2518,78 @@ impl App {
             Modal::Usage(m) => self.limits_panel_key(m, key),
             Modal::Handoff(m) => self.handoff_key(m, key),
             Modal::BranchPicker(m) => self.branch_picker_key(m, key),
+            Modal::Language(m) => self.language_key(m, key),
             Modal::Integrations(m) => self.integrations_key(m, key),
         }
     }
 
+    fn open_language(&mut self) {
+        self.open_modal(Modal::Language(LanguageModal {
+            locale: TextInput::new(&self.cfg.language.response_locale),
+            enforce: self.cfg.language.enforce,
+            auto_translate: self.cfg.language.auto_translate,
+            selected: 0,
+        }));
+    }
+
+    fn language_key(&mut self, mut modal: LanguageModal, key: KeyEvent) {
+        if key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+        {
+            self.modal = Some(Modal::Language(modal));
+            return;
+        }
+        match key.code {
+            KeyCode::Esc => return,
+            KeyCode::Enter if modal.selected < 3 => {
+                modal.selected = (modal.selected + 1).min(3);
+            }
+            KeyCode::Up | KeyCode::BackTab => modal.selected = modal.selected.saturating_sub(1),
+            KeyCode::Down | KeyCode::Tab => modal.selected = (modal.selected + 1).min(3),
+            KeyCode::Enter if modal.selected == 3 => {
+                let locale = modal.locale.value.trim();
+                if (modal.enforce || modal.auto_translate) && !valid_locale(locale) {
+                    self.toast(
+                        ToastKind::Warn,
+                        "Indica un locale BCP 47 válido, por ejemplo es-VE",
+                    );
+                    self.modal = Some(Modal::Language(modal));
+                    return;
+                }
+                if self.demo {
+                    self.toast(
+                        ToastKind::Info,
+                        "Modo demo: la preferencia de idioma no se guarda",
+                    );
+                    self.modal = Some(Modal::Language(modal));
+                    return;
+                }
+                self.cfg.language.response_locale = locale.to_string();
+                self.cfg.language.enforce = modal.enforce;
+                self.cfg.language.auto_translate = modal.auto_translate;
+                self.cfg.language.provider = modal.auto_translate.then(|| "google".into());
+                if self.save_config() {
+                    self.toast(ToastKind::Success, "Preferencia de idioma guardada");
+                }
+                return;
+            }
+            KeyCode::Char(' ') | KeyCode::Left | KeyCode::Right if modal.selected == 1 => {
+                modal.enforce = !modal.enforce
+            }
+            KeyCode::Char(' ') | KeyCode::Left | KeyCode::Right if modal.selected == 2 => {
+                modal.auto_translate = !modal.auto_translate
+            }
+            _ if modal.selected == 0 => {
+                modal.locale.handle(&key);
+            }
+            _ => {}
+        }
+        self.modal = Some(Modal::Language(modal));
+    }
+
     fn open_integrations(&mut self) {
-        self.open_modal(Modal::Integrations(IntegrationsModal::new()));
+        self.open_modal(Modal::Integrations(IntegrationsModal::new(&self.cfg)));
     }
 
     fn integrations_key(&mut self, mut m: IntegrationsModal, key: KeyEvent) {
@@ -2491,7 +2601,7 @@ impl App {
                 KeyCode::Up | KeyCode::Char('k') => m.step(-1),
                 KeyCode::Down | KeyCode::Char('j') => m.step(1),
                 KeyCode::Char('r') | KeyCode::F(5) => {
-                    m.refresh();
+                    m.refresh(&self.cfg);
                     m.error = None;
                     m.note = Some("Estado actualizado".into());
                 }
@@ -2549,8 +2659,17 @@ impl App {
                         m.note = None;
                         m.view = IntegrationsView::Confirm(PendingAction::ForgetConnection);
                     }
+                    Some(MenuAction::Language) => {
+                        self.open_language();
+                        return;
+                    }
+                    Some(MenuAction::Continuity) => {
+                        m.error = None;
+                        m.note = None;
+                        m.view = IntegrationsView::Continuity;
+                    }
                     Some(MenuAction::Refresh) => {
-                        m.refresh();
+                        m.refresh(&self.cfg);
                         m.error = None;
                         m.note = Some("Estado actualizado".into());
                     }
@@ -2590,7 +2709,7 @@ impl App {
                     };
                     match result {
                         Ok(url) => {
-                            m.refresh();
+                            m.refresh(&self.cfg);
                             m.view = IntegrationsView::Menu;
                             m.error = None;
                             m.note = Some(format!("Conectado a Agent Intercom en {url}"));
@@ -2636,7 +2755,7 @@ impl App {
                     } else {
                         match crate::integrations::install_clients(&selected) {
                             Ok(note) => {
-                                m.refresh();
+                                m.refresh(&self.cfg);
                                 m.view = IntegrationsView::Menu;
                                 m.error = None;
                                 m.note = Some(note.clone());
@@ -2673,7 +2792,7 @@ impl App {
                     };
                     match result {
                         Ok(note) => {
-                            m.refresh();
+                            m.refresh(&self.cfg);
                             m.view = IntegrationsView::Menu;
                             m.error = None;
                             m.note = Some(note.clone());
@@ -2681,6 +2800,18 @@ impl App {
                         }
                         Err(error) => m.error = Some(format!("{error:#}")),
                     }
+                }
+                _ => {}
+            },
+            IntegrationsView::Continuity => match key.code {
+                KeyCode::Esc => {
+                    m.view = IntegrationsView::Menu;
+                    m.error = None;
+                }
+                KeyCode::Char('r') | KeyCode::F(5) => {
+                    m.refresh(&self.cfg);
+                    m.error = None;
+                    m.note = Some("Estado actualizado".into());
                 }
                 _ => {}
             },
@@ -3931,6 +4062,23 @@ pub fn folder_name(p: &str) -> String {
         .unwrap_or_else(|| p.to_string())
 }
 
+/// Valida una etiqueta BCP 47 sencilla (idioma de 2-3 letras y subetiquetas
+/// alfanuméricas de 2-8) como la que acepta el traductor destino.
+fn valid_locale(locale: &str) -> bool {
+    if locale.len() > 35 {
+        return false;
+    }
+    let mut parts = locale.split('-');
+    let Some(language) = parts.next() else {
+        return false;
+    };
+    (2..=3).contains(&language.len())
+        && language.bytes().all(|b| b.is_ascii_alphabetic())
+        && parts.all(|part| {
+            (2..=8).contains(&part.len()) && part.bytes().all(|b| b.is_ascii_alphanumeric())
+        })
+}
+
 /// «repo · claude», «repo · codex»…: el agente se nombra siempre (Claude ya no
 /// es el implícito), así dos pestañas del mismo repo con agentes distintos no
 /// se llaman igual.
@@ -4908,9 +5056,213 @@ mod tests {
         // Lo que no cabe entero no sale: ningún atajo cortado a mitad.
         assert!(f.trim_end().ends_with("continuar en…"), "{f}");
         assert!(footer(&mut app, 200).contains("bypass"));
+        assert!(footer(&mut app, 200).contains("idioma"));
         // Sin Claude, el bypass global (que es suyo) no se ofrece.
         app.env = Ok(test_env(&[Harness::Codex, Harness::Pi]));
         assert!(!footer(&mut app, 200).contains("bypass"));
+    }
+
+    #[test]
+    fn l_opens_language_modal_validates_and_saves_opt_in() {
+        let (mut app, _a, _b) = fixture("idioma-modal");
+        app.on_key(ch('L'));
+        let Some(Modal::Language(m)) = &app.modal else {
+            panic!("se esperaba el modal de idioma")
+        };
+        assert_eq!(m.selected, 0);
+        assert!(!m.enforce && !m.auto_translate);
+        // Un locale inválido con exigir o traducir activo no cierra ni guarda.
+        typed(&mut app, "es--VE");
+        app.on_key(key(KeyCode::Tab));
+        app.on_key(ch(' '));
+        app.on_key(key(KeyCode::Tab));
+        app.on_key(ch(' '));
+        app.on_key(key(KeyCode::Tab));
+        app.on_key(key(KeyCode::Enter));
+        assert!(matches!(app.modal, Some(Modal::Language(_))));
+        assert_eq!(app.cfg.language.response_locale, "");
+        assert!(
+            app.toasts
+                .iter()
+                .any(|t| t.text.contains("locale BCP 47 válido"))
+        );
+        // Corrige el locale y guarda: la clave de traducción nunca va a config.
+        app.on_key(key(KeyCode::Up));
+        app.on_key(key(KeyCode::Up));
+        app.on_key(key(KeyCode::Up));
+        for _ in 0.."es--VE".len() {
+            app.on_key(key(KeyCode::Backspace));
+        }
+        typed(&mut app, "es-VE");
+        app.on_key(key(KeyCode::Tab));
+        app.on_key(key(KeyCode::Tab));
+        app.on_key(key(KeyCode::Tab));
+        app.on_key(key(KeyCode::Enter));
+        assert!(app.modal.is_none());
+        assert_eq!(app.cfg.language.response_locale, "es-VE");
+        assert!(app.cfg.language.enforce);
+        assert!(app.cfg.language.auto_translate);
+        assert_eq!(app.cfg.language.provider.as_deref(), Some("google"));
+        assert!(
+            app.toasts
+                .iter()
+                .any(|t| t.text.contains("Preferencia de idioma guardada"))
+        );
+    }
+
+    #[test]
+    fn language_modal_does_not_write_in_demo() {
+        let mut app = crate::ui::demo::app();
+        app.on_key(ch('L'));
+        typed(&mut app, "es-VE");
+        app.on_key(key(KeyCode::Tab));
+        app.on_key(ch(' '));
+        app.on_key(key(KeyCode::Tab));
+        app.on_key(key(KeyCode::Tab));
+        app.on_key(key(KeyCode::Enter));
+        assert!(matches!(app.modal, Some(Modal::Language(_))));
+        assert_eq!(app.cfg.language, crate::config::LanguageConfig::default());
+        assert!(app.toasts.iter().any(|t| t.text.contains("Modo demo")));
+    }
+
+    #[test]
+    fn continuity_notifies_once_per_stage_transition() {
+        use crate::data::limits::{AgentState, AgentUsage, Source, Window};
+        let (mut app, _a, _b) = mixed("continuidad-avisos");
+        app.toasts.clear();
+        let now = app.now_ms();
+        app.cfg.continuity.harness.insert(
+            Harness::Claude,
+            crate::config::ContinuityPolicy {
+                enabled: true,
+                destinations: vec![Harness::Codex],
+                ..Default::default()
+            },
+        );
+        let state = |pct: f64| {
+            AgentState::Ready(AgentUsage {
+                plan: Some("Max".into()),
+                windows: vec![Window {
+                    label: "sesión (5 h)".into(),
+                    short: "5 h".into(),
+                    pct: Some(pct),
+                    resets_ms: Some(now + 60_000),
+                    active: true,
+                    limited: false,
+                    rank: 0,
+                }],
+                ..AgentUsage::empty(Harness::Claude, Source::Api, now)
+            })
+        };
+        app.limits.insert(Harness::Claude, state(50.0));
+        app.update_continuity(Harness::Claude);
+        assert!(app.toasts.is_empty());
+        app.limits.insert(Harness::Claude, state(80.0));
+        app.update_continuity(Harness::Claude);
+        assert_eq!(app.toasts.len(), 1);
+        assert!(app.toasts[0].text.contains("se acerca al límite"));
+        // Repetir la lectura con el mismo nivel no repite el aviso.
+        app.update_continuity(Harness::Claude);
+        assert_eq!(app.toasts.len(), 1);
+        app.limits.insert(Harness::Claude, state(86.0));
+        app.update_continuity(Harness::Claude);
+        assert_eq!(app.toasts.len(), 2);
+        assert!(app.toasts[1].text.contains("umbral de preparación"));
+        app.limits.insert(Harness::Claude, state(95.0));
+        app.update_continuity(Harness::Claude);
+        assert_eq!(app.toasts.len(), 3);
+        assert!(app.toasts[2].text.contains("umbral crítico"));
+        // Política ausente: no avisa aunque la cuota esté al 99 %.
+        app.limits.insert(Harness::Codex, state(99.0));
+        app.update_continuity(Harness::Codex);
+        assert_eq!(app.toasts.len(), 3);
+    }
+
+    #[test]
+    fn integrations_menu_switches_to_language_and_shows_continuity() {
+        let (mut app, _a, _b) = fixture("integraciones-opt-in");
+        let status = || crate::integrations::AgentIntercomStatus {
+            configured: false,
+            has_hub: false,
+            hub_url: None,
+            local_running: false,
+            local_port: None,
+            repo_ready: false,
+            repo_path: PathBuf::new(),
+            node_version: None,
+            node_ok: false,
+            installed_clients: Vec::new(),
+            snapshot_available: false,
+            key_present: false,
+            available_clients: Vec::new(),
+        };
+        app.modal = Some(Modal::Integrations(IntegrationsModal::from_status(
+            &app.cfg,
+            status(),
+        )));
+        let Some(Modal::Integrations(m)) = &app.modal else {
+            unreachable!()
+        };
+        let language = m
+            .actions()
+            .iter()
+            .position(|a| *a == MenuAction::Language)
+            .unwrap();
+        let continuity = m
+            .actions()
+            .iter()
+            .position(|a| *a == MenuAction::Continuity)
+            .unwrap();
+        for _ in 0..language {
+            app.on_key(key(KeyCode::Down));
+        }
+        app.on_key(key(KeyCode::Enter));
+        assert!(matches!(app.modal, Some(Modal::Language(_))));
+
+        app.modal = Some(Modal::Integrations(IntegrationsModal::from_status(
+            &app.cfg,
+            status(),
+        )));
+        for _ in 0..continuity {
+            app.on_key(key(KeyCode::Down));
+        }
+        app.on_key(key(KeyCode::Enter));
+        let Some(Modal::Integrations(m)) = &app.modal else {
+            panic!("sigue en integraciones")
+        };
+        assert_eq!(m.view, IntegrationsView::Continuity);
+        let buf = render(&mut app, 120, 40);
+        let text: String = (0..40)
+            .map(|y| row_text(&buf, y))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("Continuidad por umbrales"), "{text}");
+        assert!(text.contains("config.toml"), "{text}");
+        app.on_key(key(KeyCode::Esc));
+        let Some(Modal::Integrations(m)) = &app.modal else {
+            unreachable!()
+        };
+        assert_eq!(m.view, IntegrationsView::Menu);
+    }
+
+    #[test]
+    fn valid_locale_accepts_bcp47_tags_and_rejects_garbage() {
+        for ok in ["es", "es-VE", "en-US", "zh-Hans-CN", "pt-br"] {
+            assert!(valid_locale(ok), "{ok}");
+        }
+        let long = "x".repeat(40);
+        for bad in [
+            "",
+            "e",
+            "123",
+            "es--VE",
+            "es_",
+            "es-VE-",
+            "es VE",
+            long.as_str(),
+        ] {
+            assert!(!valid_locale(bad), "{bad}");
+        }
     }
 
     #[test]

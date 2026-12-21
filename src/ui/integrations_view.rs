@@ -10,6 +10,7 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Paragraph, Wrap};
 
+use crate::config::{Config, ContinuityConfig, LanguageConfig};
 use crate::harness::Harness;
 use crate::integrations::{self, AgentIntercomStatus};
 use crate::ui::theme::{
@@ -28,6 +29,8 @@ pub enum MenuAction {
     InstallClients,
     RevertClients,
     ForgetConnection,
+    Language,
+    Continuity,
     Refresh,
     Close,
 }
@@ -42,6 +45,8 @@ impl MenuAction {
             MenuAction::InstallClients => "Instalar en agentes…",
             MenuAction::RevertClients => "Revertir instalación en agentes",
             MenuAction::ForgetConnection => "Olvidar conexión guardada",
+            MenuAction::Language => "Idioma y traducción…",
+            MenuAction::Continuity => "Ver continuidad (config.toml)…",
             MenuAction::Refresh => "Actualizar estado",
             MenuAction::Close => "Cerrar",
         }
@@ -58,6 +63,8 @@ impl MenuAction {
             }
             MenuAction::RevertClients => "restaura los archivos de antes de instalar",
             MenuAction::ForgetConnection => "borra URL y clave guardadas por claunch",
+            MenuAction::Language => "abre el mismo modal que L; traducción opt-in apagada",
+            MenuAction::Continuity => "políticas opt-in en config.toml; apagadas por defecto",
             MenuAction::Refresh => "vuelve a leer estado y procesos",
             MenuAction::Close => "esc",
         }
@@ -80,6 +87,7 @@ pub enum View {
     Secret,
     SelectClients,
     Confirm(PendingAction),
+    Continuity,
 }
 
 pub struct IntegrationsModal {
@@ -90,13 +98,19 @@ pub struct IntegrationsModal {
     pub clients: Vec<(Harness, bool)>,
     pub client_sel: usize,
     pub status: AgentIntercomStatus,
+    pub language: LanguageConfig,
+    pub continuity: ContinuityConfig,
+    pub translate_key_present: bool,
     pub note: Option<String>,
     pub error: Option<String>,
 }
 
 impl IntegrationsModal {
-    pub fn new() -> Self {
-        let status = integrations::agent_intercom_status();
+    pub fn new(cfg: &Config) -> Self {
+        Self::from_status(cfg, integrations::agent_intercom_status())
+    }
+
+    pub fn from_status(cfg: &Config, status: AgentIntercomStatus) -> Self {
         let installed = &status.installed_clients;
         let clients = Harness::ALL
             .into_iter()
@@ -112,15 +126,21 @@ impl IntegrationsModal {
             clients,
             client_sel: 0,
             status,
+            language: cfg.language.clone(),
+            continuity: cfg.continuity.clone(),
+            translate_key_present: crate::language::api_key_present(),
             note: None,
             error: None,
         }
     }
 
-    pub fn refresh(&mut self) {
+    pub fn refresh(&mut self, cfg: &Config) {
         let installed = self.status.installed_clients.clone();
         let previous: Vec<(Harness, bool)> = self.clients.clone();
         self.status = integrations::agent_intercom_status();
+        self.language = cfg.language.clone();
+        self.continuity = cfg.continuity.clone();
+        self.translate_key_present = crate::language::api_key_present();
         // Conserva lo que el usuario marcó si el agente sigue disponible.
         for (harness, checked) in &mut self.clients {
             if let Some((_, old)) = previous.iter().find(|(h, _)| h == harness) {
@@ -162,6 +182,8 @@ impl IntegrationsModal {
         if self.status.has_hub && !installed {
             actions.push(MenuAction::ForgetConnection);
         }
+        actions.push(MenuAction::Language);
+        actions.push(MenuAction::Continuity);
         actions.push(MenuAction::Refresh);
         actions.push(MenuAction::Close);
         actions
@@ -240,6 +262,52 @@ pub fn hints(m: &IntegrationsModal) -> Vec<(&'static str, &'static str)> {
             ("esc", "volver"),
         ],
         View::Confirm(_) => vec![("s", "sí"), ("n", "no"), ("esc", "cancelar")],
+        View::Continuity => vec![("r", "actualizar"), ("esc", "volver")],
+    }
+}
+
+/// Estado legible de idioma/traducción sin exponer jamás el valor de la clave.
+pub fn language_status_text(language: &LanguageConfig, key_present: bool) -> String {
+    let locale = language.response_locale.trim();
+    if locale.is_empty() && !language.enforce && !language.auto_translate {
+        return "sin configurar · pulsa L para ajustar".into();
+    }
+    let mut parts = vec![if locale.is_empty() {
+        "sin locale".to_string()
+    } else {
+        locale.to_string()
+    }];
+    parts.push(if language.enforce {
+        "exigir: sí".into()
+    } else {
+        "exigir: no".into()
+    });
+    if language.auto_translate {
+        let provider = language
+            .provider
+            .as_deref()
+            .filter(|p| !p.trim().is_empty())
+            .unwrap_or("google");
+        parts.push(format!(
+            "traducir: sí ({provider}) · clave {}",
+            if key_present { "presente" } else { "ausente" }
+        ));
+    } else {
+        parts.push("traducir: no".into());
+    }
+    parts.join(" · ")
+}
+
+/// Resumen de políticas de continuidad: siempre indica que viven en config.toml.
+pub fn continuity_status_text(continuity: &ContinuityConfig) -> String {
+    let configured = continuity.harness.len();
+    let enabled = continuity.harness.values().filter(|p| p.enabled).count();
+    if configured == 0 {
+        "apagada por defecto · políticas en config.toml".into()
+    } else if enabled == 0 {
+        format!("{configured} configurada(s), 0 activas · apagadas por defecto · config.toml")
+    } else {
+        format!("{enabled} activa(s) de {configured} · config.toml")
     }
 }
 
@@ -333,6 +401,43 @@ fn status_lines(m: &IntegrationsModal, width: usize) -> Vec<Line<'static>> {
             Style::new().fg(if s.repo_ready { TEXT_DIM } else { AMBER }),
         ),
     ]));
+    let language_configured = !m.language.response_locale.trim().is_empty()
+        || m.language.enforce
+        || m.language.auto_translate;
+    lines.push(Line::from(vec![
+        Span::styled("Idioma          ", bold(TEXT)),
+        Span::styled(
+            util::truncate(
+                &language_status_text(&m.language, m.translate_key_present),
+                width.saturating_sub(16),
+            ),
+            Style::new().fg(if language_configured {
+                ACCENT_SOFT
+            } else {
+                TEXT_DIM
+            }),
+        ),
+    ]));
+    let active_policies = m
+        .continuity
+        .harness
+        .values()
+        .filter(|policy| policy.enabled)
+        .count();
+    lines.push(Line::from(vec![
+        Span::styled("Continuidad     ", bold(TEXT)),
+        Span::styled(
+            util::truncate(
+                &continuity_status_text(&m.continuity),
+                width.saturating_sub(16),
+            ),
+            Style::new().fg(if active_policies > 0 {
+                ACCENT_SOFT
+            } else {
+                TEXT_DIM
+            }),
+        ),
+    ]));
     lines
 }
 
@@ -341,7 +446,7 @@ pub fn draw_modal(f: &mut Frame, area: Rect, m: &IntegrationsModal) -> Rect {
         View::Menu => (
             " Integraciones opt-in ",
             "Nada se activa solo: todo lo opt-in se confirma aquí.",
-            20,
+            27,
         ),
         View::Url => (
             " Agent Intercom · hub existente (1/2) ",
@@ -362,6 +467,11 @@ pub fn draw_modal(f: &mut Frame, area: Rect, m: &IntegrationsModal) -> Rect {
             " Confirmar integración opt-in ",
             "Solo se ejecutará la acción que confirmes.",
             13,
+        ),
+        View::Continuity => (
+            " Continuidad por umbrales (opt-in) ",
+            "Políticas en config.toml; apagadas por defecto.",
+            21,
         ),
     };
     let h = body_h + 4;
@@ -535,6 +645,67 @@ pub fn draw_modal(f: &mut Frame, area: Rect, m: &IntegrationsModal) -> Rect {
                 Span::styled("  n / esc  no  ", Style::new().fg(TEXT_DIM).bg(SURFACE_HI)),
             ]));
         }
+        View::Continuity => {
+            for line in [
+                "Esta versión solo avisa al cruzar umbrales; no deriva ni mueve tareas automáticamente.",
+                "La transferencia automática de tareas se integrará con Agent Intercom más adelante.",
+            ] {
+                lines.push(Line::from(Span::styled(util::truncate(line, w), dim())));
+            }
+            lines.push(Line::raw(""));
+            for h in Harness::ALL {
+                match m.continuity.harness.get(&h) {
+                    Some(policy) => {
+                        let state = if policy.enabled { "activa" } else { "apagada" };
+                        let state_color = if policy.enabled {
+                            ACCENT_SOFT
+                        } else {
+                            TEXT_DIM
+                        };
+                        lines.push(Line::from(vec![
+                            Span::styled(format!("{:<12}", h.id()), bold(TEXT)),
+                            Span::styled(format!("{state:<8}"), Style::new().fg(state_color)),
+                            Span::styled(
+                                format!(
+                                    "{}/{}/{}% · {}",
+                                    policy.warn_percent,
+                                    policy.prepare_percent,
+                                    policy.handoff_percent,
+                                    policy.window_selection.label()
+                                ),
+                                dim(),
+                            ),
+                        ]));
+                        let destinations = if policy.destinations.is_empty() {
+                            "ninguno (solo aviso)".to_string()
+                        } else {
+                            policy
+                                .destinations
+                                .iter()
+                                .map(|d| d.id())
+                                .collect::<Vec<_>>()
+                                .join(" → ")
+                        };
+                        lines.push(Line::from(Span::styled(
+                            util::truncate(&format!("  destinos: {destinations}"), w),
+                            faint(),
+                        )));
+                    }
+                    None => lines.push(Line::from(vec![
+                        Span::styled(format!("{:<12}", h.id()), bold(TEXT)),
+                        Span::styled("sin política", faint()),
+                    ])),
+                }
+            }
+            lines.push(Line::raw(""));
+            lines.push(Line::from(Span::styled(
+                util::truncate(
+                    "Para activar: [continuity.harness.<id>] enabled = true; require_approved_policy = true; destinations = [\"codex\"]",
+                    w,
+                ),
+                faint(),
+            )));
+        }
     }
     lines.push(Line::raw(""));
     lines.push(Line::from(Span::styled(
@@ -565,4 +736,116 @@ fn textwrap(text: &str, width: usize) -> Vec<String> {
         out.push(line);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::ContinuityPolicy;
+    use crate::harness::Harness;
+
+    fn status() -> AgentIntercomStatus {
+        AgentIntercomStatus {
+            configured: false,
+            has_hub: false,
+            hub_url: None,
+            local_running: false,
+            local_port: None,
+            repo_ready: false,
+            repo_path: std::path::PathBuf::new(),
+            node_version: None,
+            node_ok: false,
+            installed_clients: Vec::new(),
+            snapshot_available: false,
+            key_present: false,
+            available_clients: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn language_status_is_opt_in_and_never_includes_a_key_value() {
+        let empty = LanguageConfig::default();
+        assert!(language_status_text(&empty, false).contains("sin configurar"));
+
+        let active = LanguageConfig {
+            response_locale: "es-VE".into(),
+            enforce: true,
+            auto_translate: true,
+            provider: Some("google".into()),
+        };
+        let present = language_status_text(&active, true);
+        assert!(
+            present.contains("es-VE")
+                && present.contains("exigir: sí")
+                && present.contains("traducir: sí (google)")
+                && present.contains("clave presente"),
+            "{present}"
+        );
+        let absent = language_status_text(&active, false);
+        assert!(absent.contains("clave ausente"), "{absent}");
+        let only_locale = LanguageConfig {
+            response_locale: "es-VE".into(),
+            ..Default::default()
+        };
+        let text = language_status_text(&only_locale, true);
+        assert!(
+            text.contains("exigir: no") && text.contains("traducir: no"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn continuity_status_keeps_policies_disabled_by_default() {
+        let empty = ContinuityConfig::default();
+        let text = continuity_status_text(&empty);
+        assert!(
+            text.contains("apagada por defecto") && text.contains("config.toml"),
+            "{text}"
+        );
+
+        let mut cfg = Config::default();
+        cfg.continuity
+            .harness
+            .insert(Harness::Claude, ContinuityPolicy::default());
+        let text = continuity_status_text(&cfg.continuity);
+        assert!(
+            text.contains("1 configurada(s), 0 activas") && text.contains("config.toml"),
+            "{text}"
+        );
+
+        let mut enabled = ContinuityPolicy::default();
+        enabled.enabled = true;
+        enabled.destinations = vec![Harness::Codex];
+        cfg.continuity.harness.insert(Harness::Claude, enabled);
+        let text = continuity_status_text(&cfg.continuity);
+        assert!(text.contains("1 activa(s) de 1"), "{text}");
+    }
+
+    #[test]
+    fn menu_exposes_language_and_continuity_actions() {
+        let cfg = Config::default();
+        let mut modal = IntegrationsModal::from_status(&cfg, status());
+        let actions = modal.actions();
+        assert!(actions.contains(&MenuAction::Language), "{actions:?}");
+        assert!(actions.contains(&MenuAction::Continuity), "{actions:?}");
+        assert_eq!(actions.last(), Some(&MenuAction::Close));
+        assert_eq!(modal.selected_action(), Some(MenuAction::ConnectExisting));
+        modal.step(-1);
+        assert_eq!(modal.selected_action(), Some(MenuAction::Close));
+        let lines = status_lines(&modal, 70)
+            .iter()
+            .map(|line| {
+                line.spans
+                    .iter()
+                    .map(|span| span.content.as_ref())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            lines.contains("Idioma") && lines.contains("Continuidad"),
+            "{lines}"
+        );
+        assert!(lines.contains("config.toml"), "{lines}");
+    }
 }

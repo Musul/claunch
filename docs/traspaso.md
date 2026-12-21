@@ -52,6 +52,14 @@ De dónde sale cada historial:
   claunch (`%LOCALAPPDATA%\claunch`, `~/.local/share/claunch` o
   `CLAUNCH_DATA_DIR`) y `<token>` 32 caracteres hexadecimales. Una carpeta por
   traspaso: Claude recibe `--add-dir` solo de esa carpeta, no de las demás.
+- `<datos>/handoff/<token>/checkpoint.json` registra la sesión y arnés de
+  origen, destino, rama/modelo, fechas, conteos del historial,
+  `language_instruction` si hay preferencia de idioma, `git_status` observado al
+  exportar y `process_snapshot` con el inventario reciente de procesos (PID,
+  nombre, estado y horas), sin argv ni salidas, siempre que encuentre un único
+  marcador vivo de claunch para esa conversación. El snapshot puede faltar en
+  sesiones externas, ambiguas o sin inventario vigente. El primer prompt indica
+  al destino que lo lea junto con el historial.
 - En Linux la carpeta se crea con permisos 0700 y el archivo con 0600 (también el
   spec de arranque de `<datos>/launch/`, que lleva el primer prompt).
 - Las carpetas se borran solas a los **30 días** (al abrir claunch).
@@ -71,6 +79,12 @@ De dónde sale cada historial:
 Siempre al final de la línea de comandos, detrás de las opciones de claunch. El
 prompt no pasa por ninguna shell: va en el spec JSON y `claunch run` lo entrega
 tal cual al ejecutable.
+
+Si la preferencia de idioma tiene `enforce = true` (ver [idioma](idioma.md)), la
+instrucción viaja al final del primer prompt —separada por una línea en blanco
+o por ` · ` en la plantilla de una línea— y queda registrada en el checkpoint.
+Pide mantener código, rutas, URLs, identificadores y nombres de herramientas sin
+traducir; el idioma solo cambia editando la configuración con `L`.
 
 | Agente | Añadido | Lectura del archivo |
 |---|---|---|

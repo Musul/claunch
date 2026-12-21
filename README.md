@@ -124,6 +124,8 @@ Detalles de cada agente (qué se lee, qué flags se usan y qué no se puede hace
 | **Todas tus sesiones, ordenadas** | De los cinco agentes y de todas sus superficies (CLI, VS Code, aplicación de escritorio), agrupadas por repo y con la más reciente arriba. Título, agente, rama, PR y último prompt de un vistazo. |
 | **El agente que quieras, donde quieras** | En cada repo, `⇥` elige con qué agente se abre la sesión nueva, con su modelo y permisos predeterminados (`ctrl+s` en las opciones los guarda). Las existentes se reanudan con el suyo y con sus propias opciones (modelo, permisos, fork si lo admite). |
 | **Los límites de todos tus agentes** | En la cabecera, cada agente con su porcentaje más apurado (o su consumo de hoy si no tiene límites); `u` abre el detalle con cada ventana y su hora de reinicio. Sin abrir `/usage` en cada uno. |
+| **Idioma fijado** (`L`) | Configura locale, exigencia e instrucción de idioma; se aplica al arrancar Claude/Pi/Codex CLI y en traspasos manuales. La traducción opt-in con Google se activa con una clave en el entorno, nunca guardada en `config.toml`. |
+| **Continuidad por umbrales** (opt-in) | Políticas por arnés en `config.toml`, apagadas por defecto: la vista de límites muestra estado, ventana, umbrales y destinos, y la TUI avisa una vez por transición. En esta entrega solo avisa; la transferencia automática se integrará con Agent Intercom. |
 | **Continuar en otro agente** (`c`) | ¿Se acabó la cuota o quieres otra opinión? Exporta la conversación a un Markdown y abre una sesión nueva de otro agente (o del mismo, limpia) que arranca leyéndola. |
 | **Busca en lo que pediste** (`/`) | El filtro encuentra una sesión por cualquier prompt que le escribiste, no solo por su título, y enseña el trozo donde está. |
 | **Qué está pasando ahora** | Junto a las sesiones activas, cuántas están **trabajando** y cuántas **esperan tu respuesta**. Cada sesión muestra su estado en la lista, también las que abriste fuera de claunch (`ext`). |
@@ -183,7 +185,9 @@ La cabecera enseña cada agente instalado con su ventana más apurada (`claude
 `u` abre el detalle: todas las ventanas con su barra y su hora de reinicio, el
 desglose del consumo y de dónde sale cada dato. Cada agente se lee de lo que
 deja en tu equipo siempre que se puede; qué se consulta y cuándo, en
-[docs/limites.md](docs/limites.md).
+[docs/limites.md](docs/limites.md). Las políticas opt-in de continuidad por
+umbral (apagadas por defecto) se describen en
+[docs/continuidad.md](docs/continuidad.md).
 
 ![Panel de límites con las ventanas de cada agente](docs/img/limits.png)
 
@@ -248,7 +252,8 @@ está en [docs/preflight.md](docs/preflight.md).
 `↑↓`/`jk` mover · `⏎` abrir · `o` abrir con opciones (`ctrl+s` dentro: guardar
 modelo y permisos como predeterminados) · `⇥`/`←→`/`1 2 3` panel · `⇥` en un
 repo: agente de «Nueva sesión» · `/` filtrar (⏎ abre) · `u` límites de todos los
-agentes · `c` continuar la sesión en otro agente · `m` mapa del set seleccionado
+agentes · `L` idioma · `I` integraciones opt-in · `c` continuar la sesión en
+otro agente · `m` mapa del set seleccionado
 · `M` mapa general · `n` nuevo set · `e` editar set · `d` borrar ·
 `a` añadir sesión al set · `b` anclar rama · `p` principal del set · `⇧↑↓`
 reordenar · `B` bypass global de Claude · `r` reescanear · `?` ayuda · `q`
@@ -393,6 +398,25 @@ home = ""                       # carpeta de datos del agente; vacío = la suya
 model = "gpt-5.6"               # opcional: modelo predeterminado de las sesiones nuevas (ctrl+s lo guarda)
 permission_mode = "ask"         # opcional: permisos predeterminados, uno de los modos del agente
 
+[language]                      # opcional; la instrucción se aplica al arrancar y en traspasos
+response_locale = "es-VE"       # etiqueta BCP 47; vacío = sin instrucción
+enforce = true                  # exige responder en ese idioma
+auto_translate = false          # opt-in: Google con CLAUNCH_GOOGLE_TRANSLATE_API_KEY (no va aquí)
+provider = "google"             # proveedor de traducción si auto_translate = true
+
+[continuity.harness.claude]     # opcional y opt-in: apagado por defecto
+enabled = false                 # true exige destinos y require_approved_policy = true
+warn_percent = 75
+prepare_percent = 85
+handoff_percent = 90
+window_selection = "most_pressed_active"  # five_hours | weekly | monthly
+destinations = []               # orden de preferencia; sin repetir, ni el origen, ni pi, ni desactivados
+max_metric_age_seconds = 120
+destination_max_used_percent = 70
+cooldown_seconds = 300
+max_hops_per_task = 2
+require_approved_policy = true
+
 [[set]]
 name = "Mi proyecto"
 layout = "panes"                # tabs | panes | windows
@@ -419,7 +443,11 @@ predeterminados de su agente (y los sigue si cambian); la que retoma una sesión
 no. `claude_command` sigue valiendo como atajo de `[harness.claude] command`. Las
 configuraciones anteriores con `tab_color = "#D97757"` (el valor de fábrica hasta
 la 0.4) siguen significando «cada agente con su color», y las que dicen
-`default_harness = "claude"` siguen abriendo Claude.
+`default_harness = "claude"` siguen abriendo Claude. La sección `[language]` y
+las políticas de `[continuity.harness.<id>]` son opcionales y no se escriben si
+no se configuran; las políticas se validan al cargar y guardar y permanecen
+apagadas hasta `enabled = true` (ver [idioma](docs/idioma.md) y
+[continuidad](docs/continuidad.md)).
 
 ## Bypass global de permisos (Claude Code)
 
@@ -546,8 +574,8 @@ Para ensayar sin publicar (p. ej. tras tocar `release.yml`): Actions → release
 - `install.ps1` / `install.sh`: instaladores de un comando (Windows / Linux).
 - `assets/`: icono del ejecutable (`claunch.ico`, `claunch.res`) y el script que los genera; `build.rs` lo enlaza en Windows.
 - `legacy/cc.sh`: la función `cc` de Git Bash anterior.
-- `docs/`: capturas (`img/`), agentes compatibles (`agentes.md`), límites (`limites.md`), traspaso (`traspaso.md`), sesiones abiertas fuera (`sesiones-externas.md`), supervisor (`supervisor.md`), preflight (`preflight.md`), integraciones opt-in (`integraciones.md`), diagnóstico del problema de `/resume` y memoria asociada.
+- `docs/`: capturas (`img/`), agentes compatibles (`agentes.md`), límites (`limites.md`), continuidad (`continuidad.md`), idioma y traducción (`idioma.md`), traspaso (`traspaso.md`), sesiones abiertas fuera (`sesiones-externas.md`), supervisor (`supervisor.md`), preflight (`preflight.md`), integraciones opt-in (`integraciones.md`), diagnóstico del problema de `/resume` y memoria asociada.
 
 ## Integraciones opt-in (`I`)
 
-claunch no toca la configuración de tus agentes al arrancar ni durante `claunch setup`. Pulsa `I` en Inicio para abrir el modal **Integraciones opt-in**: conectar un hub de Agent Intercom existente o correr el hub en local, instalarlo en agentes seleccionados (con aviso de qué archivos modifica) y revertir exactamente esos cambios. Agent Intercom es un proyecto aparte; el modal también aloja el resto de opciones opt-in (credenciales, aprobación automática, etc.). Detalles en [docs/integraciones.md](docs/integraciones.md).
+claunch no toca la configuración de tus agentes al arrancar ni durante `claunch setup`. Pulsa `I` en Inicio para abrir el modal **Integraciones opt-in**: conectar un hub de Agent Intercom existente o correr el hub en local, instalarlo en agentes seleccionados (con aviso de qué archivos modifica) y revertir exactamente esos cambios. Agent Intercom es un proyecto aparte; el modal también aloja el resto de opciones opt-in, incluido el acceso a la configuración de idioma/traducción (`L`) y a la ficha de políticas de continuidad en `config.toml`. Detalles en [docs/integraciones.md](docs/integraciones.md).

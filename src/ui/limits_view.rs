@@ -714,6 +714,39 @@ fn usage_table(app: &App, w: usize) -> Vec<Line<'static>> {
             }
         }
         out.push(Line::from(spans));
+        if let Some(policy) = app.cfg.continuity.policy(h) {
+            let evaluation = crate::continuity::evaluate(Some(policy), st, now);
+            let destinations = if policy.destinations.is_empty() {
+                "solo aviso".to_string()
+            } else {
+                policy
+                    .destinations
+                    .iter()
+                    .map(|destination| destination.tag())
+                    .collect::<Vec<_>>()
+                    .join(" → ")
+            };
+            let current = evaluation
+                .used_percent
+                .map(|pct| format!("{pct:.0}%"))
+                .unwrap_or_else(|| evaluation.stage.label().to_string());
+            let detail = format!(
+                "  ↳ continuidad {current} · {} · {}/{}/{}% · destinos {}",
+                policy.window_selection.label(),
+                policy.warn_percent,
+                policy.prepare_percent,
+                policy.handoff_percent,
+                destinations
+            );
+            let style = match evaluation.stage {
+                crate::continuity::Stage::Warn | crate::continuity::Stage::Prepare => {
+                    Style::new().fg(AMBER)
+                }
+                crate::continuity::Stage::Handoff => Style::new().fg(RED),
+                _ => faint(),
+            };
+            out.push(Line::from(Span::styled(util::truncate(&detail, w), style)));
+        }
     }
     out
 }
@@ -1312,5 +1345,54 @@ mod tests {
         );
         app.on_key(key(KeyCode::Home));
         assert!(first(&mut app));
+    }
+
+    #[test]
+    fn usage_table_shows_the_enabled_continuity_policy_line() {
+        let (mut app, _a, _b) = mixed("limites-continuidad");
+        let now = app.now_ms();
+        let usage = AgentUsage {
+            plan: Some("Max".into()),
+            windows: vec![Window {
+                label: "sesión (5 h)".into(),
+                short: "5 h".into(),
+                pct: Some(82.0),
+                resets_ms: Some(now + 60 * MIN),
+                active: true,
+                limited: false,
+                rank: 0,
+            }],
+            ..AgentUsage::empty(Harness::Claude, Source::Api, now)
+        };
+        app.limits.insert(Harness::Claude, AgentState::Ready(usage));
+        app.cfg.continuity.harness.insert(
+            Harness::Claude,
+            crate::config::ContinuityPolicy {
+                enabled: true,
+                destinations: vec![Harness::Codex, Harness::Opencode],
+                ..Default::default()
+            },
+        );
+        app.open_limits_panel();
+        let screen = |app: &mut App| -> String {
+            let buf = render(app, 140, 60);
+            (0..60)
+                .map(|y| row_text(&buf, y))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let text = screen(&mut app);
+        assert!(text.contains("↳ continuidad 82%"), "{text}");
+        assert!(text.contains("ventana activa más apurada"), "{text}");
+        assert!(text.contains("75/85/90%"), "{text}");
+        assert!(text.contains("destinos codex"), "{text}");
+        // Apagada: la línea no se muestra.
+        app.cfg
+            .continuity
+            .harness
+            .get_mut(&Harness::Claude)
+            .unwrap()
+            .enabled = false;
+        assert!(!screen(&mut app).contains("↳ continuidad"));
     }
 }

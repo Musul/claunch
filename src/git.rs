@@ -39,6 +39,25 @@ pub fn current_branch(cwd: &Path) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+/// Salida corta de `git status --short --branch` acotada a 16 000 caracteres.
+/// `None` si la carpeta no es un repositorio, git falla o no hay nada que contar.
+pub fn status_short(repo: &Path) -> Option<String> {
+    let output = Command::new("git")
+        .args(["-C"])
+        .arg(repo)
+        .args(["status", "--short", "--branch"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let status: String = String::from_utf8_lossy(&output.stdout)
+        .chars()
+        .take(16_000)
+        .collect();
+    (!status.trim().is_empty()).then_some(status)
+}
+
 /// Busca una rama ya checkout en un worktree local. No cambia ningún checkout.
 pub fn worktree_for_branch(repo: &Path, branch: &str) -> anyhow::Result<Option<PathBuf>> {
     let output = Command::new("git")

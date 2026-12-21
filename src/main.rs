@@ -3,11 +3,13 @@
 
 mod claude_settings;
 mod config;
+mod continuity;
 mod data;
 mod git;
 mod handoff;
 mod harness;
 mod integrations;
+mod language;
 mod launch;
 mod log;
 mod paths;

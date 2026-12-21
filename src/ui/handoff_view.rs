@@ -231,6 +231,7 @@ impl App {
             title: m.title.clone(),
             folder: s.launch_cwd.to_string_lossy().into_owned(),
             dest,
+            language_instruction: self.cfg.language.instruction(),
             template: m.template,
             one_line,
             base: self.handoff.base.clone(),
@@ -700,6 +701,38 @@ mod tests {
         );
         // Con `dry_run` no se escribe el registro.
         assert!(!registry::path(&base).exists());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn manual_handoff_carries_the_language_instruction() {
+        let (mut app, _a, _b) = mixed("traspaso-idioma");
+        let base = isolate(&mut app, "idioma");
+        write_claude_session(&app, "s3");
+        app.cfg.language = crate::config::LanguageConfig {
+            response_locale: "es-VE".into(),
+            enforce: true,
+            auto_translate: false,
+            provider: None,
+        };
+        let instruction = app.cfg.language.instruction().unwrap();
+        app.on_key(ch('2')); // Recientes
+        app.on_key(key(KeyCode::Down)); // s3
+        app.on_key(ch('c'));
+        app.on_key(key(KeyCode::Enter));
+        wait_launch(&mut app);
+        let it = &launched(&app)[0].0[0];
+        let prompt = it.args.last().unwrap();
+        assert!(prompt.ends_with(&format!("\n\n{instruction}")), "{prompt}");
+        let dir = std::fs::read_dir(&base)
+            .unwrap()
+            .flatten()
+            .find(|e| e.path().is_dir())
+            .unwrap()
+            .path();
+        let checkpoint: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dir.join("checkpoint.json")).unwrap()).unwrap();
+        assert_eq!(checkpoint["language_instruction"], instruction.as_str());
         let _ = std::fs::remove_dir_all(&base);
     }
 

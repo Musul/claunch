@@ -625,6 +625,42 @@ fn banner(spec: &RunSpec) -> String {
     )
 }
 
+/// Añade la instrucción de idioma configurada, respetando lo que admite cada
+/// CLI: `--append-system-prompt` en Claude/Pi y `developer_instructions` por
+/// invocación en Codex (antes de `resume`/`fork` para cubrir ambos casos).
+fn apply_language_instruction(
+    args: &mut Vec<String>,
+    harness: Harness,
+    instruction: Option<&str>,
+) -> anyhow::Result<()> {
+    let Some(instructions) = instruction else {
+        return Ok(());
+    };
+    match harness {
+        Harness::Claude | Harness::Pi => {
+            args.extend(["--append-system-prompt".into(), instructions.to_string()]);
+        }
+        Harness::Codex => {
+            // Codex CLI supports developer_instructions as a config
+            // override. Put the global flag before `resume`/`fork` so the
+            // same policy applies to new and restored conversations.
+            let value = serde_json::to_string(instructions)?;
+            args.splice(
+                0..0,
+                [
+                    "--config".to_string(),
+                    format!("developer_instructions={value}"),
+                ],
+            );
+        }
+        // OpenCode has a documented per-session instruction API for its
+        // integrated adapter; Antigravity currently discovers rule files
+        // rather than accepting a verified per-run system instruction.
+        _ => {}
+    }
+    Ok(())
+}
+
 /// Arranca el harness y espera. `markers` es la carpeta donde se avisa de que
 /// la sesión está abierta (la de la TUI que la lanzó).
 fn run_spec(spec: &RunSpec, set_title: bool, markers: &Path) -> anyhow::Result<i32> {
@@ -636,6 +672,8 @@ fn run_spec(spec: &RunSpec, set_title: bool, markers: &Path) -> anyhow::Result<i
     // puede tardar unos segundos: Ctrl+C aún corta). El aviso se repite al
     // salir, por si el harness limpia la pantalla.
     let mut args = spec.args.clone();
+    let instruction = crate::config::Config::load().0.language.instruction();
+    apply_language_instruction(&mut args, spec.harness, instruction.as_deref())?;
     let note = spec
         .harness
         .preflight(&spec.program, &mut args)
@@ -648,6 +686,14 @@ fn run_spec(spec: &RunSpec, set_title: bool, markers: &Path) -> anyhow::Result<i
     let started_ms = crate::util::now_ms();
     let mut command = Command::new(&spec.program);
     command.args(&args).current_dir(&spec.cwd);
+    // En terminales existentes (p. ej. tmux) la pestaña puede no heredar esta
+    // variable del TUI. El marcador se escribió junto al spec, así que pasa al
+    // arnés la misma raíz de datos para que resuelva ese marcador.
+    if markers.file_name().is_some_and(|name| name == "live")
+        && let Some(data_dir) = markers.parent()
+    {
+        command.env("CLAUNCH_DATA_DIR", data_dir);
+    }
     #[cfg(unix)]
     let (mut child, mut pty) = crate::runtime::pty::spawn(&mut command, &spec.token)
         .with_context(|| format!("no se pudo ejecutar {}", spec.program.display()))?;
@@ -1022,5 +1068,51 @@ mod tests {
             None,
         );
         assert_eq!(windows.len(), 3);
+    }
+
+    #[test]
+    fn language_instruction_is_injected_per_harness() {
+        let mut args = vec!["resume".to_string(), "id".to_string()];
+        apply_language_instruction(&mut args, Harness::Claude, Some("Responde en es-VE.")).unwrap();
+        assert_eq!(
+            args,
+            [
+                "resume",
+                "id",
+                "--append-system-prompt",
+                "Responde en es-VE."
+            ]
+        );
+
+        let mut args = vec!["resume".to_string(), "id".to_string()];
+        apply_language_instruction(&mut args, Harness::Pi, Some("Responde en es-VE.")).unwrap();
+        assert_eq!(
+            args,
+            [
+                "resume",
+                "id",
+                "--append-system-prompt",
+                "Responde en es-VE."
+            ]
+        );
+
+        let mut args = vec!["resume".to_string(), "id".to_string()];
+        apply_language_instruction(&mut args, Harness::Codex, Some("Responde en \"es-VE\"."))
+            .unwrap();
+        assert_eq!(args[0], "--config");
+        assert_eq!(
+            args[1],
+            r#"developer_instructions="Responde en \"es-VE\".""#
+        );
+        assert_eq!(args[2..], ["resume", "id"]);
+
+        for harness in [Harness::Opencode, Harness::Antigravity] {
+            let mut args = vec!["--auto".to_string()];
+            apply_language_instruction(&mut args, harness, Some("Responde en es-VE.")).unwrap();
+            assert_eq!(args, ["--auto"]);
+        }
+        let mut args = vec!["resume".to_string()];
+        apply_language_instruction(&mut args, Harness::Claude, None).unwrap();
+        assert_eq!(args, ["resume"]);
     }
 }
