@@ -1059,7 +1059,7 @@ INSERT INTO session_message(id,session_id,type,seq,time_created,time_updated,dat
         t.conn()
             .execute_batch(
                 r#"INSERT INTO session_message(id,session_id,type,seq,time_created,time_updated,data) VALUES
-                 ('a1','ses_aaa','assistant',30,1,1,'{"content":[{"type":"reasoning","text":"oculto"},{"type":"text","text":"respuesta "},{"type":"text","text":"visible"}]}');
+                 ('a1','ses_aaa','assistant',30,1,1,'{"content":[{"type":"reasoning","text":"oculto"},{"type":"text","text":"respuesta "},{"type":"text","text":"visible"}]}'),
                  ('a2','ses_eee','assistant',1,1,1,'{"content":[{"type":"reasoning","text":"solo razonamiento"}]}');"#,
             )
             .unwrap();

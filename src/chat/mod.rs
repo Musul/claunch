@@ -67,7 +67,7 @@ pub struct CommandExecution {
 const MAX_COMMAND_OUTPUT: usize = 64 * 1024;
 
 fn append_bounded(buffer: &mut String, value: &str, truncated: &mut bool) {
-    if value.len() >= MAX_COMMAND_OUTPUT {
+    if value.len() > MAX_COMMAND_OUTPUT {
         let start = utf8_tail_start(value, MAX_COMMAND_OUTPUT);
         *buffer = value[start..].to_string();
         *truncated = true;
