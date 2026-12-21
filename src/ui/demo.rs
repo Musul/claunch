@@ -424,6 +424,9 @@ pub fn catalog(now: i64) -> Catalog {
             subpath: None,
             worktree: None,
             handoff: handoff_marks(i),
+            processes: Vec::new(),
+            process_set_name: None,
+            process_events: Vec::new(),
         });
     }
     repos.sort_by(|a, b| {

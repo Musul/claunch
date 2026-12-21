@@ -11,6 +11,8 @@ mod integrations;
 mod launch;
 mod log;
 mod paths;
+mod preflight;
+mod runtime;
 mod setup;
 mod terminal;
 mod ui;
@@ -39,6 +41,10 @@ uso:
   claunch sessions [--json] [--harness ID] [--repo NOMBRE] [--limit N]
                                 sesiones indexadas, su repo y estado en vivo
   claunch sets [--json]          sets configurados y sus entradas
+  claunch supervisor [status|start|stop|serve]
+                                núcleo persistente local (IPC y registro de eventos)
+  claunch preflight [--binary RUTA] [--json]
+                                comprobaciones aisladas de un binario candidato
   claunch bypass [status|on|off] [--yes]
                                 bypass global de permisos de Claude (~/.claude/settings.json)
   claunch usage [--json] [--agy]
@@ -78,6 +84,10 @@ fn main() -> ExitCode {
         Some("integrations") => integrations::cli(rest),
         Some("sessions") => report(ui::sessions(rest)),
         Some("sets") => report(ui::sets(rest)),
+        Some("supervisor") => runtime::cli(rest),
+        Some("preflight") => preflight::cli(rest),
+        #[cfg(unix)]
+        Some("__capture-pty") => runtime::pty::cli(rest),
         Some("usage") => data::limits::cli(rest),
         Some("snapshot") => report(ui::snapshot(rest)),
         Some("demo") => report(ui::run_demo()),

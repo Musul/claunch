@@ -209,6 +209,11 @@ claunch open "Mi proyecto"   # abre un set sin interfaz
 claunch agents               # agentes detectados: ejecutable, datos y sesiones (--json para scripts)
 claunch sessions --json      # sesiones, repo, rama y estado (--harness / --repo / --limit)
 claunch sets --json          # sets configurados; solo lectura
+claunch supervisor status    # estado del supervisor local
+claunch supervisor start     # lo inicia en segundo plano
+claunch supervisor stop      # lo cierra sin borrar sus eventos
+claunch preflight --binary RUTA   # comprobaciones aisladas de un binario candidato
+claunch preflight --binary RUTA --json
 claunch usage                # límites y consumo de hoy de todos los agentes (--agy pregunta también a Antigravity)
 claunch usage --json         # lo mismo en JSON, un objeto por agente (formato nuevo de la 0.5: docs/limites.md)
 claunch demo                 # la interfaz con datos de ejemplo (para mostrarla)
@@ -220,7 +225,14 @@ claunch setup --uninstall    # borra los perfiles de Windows Terminal
 ```
 
 `claunch sessions --json` y `claunch sets --json` permiten consultar sesiones,
-sets y arneses desde scripts o agentes sin abrir la interfaz.
+sets y arneses desde scripts o agentes sin abrir la interfaz. El supervisor Unix
+conserva eventos de proceso aunque cierres la interfaz; consulta el alcance
+actual en [docs/supervisor.md](docs/supervisor.md).
+
+Antes de instalar un binario candidato, `claunch preflight` ejecuta
+comprobaciones CLI locales en un HOME y directorio de datos temporales, con
+salida `PASS`/`FAIL`/`SKIP` y sin instalar ni abrir sesiones reales; el detalle
+está en [docs/preflight.md](docs/preflight.md).
 
 ### Pantallas
 
@@ -534,7 +546,7 @@ Para ensayar sin publicar (p. ej. tras tocar `release.yml`): Actions → release
 - `install.ps1` / `install.sh`: instaladores de un comando (Windows / Linux).
 - `assets/`: icono del ejecutable (`claunch.ico`, `claunch.res`) y el script que los genera; `build.rs` lo enlaza en Windows.
 - `legacy/cc.sh`: la función `cc` de Git Bash anterior.
-- `docs/`: capturas (`img/`), agentes compatibles (`agentes.md`), límites (`limites.md`), traspaso (`traspaso.md`), sesiones abiertas fuera (`sesiones-externas.md`), integraciones opt-in (`integraciones.md`), diagnóstico del problema de `/resume` y memoria asociada.
+- `docs/`: capturas (`img/`), agentes compatibles (`agentes.md`), límites (`limites.md`), traspaso (`traspaso.md`), sesiones abiertas fuera (`sesiones-externas.md`), supervisor (`supervisor.md`), preflight (`preflight.md`), integraciones opt-in (`integraciones.md`), diagnóstico del problema de `/resume` y memoria asociada.
 
 ## Integraciones opt-in (`I`)
 

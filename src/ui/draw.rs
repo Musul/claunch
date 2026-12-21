@@ -1837,6 +1837,17 @@ fn draw_map(
     }
 }
 
+fn process_lost_on_restart(
+    events: &[crate::data::process_history::ProcessEvent],
+    process: &crate::data::live::TrackedProcess,
+) -> bool {
+    events.iter().rev().any(|event| {
+        event.kind == "local_process_lost_after_host_restart"
+            && event.pid == process.pid
+            && event.process_start == process.proc_start
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_map_detail(
     f: &mut Frame,
@@ -1919,23 +1930,69 @@ fn draw_map_detail(
                     dim(),
                 )));
             }
-            if let Some(l) = node.session_id.as_deref().and_then(|id| app.live.get(id))
-                && !l.processes.is_empty()
-            {
-                let running = l.processes.iter().filter(|p| p.state == "running").count();
-                let ended = l.processes.iter().filter(|p| p.state == "ended").count();
-                let detached = l.processes.iter().filter(|p| p.state == "detached").count();
-                lines.push(Line::from(Span::styled(
-                    format!(
-                        "Procesos · {running} activos · {ended} finalizados · {detached} separados"
-                    ),
-                    bold(TEXT_DIM),
-                )));
-                for proc in l.processes.iter().filter(|p| p.state == "running").take(3) {
+            if let Some(id) = node.session_id.as_deref() {
+                let live = app.live.get(id);
+                let archived = app.catalog.session(id);
+                let processes = live
+                    .map(|l| l.processes.as_slice())
+                    .filter(|ps| !ps.is_empty())
+                    .or_else(|| archived.map(|s| s.processes.as_slice()))
+                    .unwrap_or_default();
+                if !processes.is_empty() {
+                    let running = processes.iter().filter(|p| p.state == "running").count();
+                    let ended = processes.iter().filter(|p| p.state == "ended").count();
+                    let lost_on_restart = archived.map_or(0, |session| {
+                        processes
+                            .iter()
+                            .filter(|process| {
+                                process_lost_on_restart(&session.process_events, process)
+                            })
+                            .count()
+                    });
+                    let detached = processes.iter().filter(|p| p.state == "detached").count();
                     lines.push(Line::from(Span::styled(
-                        format!("↳ {} · pid {}", proc.name, proc.pid),
-                        dim(),
+                        format!(
+                            "Procesos · {running} activos · {} finalizados · {detached} separados · {lost_on_restart} locales perdidos al reiniciar",
+                            ended.saturating_sub(lost_on_restart)
+                        ),
+                        bold(TEXT_DIM),
                     )));
+                    for proc in processes.iter().rev().take(3) {
+                        let set = proc
+                            .set_name
+                            .as_deref()
+                            .or_else(|| live.and_then(|l| l.set_name.as_deref()));
+                        let set = set.map(|name| format!(" · set {name}")).unwrap_or_default();
+                        let exit = proc
+                            .exit_code
+                            .map(|code| format!(" · exit {code}"))
+                            .unwrap_or_default();
+                        let state = if archived.is_some_and(|session| {
+                            process_lost_on_restart(&session.process_events, proc)
+                        }) {
+                            "local perdido al reiniciar; remoto sin comprobar"
+                        } else {
+                            proc.state.as_str()
+                        };
+                        let activity_ms = if proc.state == "ended" {
+                            proc.ended_ms.unwrap_or(proc.last_seen_ms)
+                        } else {
+                            proc.last_seen_ms
+                        };
+                        let activity_label = if proc.state == "ended" {
+                            "fin"
+                        } else {
+                            "visto"
+                        };
+                        let activity_time = util::relative_time(activity_ms, now);
+                        lines.push(Line::from(Span::styled(
+                            format!(
+                                "↳ {} · pid {} · {}{}{} · {activity_label} {activity_time}",
+                                proc.name, proc.pid, state, exit, set,
+                            ),
+                            dim(),
+                        )));
+                    }
                 }
             }
             if node.last_ms > 0 {

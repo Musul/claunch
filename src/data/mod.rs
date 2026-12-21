@@ -6,6 +6,7 @@ pub mod external;
 pub mod graph;
 pub mod limits;
 pub mod live;
+pub mod process_history;
 mod procs;
 pub mod prompt_index;
 pub mod repos;
@@ -44,6 +45,11 @@ pub struct Session {
     pub worktree: Option<String>,
     /// Origen y destinos de traspaso (ver `handoff::decorate`).
     pub handoff: crate::handoff::Marks,
+    /// Último inventario durable de procesos observados bajo esta sesión.
+    pub processes: Vec<live::TrackedProcess>,
+    pub process_set_name: Option<String>,
+    /// Transiciones durables consultables por los agentes vía CLI.
+    pub process_events: Vec<process_history::ProcessEvent>,
 }
 
 #[derive(Debug, Clone)]
@@ -104,6 +110,7 @@ impl Catalog {
                 .or_insert_with(|| new_repo(root, RootKind::Git));
         }
 
+        let supervised = crate::runtime::client::event_session_ids();
         let mut sessions = Vec::with_capacity(metas.len());
         for m in metas {
             let cwd = m.cwd.as_deref().unwrap_or_default();
@@ -117,6 +124,8 @@ impl Catalog {
             repo.sessions.push(sessions.len());
             repo.last_activity_ms = repo.last_activity_ms.max(m.mtime_ms);
             let launch_cwd = m.harness.launch_cwd(Path::new(cwd));
+            let (processes, process_set_name, process_events) =
+                process_history::load(m.harness, &m.id, &supervised);
             sessions.push(Session {
                 cwd_exists: launch_cwd.is_dir(),
                 launch_cwd,
@@ -125,6 +134,9 @@ impl Catalog {
                 subpath: p.subpath.clone(),
                 worktree: p.worktree.clone(),
                 handoff: Default::default(),
+                processes,
+                process_set_name,
+                process_events,
             });
         }
 
@@ -457,11 +469,21 @@ impl State {
             .into_iter()
             .filter(|m| self.cfg.home(m.harness).is_some())
             .collect();
-        let process_snapshot = procs::list();
-        let now = crate::util::now_ms();
-        for marker in &mut markers {
-            if refresh_process_inventory(marker, &process_snapshot, now) {
-                live::save(&self.cfg.markers, marker);
+        // El supervisor persistente actualiza los árboles aunque esta TUI no
+        // esté abierta. Conservamos el sondeo en el cliente como fallback si
+        // el supervisor no está disponible (Windows o error de IPC).
+        // Las pruebas nunca dependen del supervisor real del equipo.
+        #[cfg(test)]
+        let supervised = false;
+        #[cfg(not(test))]
+        let supervised = crate::runtime::client::monitoring_active();
+        if !supervised {
+            let process_snapshot = procs::list();
+            let now = crate::util::now_ms();
+            for marker in &mut markers {
+                if refresh_process_inventory(marker, &process_snapshot, now) {
+                    live::save(&self.cfg.markers, marker);
+                }
             }
         }
         // Procesos que abrió claunch: ni ellos ni sus descendientes son externos.
@@ -492,6 +514,9 @@ impl State {
                 m.session_id = guess.session;
                 m.not_mine.extend(guess.not_mine);
                 live::save(&self.cfg.markers, &m);
+                if let Err(err) = process_history::archive(&m) {
+                    crate::warn_log!("process-history: no se pudo vincular el marcador: {err:#}");
+                }
             }
             let id = m.session_id.clone();
             self.add_marker(live, m, id);
@@ -664,12 +689,17 @@ fn refresh_process_inventory(
             last_seen_ms: now,
             state: "running".into(),
             ended_ms: None,
+            exit_code: None,
+            set_name: marker.set_name.clone(),
+            output_log_id: marker.output_log_id.clone(),
         });
         item.parent_pid = proc.ppid;
         item.name.clone_from(&proc.name);
         item.last_seen_ms = now;
         item.state = "running".into();
         item.ended_ms = None;
+        item.set_name.clone_from(&marker.set_name);
+        item.output_log_id.clone_from(&marker.output_log_id);
         marker.processes.push(item);
     }
     for ((pid, proc_start), mut item) in prior {
@@ -677,7 +707,7 @@ fn refresh_process_inventory(
             marker.processes.push(item);
             continue;
         }
-        let still_alive = by_pid.get(&pid).is_some_and(|p| p.proc_start == proc_start);
+        let still_alive = live::process_alive(pid, Some(&proc_start));
         item.state = if still_alive { "detached" } else { "ended" }.into();
         item.ended_ms = (!still_alive).then_some(now);
         marker.processes.push(item);
@@ -687,7 +717,33 @@ fn refresh_process_inventory(
         let drop = marker.processes.len() - 500;
         marker.processes.drain(..drop);
     }
-    marker.processes != before
+    let changed = marker.processes != before;
+    if changed && let Err(err) = crate::data::process_history::archive(marker) {
+        crate::warn_log!("process-history: no se pudo guardar el inventario: {err:#}");
+    }
+    changed
+}
+
+/// Una pasada de supervisión, ejecutada por el daemon Unix en segundo plano.
+/// El inventario contiene identidad y nombre; nunca lee ni guarda argv.
+#[cfg_attr(not(unix), allow(dead_code))]
+pub(crate) fn monitor_processes_once() {
+    let dir = live::markers_dir();
+    let mut markers = live::scan_markers(&dir);
+    if markers.is_empty() {
+        return;
+    }
+    let snapshot = procs::list();
+    if snapshot.is_empty() {
+        // Un fallo o una plataforma sin inventario no demuestra terminación.
+        return;
+    }
+    let now = crate::util::now_ms();
+    for marker in &mut markers {
+        if refresh_process_inventory(marker, &snapshot, now) {
+            live::save(&dir, marker);
+        }
+    }
 }
 
 /// Subagente activo: su `.jsonl` cambió hace menos de esto.

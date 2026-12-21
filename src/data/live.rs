@@ -65,10 +65,18 @@ pub struct TrackedProcess {
     pub proc_start: String,
     pub first_seen_ms: i64,
     pub last_seen_ms: i64,
-    /// `running` o `ended` (ya no aparece bajo la sesión en un escaneo).
+    /// `running`, `ended` o `detached` (sigue vivo fuera del árbol del arnés).
     pub state: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ended_ms: Option<i64>,
+    /// Código de salida cuando claunch pudo esperar al proceso raíz.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub set_name: Option<String>,
+    /// Identificador del log PTY de la salida completa (hasta el límite local).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_log_id: Option<String>,
 }
 
 impl LiveSession {
@@ -188,6 +196,9 @@ pub struct Marker {
     pub title: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub set_name: Option<String>,
+    /// Identificador del log PTY de la salida (hasta el límite local).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_log_id: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub processes: Vec<TrackedProcess>,
     #[serde(rename = "startedAt", default)]
@@ -224,12 +235,31 @@ pub fn publish(
     spec: &crate::launch::RunSpec,
     pid: u32,
     started_ms: i64,
+    output_log_id: Option<&str>,
 ) -> Option<PathBuf> {
     let cwd = spec.cwd.to_string_lossy().into_owned();
     let cwd_real = std::fs::canonicalize(&spec.cwd)
         .ok()
         .map(|p| p.to_string_lossy().into_owned())
         .filter(|real| crate::paths::key(Path::new(real)) != crate::paths::key(&spec.cwd));
+    let root_process = process_started(pid).map(|proc_start| TrackedProcess {
+        pid,
+        parent_pid: std::process::id(),
+        name: spec
+            .program
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| spec.program.to_string_lossy().into_owned()),
+        started_ms,
+        proc_start,
+        first_seen_ms: started_ms,
+        last_seen_ms: started_ms,
+        state: "running".into(),
+        ended_ms: None,
+        exit_code: None,
+        set_name: spec.set_name.clone(),
+        output_log_id: output_log_id.map(str::to_string),
+    });
     let marker = Marker {
         harness: spec.harness,
         pid,
@@ -240,12 +270,18 @@ pub fn publish(
         cwd_real,
         title: spec.title.clone(),
         set_name: spec.set_name.clone(),
-        processes: Vec::new(),
+        output_log_id: output_log_id.map(str::to_string),
+        processes: root_process.into_iter().collect(),
         started_ms,
     };
     let path = dir.join(format!("{pid}.json"));
     match write_marker(&path, &marker) {
-        Ok(()) => Some(path),
+        Ok(()) => {
+            if let Err(err) = crate::data::process_history::archive(&marker) {
+                crate::warn_log!("live: no se pudo archivar el inicio de sesión: {err:#}");
+            }
+            Some(path)
+        }
         Err(e) => {
             crate::warn_log!(
                 "run: no se pudo publicar la sesión abierta en {}: {e}",
@@ -309,7 +345,11 @@ pub fn scan_markers(dir: &Path) -> Vec<Marker> {
         };
         match serde_json::from_str::<Marker>(&text) {
             Ok(m) if process_alive(m.pid, m.proc_start.as_deref()) => out.push(m),
-            Ok(_) => {
+            Ok(mut marker) => {
+                complete_processes(&mut marker, None);
+                if let Err(err) = crate::data::process_history::archive(&marker) {
+                    crate::warn_log!("live: no se pudo archivar procesos de sesión: {err:#}");
+                }
                 let _ = std::fs::remove_file(&path);
             }
             // Ilegible (truncado, o de una versión que esta no entiende): se
@@ -327,6 +367,85 @@ pub fn scan_markers(dir: &Path) -> Vec<Marker> {
     }
     out.sort_by_key(|m| (m.started_ms, m.pid));
     out
+}
+
+/// Lee, sin modificar archivos, el último inventario que el supervisor guardó
+/// para una sesión administrada. `None` significa que no hay evidencia viva
+/// ligada inequívocamente a ese id.
+#[allow(dead_code)]
+pub fn process_snapshot(session_id: &str) -> Option<Vec<TrackedProcess>> {
+    let dir = markers_dir();
+    let entries = std::fs::read_dir(dir).ok()?;
+    let mut found = None;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(path) else {
+            continue;
+        };
+        let Ok(marker) = serde_json::from_str::<Marker>(&text) else {
+            continue;
+        };
+        if marker.session_id.as_deref() == Some(session_id)
+            && process_alive(marker.pid, marker.proc_start.as_deref())
+            && !marker.processes.is_empty()
+        {
+            if found.is_some() {
+                return None;
+            }
+            found = Some(marker.processes);
+        }
+    }
+    found
+}
+
+/// Finaliza y archiva el inventario antes de borrar el marcador al terminar el
+/// proceso raíz. Los procesos descendientes que siguen vivos quedan separados.
+pub fn finish_marker(path: &Path, exit_code: Option<i32>) {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return;
+    };
+    let Ok(mut marker) = serde_json::from_str::<Marker>(&text) else {
+        return;
+    };
+    complete_processes(&mut marker, exit_code);
+    if let Err(err) = write_marker(path, &marker) {
+        crate::warn_log!(
+            "live: no se pudo cerrar marcador {}: {err:#}",
+            path.display()
+        );
+    }
+    if let Err(err) = crate::data::process_history::archive(&marker) {
+        crate::warn_log!("live: no se pudo archivar procesos: {err:#}");
+    }
+}
+
+fn complete_processes(marker: &mut Marker, exit_code: Option<i32>) {
+    let now = crate::util::now_ms();
+    for process in &mut marker.processes {
+        let is_root = process.pid == marker.pid
+            && marker
+                .proc_start
+                .as_deref()
+                .is_none_or(|start| start == process.proc_start);
+        let alive = process_alive(process.pid, Some(&process.proc_start));
+        process.state = if is_root || !alive {
+            "ended"
+        } else {
+            "detached"
+        }
+        .into();
+        if process.state == "ended" {
+            process.ended_ms.get_or_insert(now);
+        }
+        if is_root {
+            process.exit_code = exit_code;
+        }
+        process.set_name.clone_from(&marker.set_name);
+        process.output_log_id.clone_from(&marker.output_log_id);
+    }
 }
 
 /// Hora de creación de un proceso en el formato que valida [`process_alive`]
@@ -387,6 +506,24 @@ fn boot_id() -> Option<&'static str> {
             .filter(|s| !s.is_empty())
     })
     .as_deref()
+}
+
+/// Indica si una identidad local `ticks:` pertenece a un arranque anterior.
+/// Solo Linux permite probarlo con el procStart que ya archivamos.
+#[cfg(target_os = "linux")]
+pub fn process_from_previous_boot(proc_start: &str) -> bool {
+    let Some(identity) = proc_start.strip_prefix(TICKS) else {
+        return false;
+    };
+    let Some((previous, _ticks)) = identity.rsplit_once(':') else {
+        return false;
+    };
+    !previous.is_empty() && boot_id().is_some_and(|current| current != previous)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn process_from_previous_boot(_proc_start: &str) -> bool {
+    false
 }
 
 #[cfg(not(any(windows, target_os = "linux")))]
@@ -686,7 +823,7 @@ mod tests {
             session_id: Some("abc".into()),
         };
         let me = std::process::id();
-        let path = publish(&dir, &spec, me, 1_234).expect("aviso escrito");
+        let path = publish(&dir, &spec, me, 1_234, None).expect("aviso escrito");
         assert_eq!(path, dir.join(format!("{me}.json")));
         let m: Marker = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         assert_eq!(
