@@ -290,6 +290,27 @@ pub fn which(name: &str) -> Option<PathBuf> {
         .find_map(|dir| which_in(&dir, name))
 }
 
+/// Ejecutable de claunch que puede volver a invocarse desde procesos hijos.
+/// Al actualizar un binario mientras claunch sigue abierto, Linux deja
+/// `/proc/self/exe` apuntando a `... (deleted)`. En ese caso usamos la versión
+/// instalada que resuelve el `PATH`, para que las nuevas sesiones no hereden
+/// una ruta que ya no existe.
+pub fn claunch_executable() -> anyhow::Result<PathBuf> {
+    if let Ok(path) = std::env::current_exe()
+        && path.is_file()
+        && !path.to_string_lossy().ends_with(" (deleted)")
+    {
+        return Ok(path);
+    }
+    which("claunch")
+        .filter(|path| path.is_file())
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "el ejecutable activo fue reemplazado y no se encontró otro `claunch` en PATH"
+            )
+        })
+}
+
 /// El ejecutable `name` de una carpeta, si está (prueba .exe, .cmd y .bat).
 #[cfg(windows)]
 pub fn which_in(dir: &Path, name: &str) -> Option<PathBuf> {

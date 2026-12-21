@@ -1,8 +1,6 @@
 //! Grafo de sesiones: quién habla con quién.
 //!
-//! Nodos: sesiones vivas de esta máquina y todo extremo que haya intercambiado
-//! mensajes en la ventana elegida (sesiones locales ya cerradas, sesiones de
-//! otras máquinas por Remote Control). Aristas: mensajes `SendMessage` y los
+//! Nodos: sesiones vivas de esta máquina. Aristas: mensajes `SendMessage` y los
 //! recibidos con `origin.kind = "peer"`. Un mensaje entre dos sesiones locales
 //! queda en ambos historiales, así que cada sentido cuenta el máximo de los dos
 //! lados en vez de sumarlos.
@@ -199,16 +197,11 @@ pub fn build(
         }
     }
 
-    // Nodos: vivos + extremos con mensajes.
+    // El mapa operativo muestra procesos vivos; los historiales se consultan
+    // desde la búsqueda de sesiones, no como agentes activos.
     let mut last: HashMap<String, i64> = HashMap::new();
     for l in live.values() {
         last.entry(session_key(&l.session_id)).or_insert(0);
-    }
-    for ((a, b), side) in &sides {
-        for k in [a, b] {
-            let e = last.entry(k.clone()).or_insert(0);
-            *e = (*e).max(side.last);
-        }
     }
     let mut nodes: Vec<Node> = last
         .into_iter()
@@ -288,10 +281,13 @@ fn node(
             .map(|s| s.meta.harness)
             .or(l.map(|l| l.harness))
             .unwrap_or_default();
+        let set = l.and_then(|l| l.set_name.as_deref());
         let sub = if repo.is_empty() {
-            harness.tag().to_string()
+            set.map(|s| format!("{} · set {s}", harness.label()))
+                .unwrap_or_else(|| harness.label().to_string())
         } else {
-            format!("{} · {repo}", harness.tag())
+            set.map(|s| format!("{} · {repo} · set {s}", harness.label()))
+                .unwrap_or_else(|| format!("{} · {repo}", harness.label()))
         };
         let status = match l {
             Some(l) if l.is_busy() => Status::Busy,
@@ -409,6 +405,15 @@ mod tests {
                 ..Default::default()
             },
         );
+        // El mapa operativo solo dibuja procesos vivos: A también lo está.
+        live.insert(
+            "A".to_string(),
+            LiveSession {
+                session_id: "A".into(),
+                status: "idle".into(),
+                ..Default::default()
+            },
+        );
         let mut aliases = Aliases::new();
         aliases.insert("uds:pipe-a".into(), "A".into());
         let g = build(&catalog, &live, &aliases, 1_000, 10_000, 20);
@@ -417,7 +422,7 @@ mod tests {
         assert_eq!(g.edges[0].count, 2);
         let from = &g.nodes[g.edges[0].from];
         assert_eq!(from.session_id.as_deref(), Some("A"));
-        assert_eq!(from.status, Status::Closed);
+        assert_eq!(from.status, Status::Idle);
         assert_eq!(g.nodes[g.edges[0].to].status, Status::Busy);
     }
 
@@ -453,10 +458,10 @@ mod tests {
                 .unwrap()
         };
         // Claude se nombra como los demás.
-        assert!(sub("A").starts_with("claude · "), "{}", sub("A"));
-        assert!(sub("X").starts_with("codex · "), "{}", sub("X"));
+        assert!(sub("A").starts_with("Claude Code · "), "{}", sub("A"));
+        assert!(sub("X").starts_with("Codex · "), "{}", sub("X"));
         // Abierta por claunch y aún sin sesión en el índice: el agente y la carpeta.
-        assert_eq!(sub("claunch:9"), "pi · app");
+        assert_eq!(sub("claunch:9"), "Pi · app");
         assert!(g.nodes.iter().all(|n| n.status == Status::Idle));
     }
 
@@ -471,11 +476,22 @@ mod tests {
             ],
         );
         let catalog = Catalog::build(&[a], &[]);
+        // El historial por sí solo no dibuja nodos: solo hay procesos vivos.
         let g = build(&catalog, &HashMap::new(), &Aliases::new(), 1_000, 500, 20);
-        // El viejo queda fuera de la ventana; «Directorio» se resuelve al remoto.
-        assert_eq!(g.nodes.len(), 2, "{:?}", g.nodes);
-        assert_eq!(g.edges.len(), 2);
-        let remote = g.nodes.iter().find(|n| n.status == Status::Remote).unwrap();
-        assert_eq!(remote.label, "Directorio");
+        assert!(g.nodes.is_empty() && g.edges.is_empty(), "{:?}", g.nodes);
+        // Con A viva, los pares que no corren (remotos o cerrados) no se pintan,
+        // y el enlace antiguo queda fuera de la ventana.
+        let mut live = HashMap::new();
+        live.insert(
+            "A".to_string(),
+            LiveSession {
+                session_id: "A".into(),
+                status: "idle".into(),
+                ..Default::default()
+            },
+        );
+        let g = build(&catalog, &live, &Aliases::new(), 1_000, 500, 20);
+        assert_eq!(g.nodes.len(), 1, "{:?}", g.nodes);
+        assert!(g.edges.is_empty());
     }
 }

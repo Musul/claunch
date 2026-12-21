@@ -127,17 +127,21 @@ Detalles de cada agente (qué se lee, qué flags se usan y qué no se puede hace
 | **Continuar en otro agente** (`c`) | ¿Se acabó la cuota o quieres otra opinión? Exporta la conversación a un Markdown y abre una sesión nueva de otro agente (o del mismo, limpia) que arranca leyéndola. |
 | **Busca en lo que pediste** (`/`) | El filtro encuentra una sesión por cualquier prompt que le escribiste, no solo por su título, y enseña el trozo donde está. |
 | **Qué está pasando ahora** | Junto a las sesiones activas, cuántas están **trabajando** y cuántas **esperan tu respuesta**. Cada sesión muestra su estado en la lista, también las que abriste fuera de claunch (`ext`). |
-| **Mapa de sesiones** (`m`) | Un grafo de quién habla con quién: sesiones de esta máquina y de otras (Remote Control), subagentes activos y los mensajes viajando en vivo del emisor al receptor. |
-| **Tu espacio de trabajo en un comando** | *Sets*: abre varias sesiones de golpe, de uno o de varios agentes, en pestañas, paneles divididos o ventanas. `claunch open "Mi proyecto"` desde cualquier sitio. |
+| **Mapa de sesiones** (`m` / `M`) | Un grafo de quién habla con quién: sesiones vivas de esta máquina, subagentes activos y los mensajes viajando en vivo del emisor al receptor. `m` abre el mapa del set seleccionado y `M` el mapa general; `g` vuelve del mapa de un set al general. |
+| **Tu espacio de trabajo en un comando** | *Sets*: abre varias sesiones de golpe, de uno o de varios agentes, en pestañas, paneles divididos o ventanas. Cada entrada puede anclarse a una rama local con su propio worktree y designarse como principal del set. `claunch open "Mi proyecto"` desde cualquier sitio. |
 | **Sin pisar historiales** | Si la sesión ya está abierta, te ofrece abrirla como *fork* (si el agente sabe bifurcar) o continuarla en otro agente. Con Claude lo detecta en cualquier terminal o en VS Code; con los demás, si la abrió claunch, si se ve abierta fuera (`ext`) o si tuvo actividad en los últimos 90 s. |
 | **Rápido** | Escrito en Rust, índice incremental: arranca al instante aunque tengas miles de sesiones. |
 
 ### El mapa de sesiones
 
-Pulsa `m` y verás qué sesiones están conectadas, cuáles trabajan y por dónde
-viajan los mensajes ahora mismo. A la derecha, el detalle de la sesión elegida:
-con quién habla, cuántos mensajes y hace cuánto. Los mensajes entre sesiones son
-de Claude Code; las sesiones de otros agentes aparecen cuando están abiertas.
+Pulsa `m` para ver las sesiones del set seleccionado o `M` para abrir el mapa
+general; `g` cambia de un mapa de set al general. Verás qué sesiones están
+conectadas, cuáles trabajan y por dónde viajan los mensajes ahora mismo. A la
+derecha, el detalle de la sesión elegida: con quién habla, cuántos mensajes y
+hace cuánto. Las fichas usan bordes y acentos por estado e incluyen el número de
+conexiones; con dos o tres sesiones se agrupan cerca del centro en vez de
+ocupar extremos opuestos del mapa. Los mensajes entre sesiones son de Claude
+Code; las sesiones de otros agentes aparecen cuando están abiertas.
 
 ![Mapa de sesiones: fichas por sesión, conexiones y mensajes en vivo](docs/img/map.png)
 
@@ -152,6 +156,16 @@ cuentan aparte como contenido bajo demanda. MCP usa una reserva aproximada por
 servidor; claunch no inicia los servidores para leer sus herramientas. Es una
 estimación local (≈1 token por 3,5 caracteres), no incluye prompt base ni
 historial y puede variar según el agente/modelo.
+
+Cada entrada del set puede anclarse a una rama local: selecciona la entrada y
+pulsa `b`. El selector consulta las ramas del repo y permite buscarlas con `/`;
+al abrir el set, claunch usa o prepara un worktree para esa rama sin cambiar el
+checkout principal. Las conversaciones existentes conservan su rama detectada y
+el selector evita reanudarlas si la conversación indica otra rama.
+
+En el editor, selecciona una entrada y pulsa `p` para designarla principal del
+set (se muestra con `★ principal` y se guarda como `lead = true`). Como máximo
+hay un principal explícito por set.
 
 ### Abrir con opciones
 
@@ -214,18 +228,20 @@ sets y arneses desde scripts o agentes sin abrir la interfaz.
 |---|---|
 | Inicio | Repositorios, Recientes (sesiones de todos los agentes y superficies) y Sets. Arriba, los límites de cada agente y las sesiones en vivo |
 | Repo | «Nueva sesión» siempre primero (con el agente elegido) y luego sus sesiones, más recientes primero |
-| Mapa (`m`) | Sesiones y sus conexiones en la última hora, 24 h o 7 días (`t` cambia). Panel de detalle con estado, subagentes y mensajes por conexión |
-| Set | Nombre, diseño (pestañas / paneles / ventanas), entradas y vista previa del diseño |
+| Mapa (`m` / `M`) | `m` abre el mapa de sesiones activas del set seleccionado y sus conexiones; `M` abre el mapa general y `g` cambia al general. Última hora, 24 h o 7 días (`t` cambia), detalle de estado, subagentes y mensajes por conexión |
+| Set | Nombre, diseño (pestañas / paneles / ventanas), entradas (con su rama anclada y principal), vista previa del diseño y estimación de contexto |
 
 ### Teclas
 
 `↑↓`/`jk` mover · `⏎` abrir · `o` abrir con opciones (`ctrl+s` dentro: guardar
 modelo y permisos como predeterminados) · `⇥`/`←→`/`1 2 3` panel · `⇥` en un
 repo: agente de «Nueva sesión» · `/` filtrar (⏎ abre) · `u` límites de todos los
-agentes · `c` continuar la sesión en otro agente · `m` mapa · `n` nuevo set ·
-`e` editar set · `d` borrar · `a` añadir sesión al set · `⇧↑↓` reordenar ·
-`B` bypass global de Claude · `r` reescanear · `?` ayuda · `q` salir. Ratón:
-click, doble click y rueda.
+agentes · `c` continuar la sesión en otro agente · `m` mapa del set seleccionado
+· `M` mapa general · `n` nuevo set · `e` editar set · `d` borrar ·
+`a` añadir sesión al set · `b` anclar rama · `p` principal del set · `⇧↑↓`
+reordenar · `B` bypass global de Claude · `r` reescanear · `?` ayuda · `q`
+salir. En el mapa de un set, `g` cambia al mapa general. Ratón: click, doble
+click y rueda.
 
 ### Filtrar y buscar en los prompts
 
@@ -374,6 +390,8 @@ window = "new"                  # new | current
 repo = 'c:\Users\yo\Github\api-pagos'
 session = "latest"              # new | latest | <id>
 title = "API"
+branch = "main"                 # opcional: rama local anclada (worktree propio al abrir)
+lead = true                     # opcional: principal explícito del set (uno como máximo)
 model = "opus"
 
 [[set.entry]]
@@ -428,7 +446,9 @@ demás agentes.
 - **Mapa**: cada mensaje entre sesiones de Claude queda en el historial del emisor
   (`SendMessage`) y del receptor (`origin.kind = "peer"`); claunch los cruza, los
   cuenta sin duplicar y reconoce las sesiones por su tubería de mensajería, su id
-  de Remote Control o su nombre.
+  de Remote Control o su nombre. El mapa operativo dibuja solo procesos vivos y
+  etiqueta cada sesión con su agente, repo y set de origen cuando se abrió desde
+  uno; el mapa de un set filtra nodos y conexiones a ese set.
 - **Guarda contra doble apertura**: antes de reanudar mira si la sesión sigue
   viva o tuvo actividad hace menos de 90 s y ofrece fork (si el agente lo
   admite), abrir igual, continuar en otro agente (si es una sola sesión) o

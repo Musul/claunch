@@ -188,11 +188,18 @@ pub fn tmux_invocations(
         if background {
             a.push("-d".into());
         }
+        let name = if background {
+            it.title.as_str()
+        } else {
+            it.set_name.as_deref().unwrap_or(&it.title)
+        };
         a.extend([
             "-c".to_string(),
             cwd(it),
             "-n".into(),
-            tmux_arg(&it.title),
+            // En un set, el nombre de la ventana identifica al grupo. El
+            // subagente conserva el prefijo del set e identifica arnés y repo.
+            tmux_arg(name),
             tmux_arg(&sh_join(cmd)),
         ]);
         a
@@ -201,6 +208,22 @@ pub fn tmux_invocations(
         Placement::Set(SetLayout::Panes, _, arrangement, main_size) if items.len() > 1 => {
             let sep = || ";".to_string();
             let mut a = new_window(items[0].0, &items[0].1, false);
+            a.extend([
+                sep(),
+                "select-pane".into(),
+                "-T".into(),
+                tmux_arg(&items[0].0.title),
+                sep(),
+                "set-option".into(),
+                "-w".into(),
+                "pane-border-status".into(),
+                "top".into(),
+                sep(),
+                "set-option".into(),
+                "-w".into(),
+                "pane-border-format".into(),
+                " #{pane_title} ".into(),
+            ]);
             for (it, cmd) in &items[1..] {
                 a.extend([
                     sep(),
@@ -209,6 +232,10 @@ pub fn tmux_invocations(
                     "-c".into(),
                     cwd(it),
                     tmux_arg(&sh_join(cmd)),
+                    sep(),
+                    "select-pane".into(),
+                    "-T".into(),
+                    tmux_arg(&it.title),
                 ]);
                 // Reparte tras cada división: sin espacio, la siguiente fallaría.
                 a.extend([sep(), "select-layout".into(), "tiled".into()]);

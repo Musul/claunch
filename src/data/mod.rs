@@ -279,6 +279,8 @@ pub enum WorkerMsg {
         total: usize,
     },
     Catalog(Arc<Catalog>),
+    /// El catálogo terminó un reescaneo solicitado desde la interfaz.
+    RefreshComplete,
     Live(Arc<HashMap<String, LiveSession>>),
     Aliases(Arc<Aliases>),
     /// Límites de uso de un agente (hilo de límites).
@@ -520,7 +522,7 @@ impl State {
             })
             .unwrap_or_default();
         let id = session.unwrap_or_else(|| format!("claunch:{}", m.pid));
-        live.entry(id.clone()).or_insert(LiveSession {
+        let session = live.entry(id.clone()).or_insert(LiveSession {
             harness: m.harness,
             pid: m.pid,
             session_id: id,
@@ -530,9 +532,12 @@ impl State {
             name: Some(m.title).filter(|t| !t.is_empty()),
             started_ms: m.started_ms,
             processes: m.processes,
-            set_name: m.set_name,
+            set_name: m.set_name.clone(),
             ..Default::default()
         });
+        if session.set_name.is_none() {
+            session.set_name = m.set_name;
+        }
     }
 
     /// Sesión de cada aviso sin id (sesiones nuevas de un harness que no deja
@@ -786,6 +791,9 @@ fn worker(
         match cmds.recv_timeout(Duration::from_millis(1500)) {
             Ok(WorkerCmd::Refresh) => {
                 if !full(&mut st, &tx) {
+                    return;
+                }
+                if tx.send(WorkerMsg::RefreshComplete).is_err() {
                     return;
                 }
                 continue;

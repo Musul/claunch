@@ -342,6 +342,7 @@ impl App {
             label: job.label,
             title,
             harness: dest,
+            lead: false,
             file: None,
             shell: self.default_shell(),
             tab_color: Some(self.tab_color(dest)),

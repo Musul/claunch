@@ -240,7 +240,13 @@ pub struct SetEntry {
     /// Carpeta de arranque si no es la raíz (subcarpeta o worktree).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
+    /// Rama local a la que queda anclada esta conversación dentro del set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
     pub session: SessionRef,
+    /// Miembro elegido explícitamente como principal del set.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub lead: bool,
     /// Harness de la sesión; sin indicar, Claude Code.
     #[serde(default, skip_serializing_if = "Harness::is_claude")]
     pub harness: Harness,
@@ -449,6 +455,7 @@ const HEADER: &str = "\
 # [[set]] layout: \"tabs\" | \"panes\" | \"windows\"   window: \"new\" | \"current\"
 # [[set.entry]] session: \"new\" | \"latest\" | \"<id>\"
 #   harness: \"claude\" (por defecto) | \"codex\" | \"opencode\" | \"antigravity\" | \"pi\"
+#   lead = true designa el principal del set (uno como máximo; si falta, se elige automáticamente)
 #   shell (Windows): \"git-bash\" | \"powershell\" | \"cmd\"   model: \"opus\" | \"sonnet\" | ...
 #   permission_mode: \"plan\" | \"acceptEdits\" | ... (según el harness)   fork = true   name / worktree (solo nuevas)
 # [general] default_harness: agente de «Nueva sesión» (sin la clave, el primero instalado)
@@ -478,7 +485,7 @@ impl Config {
             Ok(text) => match Config::parse(&text) {
                 Ok(c) => (c, None),
                 Err(e) => {
-                    let msg = format!("{} inválido: {}", p.display(), e.message());
+                    let msg = format!("{} inválido: {e}", p.display());
                     crate::warn_log!("{msg}");
                     (Config::default(), Some(msg))
                 }
@@ -494,9 +501,10 @@ impl Config {
 
     /// Lo que hace `load` con el texto del archivo: deserializar y normalizar.
     /// Aparte para probarlo sin la ruta real de la config.
-    fn parse(text: &str) -> Result<Config, toml::de::Error> {
+    fn parse(text: &str) -> anyhow::Result<Config> {
         let mut c: Config = toml::from_str(text)?;
         c.normalize();
+        c.validate_set_leads()?;
         Ok(c)
     }
 
@@ -514,8 +522,20 @@ impl Config {
     }
 
     pub fn save(&self) -> anyhow::Result<()> {
+        self.validate_set_leads()?;
         let body = toml::to_string_pretty(self)?;
         crate::util::write_atomic(&path(), format!("{HEADER}{body}").as_bytes())
+    }
+
+    pub fn validate_set_leads(&self) -> anyhow::Result<()> {
+        for set in &self.sets {
+            anyhow::ensure!(
+                set.entries.iter().filter(|entry| entry.lead).count() <= 1,
+                "el set «{}» solo puede tener un principal explícito",
+                set.name
+            );
+        }
+        Ok(())
     }
 
     pub fn scan_roots(&self) -> Vec<PathBuf> {
@@ -600,7 +620,9 @@ mod tests {
                 SetEntry {
                     repo: r"c:\r\app".into(),
                     cwd: None,
+                    branch: None,
                     session: SessionRef::Latest,
+                    lead: false,
                     harness: Harness::Claude,
                     title: Some("App".into()),
                     tab_color: None,
@@ -612,7 +634,9 @@ mod tests {
                 SetEntry {
                     repo: r"c:\r\vm".into(),
                     cwd: Some(r"c:\r\vm\infra".into()),
+                    branch: Some("release".into()),
                     session: SessionRef::Id("0f6c2b1e-5d4a-4c3b-9a8e-7d6f5e4c3b2a".into()),
+                    lead: true,
                     harness: Harness::Codex,
                     title: None,
                     tab_color: Some("#7FB77E".into()),

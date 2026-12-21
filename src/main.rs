@@ -4,6 +4,7 @@
 mod claude_settings;
 mod config;
 mod data;
+mod git;
 mod handoff;
 mod harness;
 mod integrations;

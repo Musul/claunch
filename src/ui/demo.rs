@@ -637,7 +637,9 @@ fn sets() -> Vec<SessionSet> {
     let entry = |repo: usize, session: SessionRef, harness: Harness, color: &str| SetEntry {
         repo: repo_root(repo).to_string_lossy().into_owned(),
         cwd: None,
+        branch: None,
         session,
+        lead: false,
         harness,
         title: None,
         tab_color: Some(color.into()),
@@ -701,7 +703,6 @@ pub fn app() -> App {
         problems: Default::default(),
         git_bash: None,
         terminal: Terminal::Unavailable,
-        self_exe: std::env::current_exe().unwrap_or_default(),
         general,
     });
     app.bypass = Ok(BypassStatus {
@@ -740,10 +741,10 @@ mod tests {
             24 * HOUR,
             18,
         );
-        // Sesiones vivas (7) + auditoría + soporte + 2 remotas, sin duplicados.
+        // El mapa operativo dibuja solo procesos vivos (7), sin duplicados.
         assert_eq!(
             g.nodes.len(),
-            11,
+            7,
             "{:?}",
             g.nodes.iter().map(|n| &n.label).collect::<Vec<_>>()
         );

@@ -149,6 +149,11 @@ fn event_loop(
                     app.progress = None;
                     app.sync_lists();
                 }
+                WorkerMsg::RefreshComplete => {
+                    if let Some(set) = app.pending_set_refresh.take() {
+                        app.launch_set_after_refresh(set, false);
+                    }
+                }
                 WorkerMsg::Live(l) => app.live = l,
                 WorkerMsg::Aliases(a) => app.aliases = a,
                 WorkerMsg::Limits(h, st) => {
@@ -304,6 +309,7 @@ fn load_blocking(cfg: Config, cfg_error: Option<String>, usage: bool) -> anyhow:
                 app.limits.insert(h, st);
             }
             Ok(WorkerMsg::Prompts(p)) => app.prompts = p,
+            Ok(WorkerMsg::RefreshComplete) => {}
             Ok(WorkerMsg::Progress { .. }) => saw_progress = true,
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
                 anyhow::bail!("el indexador terminó sin catálogo")
@@ -595,6 +601,7 @@ pub fn sets(args: &[String]) -> anyhow::Result<()> {
         let entries: Vec<serde_json::Value> = set.entries.iter().map(|entry| serde_json::json!({
             "repo": entry.repo,
             "cwd": entry.cwd,
+            "branch": entry.branch,
             "session": String::from(entry.session.clone()),
             "harness": entry.harness.id(),
             "title": entry.title,

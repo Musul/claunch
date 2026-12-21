@@ -38,7 +38,6 @@ pub fn test_env(installed: &[Harness]) -> Env {
         problems: Default::default(),
         git_bash: None,
         terminal: crate::launch::Terminal::Unavailable,
-        self_exe: PathBuf::from("claunch"),
         general: crate::config::General::default(),
     }
 }

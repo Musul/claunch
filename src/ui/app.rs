@@ -110,7 +110,12 @@ pub enum Screen {
         name: TextInput,
     },
     /// Mapa de sesiones: `sel` es la clave del nodo elegido; `window`, índice en `MAP_WINDOWS`.
-    Map { sel: Option<String>, window: usize },
+    Map {
+        sel: Option<String>,
+        window: usize,
+        /// Si se define, limita nodos y conexiones a las sesiones del set.
+        set: Option<String>,
+    },
 }
 
 /// Ventanas de tiempo del mapa: (milisegundos, rótulo).
@@ -406,6 +411,9 @@ pub struct Planned {
     pub cwd: PathBuf,
     pub label: String,
     pub title: String,
+    /// Principal explícito cuando la entrada pertenece a un set.
+    #[allow(dead_code)]
+    pub lead: bool,
     pub harness: Harness,
     /// Archivo de la sesión que se reanuda o bifurca (ver `Harness::args`).
     pub file: Option<PathBuf>,
@@ -492,6 +500,14 @@ pub struct ConfirmModal {
     pub yes: bool,
 }
 
+pub struct BranchPickerModal {
+    pub set: usize,
+    pub entry: usize,
+    pub branches: Vec<String>,
+    pub filter: Filter,
+    pub list: ListState,
+}
+
 pub enum Modal {
     Options(OptionsModal),
     Guard(GuardModal),
@@ -501,6 +517,7 @@ pub enum Modal {
     Usage(UsagePanel),
     /// «Continuar en…» (tecla `c`).
     Handoff(HandoffModal),
+    BranchPicker(BranchPickerModal),
     /// Integraciones opt-in (tecla `I`): Agent Intercom y lo que requiera
     /// credenciales o tocar configuración de agentes.
     Integrations(IntegrationsModal),
@@ -571,6 +588,8 @@ pub struct App {
     pub quit: bool,
     pub run_here: Option<LaunchItem>,
     pub worker: Option<Sender<WorkerCmd>>,
+    /// Set que espera el resultado de un reescaneo antes de resolver sus ids.
+    pub(crate) pending_set_refresh: Option<usize>,
     pub started: Instant,
     last_click: Option<(Instant, ListId, usize)>,
     /// Estado del bypass global de permisos (`~/.claude/settings.json`).
@@ -650,6 +669,7 @@ impl App {
             quit: false,
             run_here: None,
             worker,
+            pending_set_refresh: None,
             started: Instant::now(),
             last_click: None,
             bypass: claude_settings::status().map_err(|e| format!("{e:#}")),
@@ -1080,6 +1100,120 @@ impl App {
         v
     }
 
+    pub(crate) fn branch_rows(branches: &[String], filter: &str) -> Vec<Option<String>> {
+        let words = util::filter_words(filter);
+        let mut rows = if words.is_empty() {
+            vec![None]
+        } else {
+            Vec::new()
+        };
+        rows.extend(branches.iter().filter_map(|branch| {
+            let folded = util::fold(branch);
+            words
+                .iter()
+                .all(|word| folded.contains(word))
+                .then(|| Some(branch.clone()))
+        }));
+        rows
+    }
+
+    fn open_branch_picker(&mut self, set: usize, entry: usize) {
+        let Some(e) = self.cfg.sets.get(set).and_then(|s| s.entries.get(entry)) else {
+            return;
+        };
+        let repo = paths::expand(&e.repo);
+        match crate::git::local_branches(&repo) {
+            Ok(branches) => {
+                let list = ListState {
+                    idx: 0,
+                    ..Default::default()
+                };
+                self.open_modal(Modal::BranchPicker(BranchPickerModal {
+                    set,
+                    entry,
+                    branches,
+                    filter: Filter::default(),
+                    list,
+                }));
+            }
+            Err(e) => self.toast(
+                ToastKind::Error,
+                format!("No se pudieron consultar las ramas: {e:#}"),
+            ),
+        }
+    }
+
+    fn branch_picker_key(&mut self, mut modal: BranchPickerModal, key: KeyEvent) {
+        if let Some(changed) = Self::filter_key(&mut modal.filter, &key) {
+            if changed {
+                let rows = Self::branch_rows(&modal.branches, modal.filter.text());
+                let keys: Vec<String> = rows
+                    .iter()
+                    .map(|b| b.as_deref().unwrap_or("\0").to_string())
+                    .collect();
+                modal.list.select(0, &keys);
+            }
+            self.modal = Some(Modal::BranchPicker(modal));
+            return;
+        }
+        let rows = Self::branch_rows(&modal.branches, modal.filter.text());
+        let keys: Vec<String> = rows
+            .iter()
+            .map(|b| b.as_deref().unwrap_or("\0").to_string())
+            .collect();
+        match key.code {
+            KeyCode::Esc if !modal.filter.text().is_empty() => modal.filter.clear(),
+            KeyCode::Esc | KeyCode::Backspace | KeyCode::Left => return,
+            KeyCode::Char('/') => modal.filter.editing = true,
+            KeyCode::Char('r') | KeyCode::F(5) => {
+                if let Some(e) = self
+                    .cfg
+                    .sets
+                    .get(modal.set)
+                    .and_then(|s| s.entries.get(modal.entry))
+                {
+                    match crate::git::local_branches(&paths::expand(&e.repo)) {
+                        Ok(branches) => modal.branches = branches,
+                        Err(e) => self.toast(
+                            ToastKind::Error,
+                            format!("No se pudieron consultar las ramas: {e:#}"),
+                        ),
+                    }
+                }
+            }
+            KeyCode::Up | KeyCode::Char('k') => modal.list.step(-1, &keys),
+            KeyCode::Down | KeyCode::Char('j') => modal.list.step(1, &keys),
+            KeyCode::PageUp => modal.list.step(-8, &keys),
+            KeyCode::PageDown => modal.list.step(8, &keys),
+            KeyCode::Enter | KeyCode::Right => {
+                let Some(branch) = rows.get(modal.list.idx).cloned() else {
+                    self.modal = Some(Modal::BranchPicker(modal));
+                    return;
+                };
+                if let Some(e) = self
+                    .cfg
+                    .sets
+                    .get_mut(modal.set)
+                    .and_then(|s| s.entries.get_mut(modal.entry))
+                {
+                    e.branch = branch.clone();
+                    if self.save_config() {
+                        self.toast(
+                            ToastKind::Success,
+                            branch.as_ref().map_or_else(
+                                || "Rama desanclada de la entrada".into(),
+                                |b| format!("Rama «{b}» anclada al set"),
+                            ),
+                        );
+                    }
+                }
+                return;
+            }
+            _ => {}
+        }
+        self.modal = Some(Modal::BranchPicker(modal));
+    }
+
     fn panel_keys(&self, p: Panel, filter: &str) -> Vec<String> {
         match p {
             Panel::Repos => self
@@ -1178,7 +1312,87 @@ impl App {
         self.push(Screen::Map {
             sel: None,
             window: 1,
+            set: None,
         });
+    }
+
+    fn open_selected_set_map(&mut self) {
+        let Some(index) = self.selected_set() else {
+            self.toast(
+                ToastKind::Info,
+                "Selecciona un set para ver su mapa de sesiones",
+            );
+            return;
+        };
+        let Some(set) = self.cfg.sets.get(index) else {
+            return;
+        };
+        self.push(Screen::Map {
+            sel: None,
+            window: 1,
+            set: Some(set.name.clone()),
+        });
+    }
+
+    /// Mapa global filtrado a las sesiones que claunch registró bajo este set.
+    pub fn graph_for_set(&mut self, window: usize, set: Option<&str>) -> Arc<Graph> {
+        let Some(set) = set else {
+            return self.graph(window);
+        };
+        let live: HashMap<String, LiveSession> = self
+            .live
+            .iter()
+            .filter(|(_, session)| session.set_name.as_deref() == Some(set))
+            .map(|(id, session)| (id.clone(), session.clone()))
+            .collect();
+        let member_ids: std::collections::HashSet<&str> = live.keys().map(String::as_str).collect();
+        // El constructor también analiza los historiales del catálogo para
+        // resolver nombres y enlaces. Si recibe el catálogo entero, puede
+        // asociar una conversación ajena al set con un nodo que sí pertenece.
+        // Conservamos solo las sesiones miembro y sus índices locales.
+        let sessions: Vec<_> = self
+            .catalog
+            .sessions
+            .iter()
+            .filter(|session| member_ids.contains(session.meta.id.as_str()))
+            .cloned()
+            .collect();
+        let by_id = sessions
+            .iter()
+            .enumerate()
+            .map(|(index, session)| (session.meta.id.clone(), index))
+            .collect();
+        let repo_keys: std::collections::HashSet<&str> = sessions
+            .iter()
+            .map(|session| session.repo_key.as_str())
+            .collect();
+        let repos: Vec<_> = self
+            .catalog
+            .repos
+            .iter()
+            .filter(|repo| repo_keys.contains(repo.key.as_str()))
+            .cloned()
+            .collect();
+        let repo_by_key = repos
+            .iter()
+            .enumerate()
+            .map(|(index, repo)| (repo.key.clone(), index))
+            .collect();
+        let catalog = Catalog {
+            sessions,
+            by_id,
+            repos,
+            repo_by_key,
+        };
+        let ms = MAP_WINDOWS[window.min(MAP_WINDOWS.len() - 1)].0;
+        Arc::new(graph::build(
+            &catalog,
+            &live,
+            &self.aliases,
+            self.now_ms(),
+            ms,
+            MAP_MAX_NODES,
+        ))
     }
 
     pub fn home_list(&mut self, p: Panel) -> &mut ListState {
@@ -1411,7 +1625,10 @@ impl App {
             KeyCode::Enter => self.activate_home(false),
             KeyCode::Char('o') => self.activate_home(true),
             KeyCode::Char('n') => self.new_set(),
-            KeyCode::Char('m') => self.open_map(),
+            // `m` siempre respeta el set seleccionado, aunque el foco esté en
+            // otro panel. El mapa global queda como acción explícita (`M`).
+            KeyCode::Char('m') => self.open_selected_set_map(),
+            KeyCode::Char('M') => self.open_map(),
             KeyCode::Char('B') => self.ask_bypass(),
             KeyCode::Char('I') => self.open_integrations(),
             KeyCode::Char('u') if !key.modifiers.contains(KeyModifiers::CONTROL) => {
@@ -1637,10 +1854,13 @@ impl App {
     }
 
     fn map_key(&mut self, screen: &mut Screen, key: KeyEvent) -> bool {
-        let Screen::Map { sel, window } = screen else {
+        let Screen::Map { sel, window, set } = screen else {
             return true;
         };
-        let g = self.graph(*window);
+        // Mantén las acciones del mapa dentro del mismo ámbito que el dibujo.
+        // Usar el grafo global aquí hacía que las flechas/Enter buscaran índices
+        // distintos de los nodos filtrados que ve el usuario en un mapa de set.
+        let g = self.graph_for_set(*window, set.as_deref());
         let n = g.nodes.len();
         let cur = sel.as_deref().and_then(|k| g.index_of(k));
         let mut step = |d: isize| {
@@ -1670,6 +1890,10 @@ impl App {
             KeyCode::Char('t') => {
                 *window = (*window + 1) % MAP_WINDOWS.len();
                 self.graph_cache = None;
+            }
+            KeyCode::Char('g') if set.is_some() => {
+                *set = None;
+                *sel = None;
             }
             KeyCode::Char('u') if !key.modifiers.contains(KeyModifiers::CONTROL) => {
                 self.open_limits_panel()
@@ -1797,6 +2021,31 @@ impl App {
                 self.open_limits_panel()
             }
             KeyCode::Char('a') => self.start_pick(set, None),
+            KeyCode::Char('b') => {
+                if let EdRow::Entry(i) = current {
+                    self.open_branch_picker(set, i);
+                }
+            }
+            KeyCode::Char('p') => {
+                if let EdRow::Entry(i) = current {
+                    let was_lead = self.cfg.sets[set].entries[i].lead;
+                    for (index, entry) in self.cfg.sets[set].entries.iter_mut().enumerate() {
+                        entry.lead = !was_lead && index == i;
+                    }
+                    if !self.save_config() {
+                        return true;
+                    }
+                    let title = entry_label(&self.cfg.sets[set].entries[i], &self.catalog);
+                    self.toast(
+                        ToastKind::Success,
+                        if was_lead {
+                            format!("Principal explícito quitado de «{title}»")
+                        } else {
+                            format!("«{title}» será el principal del set")
+                        },
+                    );
+                }
+            }
             KeyCode::Left | KeyCode::Right | KeyCode::Char(' ') | KeyCode::Enter
                 if matches!(
                     current,
@@ -2224,6 +2473,7 @@ impl App {
             Modal::Confirm(m) => self.confirm_key(m, key),
             Modal::Usage(m) => self.limits_panel_key(m, key),
             Modal::Handoff(m) => self.handoff_key(m, key),
+            Modal::BranchPicker(m) => self.branch_picker_key(m, key),
             Modal::Integrations(m) => self.integrations_key(m, key),
         }
     }
@@ -2598,6 +2848,7 @@ impl App {
                     label,
                     title,
                     harness,
+                    lead: false,
                     file,
                     shell: opts.shell.unwrap_or(self.default_shell()),
                     tab_color: Some(self.tab_color(harness)),
@@ -2632,6 +2883,8 @@ impl App {
                 let color =
                     entry_color.filter(|c| !c.eq_ignore_ascii_case(&self.tab_color(harness)));
                 let mut options = opts;
+                // Conserva configuraciones anteriores sin volver a pedir un nombre libre.
+                options.worktree = own.worktree.clone();
                 if options.shell == Some(self.default_shell()) {
                     options.shell = None;
                 }
@@ -2652,10 +2905,28 @@ impl App {
                         options.permission_mode = None;
                     }
                 }
+                let branch = ctx
+                    .replace
+                    .and_then(|i| self.cfg.sets.get(ctx.set)?.entries.get(i)?.branch.clone())
+                    .or_else(|| match &session {
+                        SessionRef::Id(id) => {
+                            let branch = self.catalog.session(id)?.meta.git_branch.clone()?;
+                            crate::git::local_branches(&paths::expand(&repo))
+                                .ok()?
+                                .contains(&branch)
+                                .then_some(branch)
+                        }
+                        _ => None,
+                    });
                 let entry = SetEntry {
                     repo,
                     cwd,
+                    branch,
                     session,
+                    lead: ctx
+                        .replace
+                        .and_then(|i| self.cfg.sets.get(ctx.set)?.entries.get(i))
+                        .is_some_and(|existing| existing.lead),
                     harness,
                     title,
                     tab_color: color,
@@ -2677,9 +2948,15 @@ impl App {
                     self.stack.pop();
                 }
                 self.pop();
+                let n = self.cfg.sets[ctx.set].entries.len();
+                let entry = ctx.replace.unwrap_or(n.saturating_sub(1));
+                let entry_row = self
+                    .editor_rows(ctx.set)
+                    .iter()
+                    .position(|r| *r == EdRow::Entry(entry))
+                    .unwrap_or(0);
                 if let Some(Screen::SetEditor { row, .. }) = self.stack.last_mut() {
-                    let n = self.cfg.sets[ctx.set].entries.len();
-                    *row = 3 + ctx.replace.unwrap_or(n.saturating_sub(1));
+                    *row = entry_row;
                 }
                 if saved {
                     self.toast(
@@ -2827,6 +3104,7 @@ impl App {
             label,
             title: s.meta.title().to_string(),
             harness,
+            lead: false,
             file: Some(s.meta.file.clone()),
             shell: opts.shell.unwrap_or(self.default_shell()),
             tab_color: Some(self.tab_color(harness)),
@@ -2885,6 +3163,7 @@ impl App {
             label: r.name.clone(),
             title: new_session_title(&r.name, harness),
             harness,
+            lead: false,
             file: None,
             shell: self.default_shell(),
             tab_color: Some(self.tab_color(harness)),
@@ -2904,6 +3183,13 @@ impl App {
     }
 
     pub fn launch_set(&mut self, set: usize) {
+        self.launch_set_after_refresh(set, true);
+    }
+
+    pub(crate) fn launch_set_after_refresh(&mut self, set: usize, allow_refresh: bool) {
+        if self.pending_set_refresh.is_some() {
+            return;
+        }
         let Some(s) = self.cfg.sets.get(set).cloned() else {
             return;
         };
@@ -2914,10 +3200,43 @@ impl App {
             );
             return;
         }
+        if allow_refresh
+            && self.pending_set_refresh.is_none()
+            && s.entries.iter().any(|entry| {
+                matches!(&entry.session, SessionRef::Id(id) if self.catalog.session(id).is_none())
+            })
+            && let Some(worker) = self.worker.as_ref()
+        {
+            if worker.send(WorkerCmd::Refresh).is_ok() {
+                self.pending_set_refresh = Some(set);
+                self.toast(
+                    ToastKind::Info,
+                    format!("Actualizando sesiones antes de abrir {}…", s.name),
+                );
+                return;
+            }
+        }
         let mut items = Vec::new();
         let mut skipped = Vec::new();
+        let mut recovered = Vec::new();
         for e in &s.entries {
-            let dir = e.launch_dir();
+            let dir = if let Some(branch) = &e.branch {
+                let repo_root = paths::expand(&e.repo);
+                let configured_dir = e.launch_dir();
+                let subdir = configured_dir
+                    .strip_prefix(&repo_root)
+                    .ok()
+                    .map(Path::to_path_buf);
+                match crate::git::ensure_branch_worktree(&repo_root, branch) {
+                    Ok(root) => subdir.map_or(root.clone(), |sub| root.join(sub)),
+                    Err(err) => {
+                        skipped.push(format!("{} · rama {branch} ({err})", folder_name(&e.repo)));
+                        continue;
+                    }
+                }
+            } else {
+                e.launch_dir()
+            };
             let repo_name = self
                 .catalog
                 .repo_for_path(&dir)
@@ -2939,11 +3258,26 @@ impl App {
                         .find(|x| x.meta.harness == e.harness && paths::key(&x.launch_cwd) == k)
                 }
                 SessionRef::Id(id) => match self.catalog.session(id) {
+                    Some(x)
+                        if e.branch.as_deref().is_some_and(|branch| {
+                            let current = x
+                                .meta
+                                .git_branch
+                                .clone()
+                                .or_else(|| crate::git::current_branch(&x.launch_cwd));
+                            current.as_deref() != Some(branch)
+                        }) =>
+                    {
+                        skipped.push(format!(
+                            "{repo_name} (la conversación pertenece a otra rama)"
+                        ));
+                        continue;
+                    }
                     Some(x) => Some(x),
                     None => {
                         let short: String = id.chars().take(8).collect();
-                        skipped.push(format!("{repo_name} (sesión {short} no encontrada)"));
-                        continue;
+                        recovered.push(format!("{repo_name} (sesión {short} no encontrada)"));
+                        None
                     }
                 },
             };
@@ -2963,10 +3297,17 @@ impl App {
                 Mode::New => with_defaults(e.options.clone(), &self.cfg.harness_defaults(harness)),
                 _ => e.options.clone(),
             };
+            let mut opts = opts;
+            if e.branch.is_some() {
+                // La rama seleccionada ya tiene su propio git worktree; evita
+                // que un flag antiguo del arnés cree un segundo worktree aparte.
+                opts.worktree = None;
+            }
             items.push(Planned {
                 cwd: dir,
                 label: repo_name,
                 harness,
+                lead: e.lead,
                 file: found.map(|x| x.meta.file.clone()),
                 fixed_title: e.title.is_some(),
                 title,
@@ -2983,6 +3324,15 @@ impl App {
         }
         if !skipped.is_empty() {
             self.toast(ToastKind::Warn, format!("Omitidas: {}", skipped.join(", ")));
+        }
+        if !recovered.is_empty() {
+            self.toast(
+                ToastKind::Warn,
+                format!(
+                    "Se abrirán sesiones nuevas para las entradas cuyo historial no aparece: {}",
+                    recovered.join(", ")
+                ),
+            );
         }
         if items.is_empty() {
             return;
@@ -3234,11 +3584,12 @@ impl App {
                             .collect();
                         l.select(idx, &keys);
                     }
-                    Some(Screen::Map { window, .. }) => {
+                    Some(Screen::Map { window, set, .. }) => {
                         if list == ListId::MapNodes {
                             let w = *window;
+                            let set = set.clone();
                             self.stack = stack;
-                            let g = self.graph(w);
+                            let g = self.graph_for_set(w, set.as_deref());
                             stack = std::mem::take(&mut self.stack);
                             if let (Some(node), Some(Screen::Map { sel, .. })) =
                                 (g.nodes.get(idx), stack.last_mut())
@@ -3299,11 +3650,13 @@ impl App {
                         .map(|(i, r)| SetEntry {
                             repo: r.root.to_string_lossy().into_owned(),
                             cwd: None,
+                            branch: None,
                             session: if i == 1 {
                                 SessionRef::New
                             } else {
                                 SessionRef::Latest
                             },
+                            lead: i == 0,
                             harness: Harness::Claude,
                             title: None,
                             tab_color: Some(super::theme::TAB_COLORS[i].0.into()),
@@ -3335,10 +3688,12 @@ impl App {
             "map" => self.stack.push(Screen::Map {
                 sel: None,
                 window: 1,
+                set: None,
             }),
             "map-week" => self.stack.push(Screen::Map {
                 sel: None,
                 window: 2,
+                set: None,
             }),
             "bypass" => self.ask_bypass(),
             "limits" => self.open_limits_panel(),
@@ -3927,7 +4282,9 @@ mod tests {
         let entry = |session: SessionRef, harness: Harness| SetEntry {
             repo: beta.to_string_lossy().into_owned(),
             cwd: None,
+            branch: None,
             session,
+            lead: false,
             harness,
             title: None,
             tab_color: None,
@@ -4399,7 +4756,9 @@ mod tests {
         let entry = |session: SessionRef| SetEntry {
             repo: beta.to_string_lossy().into_owned(),
             cwd: None,
+            branch: None,
             session,
+            lead: false,
             harness: Harness::Codex,
             title: None,
             tab_color: None,
@@ -4467,7 +4826,9 @@ mod tests {
         let entry = SetEntry {
             repo: beta.to_string_lossy().into_owned(),
             cwd: None,
+            branch: None,
             session: SessionRef::New,
+            lead: false,
             harness: Harness::Claude,
             title: None,
             tab_color: None,
@@ -4546,10 +4907,10 @@ mod tests {
         );
         // Lo que no cabe entero no sale: ningún atajo cortado a mitad.
         assert!(f.trim_end().ends_with("continuar en…"), "{f}");
-        assert!(footer(&mut app, 140).contains("bypass"));
+        assert!(footer(&mut app, 200).contains("bypass"));
         // Sin Claude, el bypass global (que es suyo) no se ofrece.
         app.env = Ok(test_env(&[Harness::Codex, Harness::Pi]));
-        assert!(!footer(&mut app, 140).contains("bypass"));
+        assert!(!footer(&mut app, 200).contains("bypass"));
     }
 
     #[test]

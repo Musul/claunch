@@ -114,7 +114,6 @@ pub struct Env {
     #[cfg_attr(not(windows), allow(dead_code))]
     pub git_bash: Option<PathBuf>,
     pub terminal: Terminal,
-    pub self_exe: PathBuf,
     pub general: General,
 }
 
@@ -182,8 +181,6 @@ impl Env {
             problems,
             git_bash,
             terminal,
-            self_exe: std::env::current_exe()
-                .context("no se pudo ubicar el ejecutable de claunch")?,
             general: general.clone(),
         })
     }
@@ -243,7 +240,9 @@ impl Env {
     /// Línea de comandos de la shell que ejecuta `claunch run <spec>`.
     #[cfg(windows)]
     fn shell_cmdline(&self, item: &LaunchItem, spec_path: &Path) -> anyhow::Result<Vec<String>> {
-        let exe = self.self_exe.to_string_lossy().into_owned();
+        let self_exe = paths::claunch_executable()
+            .context("no se pudo resolver un ejecutable vigente de claunch")?;
+        let exe = self_exe.to_string_lossy().into_owned();
         let spec = spec_path.to_string_lossy().into_owned();
         let keep = self.general.keep_shell_open;
         Ok(match item.shell {
@@ -260,7 +259,7 @@ impl Env {
                 body += &format!("cd {} 2>/dev/null\n", q(&paths::to_msys(&item.cwd)));
                 body += &format!(
                     "MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*' {} run {}\n",
-                    q(&paths::to_msys(&self.self_exe)),
+                    q(&paths::to_msys(&self_exe)),
                     q(&spec.replace('\\', "/"))
                 );
                 body += "rm -f -- \"$0\"\n";
@@ -304,6 +303,8 @@ impl Env {
     #[cfg(not(windows))]
     fn shell_cmdline(&self, item: &LaunchItem, spec_path: &Path) -> anyhow::Result<Vec<String>> {
         use crate::terminal::sh_quote as q;
+        let self_exe = paths::claunch_executable()
+            .context("no se pudo resolver un ejecutable vigente de claunch")?;
         let script = spec_path.with_extension("sh");
         let mut body = String::from("# claunch: arranque generado, se borra solo.\n");
         // Ctrl+C llega también a esta shell: sin trap, dash termina al salir
@@ -311,10 +312,13 @@ impl Env {
         // lo heredan los hijos (vuelve al valor por defecto en exec).
         body += "trap : INT\n";
         body += &format!("cd {} 2>/dev/null\n", q(&item.cwd.to_string_lossy()));
+        // Se resuelve otra vez al ejecutar el script por si el binario se
+        // reemplazó desde que se generó (por ejemplo, con un set abierto) y la
+        // ruta capturada de /proc/self/exe quedó con "(deleted)".
         body += &format!(
-            "{} run {}\n",
-            q(&self.self_exe.to_string_lossy()),
-            q(&spec_path.to_string_lossy())
+            "if [ -x {exe} ]; then CLAUNCH_BIN={exe}; else CLAUNCH_BIN=$(command -v claunch) || {{ echo 'claunch no está ejecutable y no se encontró en PATH' >&2; exit 127; }}; fi\n\"$CLAUNCH_BIN\" run {spec}\n",
+            exe = q(&self_exe.to_string_lossy()),
+            spec = q(&spec_path.to_string_lossy()),
         );
         body += "rm -f -- \"$0\"\n";
         if self.general.keep_shell_open {
@@ -647,11 +651,9 @@ fn run_spec(spec: &RunSpec, set_title: bool, markers: &Path) -> anyhow::Result<i
         .current_dir(&spec.cwd)
         .spawn()
         .with_context(|| format!("no se pudo ejecutar {}", spec.program.display()))?;
-    // Claude publica sus procesos; para el resto, claunch avisa de que la
-    // sesión está abierta mientras dure el proceso.
-    let marker = (spec.harness != Harness::Claude)
-        .then(|| crate::data::live::publish(markers, spec, child.id(), started_ms))
-        .flatten();
+    // Claude publica estado y sesión; el marcador de claunch complementa esa
+    // ficha con el set de origen. Para otros harness también aporta liveness.
+    let marker = crate::data::live::publish(markers, spec, child.id(), started_ms);
     let status = child.wait();
     if let Some(m) = marker {
         let _ = std::fs::remove_file(m);
@@ -785,7 +787,6 @@ mod tests {
             problems: BTreeMap::new(),
             git_bash: None,
             terminal: Terminal::Unavailable,
-            self_exe: PathBuf::from("claunch"),
             general: General::default(),
         }
     }

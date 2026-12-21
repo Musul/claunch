@@ -83,7 +83,8 @@ fn install() -> anyhow::Result<()> {
 
 /// Copia el ejecutable actual a `~/.local/bin` (si no se ejecuta ya desde ahí).
 fn install_binary() -> anyhow::Result<PathBuf> {
-    let src = std::env::current_exe()?;
+    let src = paths::claunch_executable()
+        .context("no se pudo resolver un ejecutable vigente de claunch")?;
     let dir = install_dir();
     let dst = dir.join(EXE);
     std::fs::create_dir_all(&dir)?;

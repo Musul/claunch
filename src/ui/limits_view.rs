@@ -927,7 +927,7 @@ mod tests {
         let on = |app: &App, screen: fn(&Screen) -> bool| app.stack.last().is_some_and(screen);
         // Mapa: se cierra y se sigue en él.
         app.stack.clear();
-        app.on_key(ch('m'));
+        app.on_key(ch('M'));
         assert!(on(&app, |s| matches!(s, Screen::Map { .. })));
         app.on_key(ch('u'));
         assert!(panel_open(&app));
