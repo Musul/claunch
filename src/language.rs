@@ -1,8 +1,8 @@
 //! Traducción de presentación optativa para respuestas completas del chat.
 //! Las credenciales se leen del entorno y nunca se guardan en la configuración.
 
-// La integración de presentación (chat/Agent Intercom) llega en una entrega
-// posterior; el módulo se mantiene completo y probado por unidades.
+// La traducción de respuestas se usa en el chat central (`src/chat/mod.rs`).
+// El módulo mantiene pruebas por unidades que no dependen de red.
 #![allow(dead_code)]
 
 use anyhow::{Context, bail};

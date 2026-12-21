@@ -98,7 +98,7 @@ sesiones tiene cada uno.
 |---|---|---|---|---|---|
 | **Claude Code** | `claude` | CLI, VS Code y Desktop | `claude -r <id>` | ✓ | modelo, permisos, nombre, worktree |
 | **Codex** | `codex` | CLI, VS Code y aplicación | `codex resume <id>` | ✓ | modelo, aprobación y sandbox |
-| **opencode 2.x** | `opencode` | las de su base de datos | `opencode --session <id>` | — | permisos (`--auto`) |
+| **opencode 2.x** | `opencode` | las de su base de datos | `opencode --session <id>` · `opencode mini --model …` | — | modelo (con `mini`), permisos (`--auto`) |
 | **Antigravity** | `agy` | CLI, aplicación e IDE | `agy --conversation <id>` | — | modelo, modo de permisos |
 | **Pi** | `pi` | las de `~/.pi/agent/sessions` | `pi --session <archivo>` | ✓ | modelo, herramientas, nombre |
 
@@ -122,9 +122,10 @@ Detalles de cada agente (qué se lee, qué flags se usan y qué no se puede hace
 | | |
 |---|---|
 | **Todas tus sesiones, ordenadas** | De los cinco agentes y de todas sus superficies (CLI, VS Code, aplicación de escritorio), agrupadas por repo y con la más reciente arriba. Título, agente, rama, PR y último prompt de un vistazo. |
-| **El agente que quieras, donde quieras** | En cada repo, `⇥` elige con qué agente se abre la sesión nueva, con su modelo y permisos predeterminados (`ctrl+s` en las opciones los guarda). Las existentes se reanudan con el suyo y con sus propias opciones (modelo, permisos, fork si lo admite). |
+| **El agente que quieras, donde quieras** | En cada repo, `⇥` elige con qué agente se abre la sesión nueva, con su modelo y permisos predeterminados (`ctrl+s` en las opciones los guarda). Las existentes se reanudan con el suyo y con sus propias opciones (modelo, permisos, fork si lo admite). El modelo se elige de un selector que combina opciones fijas, catálogo local, historial y sugerencia. |
 | **Los límites de todos tus agentes** | En la cabecera, cada agente con su porcentaje más apurado (o su consumo de hoy si no tiene límites); `u` abre el detalle con cada ventana y su hora de reinicio. Sin abrir `/usage` en cada uno. |
-| **Idioma fijado** (`L`) | Configura locale, exigencia e instrucción de idioma; se aplica al arrancar Claude/Pi/Codex CLI y en traspasos manuales. La traducción opt-in con Google se activa con una clave en el entorno, nunca guardada en `config.toml`. |
+| **Idioma fijado** (`L`) | Configura locale, exigencia e instrucción de idioma; se aplica al arrancar Claude/Pi/Codex CLI, en traspasos manuales y como prompt de cada turno en el chat central. La traducción opt-in de respuestas del chat con Google se activa con una clave en el entorno, nunca guardada en `config.toml`; `v` en el chat alterna original y traducción. |
+| **Chat central** (`i`) | Codex, Claude Code y OpenCode integrados en la propia TUI: conversaciones, envío de mensajes, herramientas y comandos con salida acotada, permisos de Codex, historial al reabrir, traducción opt-in y visor de salida de terminal (`l`). Pi y Antigravity se abren en su terminal. `i` en Inicio, Recientes o un repo abre o crea el chat. |
 | **Continuidad por umbrales** (opt-in) | Políticas por arnés en `config.toml`, apagadas por defecto: la vista de límites muestra estado, ventana, umbrales y destinos, y la TUI avisa una vez por transición. En esta entrega solo avisa; la transferencia automática se integrará con Agent Intercom. |
 | **Continuar en otro agente** (`c`) | ¿Se acabó la cuota o quieres otra opinión? Exporta la conversación a un Markdown y abre una sesión nueva de otro agente (o del mismo, limpia) que arranca leyéndola. |
 | **Busca en lo que pediste** (`/`) | El filtro encuentra una sesión por cualquier prompt que le escribiste, no solo por su título, y enseña el trozo donde está. |
@@ -169,12 +170,42 @@ En el editor, selecciona una entrada y pulsa `p` para designarla principal del
 set (se muestra con `★ principal` y se guarda como `lead = true`). Como máximo
 hay un principal explícito por set.
 
+### Chat central (`i`)
+
+`i` abre el chat central: a la izquierda, las conversaciones abiertas y las
+sesiones del catálogo; a la derecha, el historial, el compositor y el estado de
+procesos y comandos. Codex usa su App Server (`codex app-server`), Claude Code
+su CLI `--print` con `stream-json` y OpenCode `opencode run --format json` un
+proceso por turno. Pi y Antigravity siguen abriéndose en su terminal.
+
+- **Aprobaciones**: Codex permite aceptar (`a`) o rechazar (`d`) sus solicitudes
+  desde la vista. Claude Code usa `--permission-prompts none`: las acciones que
+  requieren aprobación interactiva se deniegan y se resuelven abriendo la
+  sesión en la terminal. OpenCode no muestra formularios de permiso en el chat;
+  si su modo necesita interacción, se resuelve en su terminal.
+- **Modelo**: al crear un chat se elige con el mismo selector de las opciones
+  (catálogo local consultado en segundo plano, modelos vistos en sesiones
+  recientes y sugerencia del agente).
+- **Ejecuciones**: los comandos observados se muestran con su estado, código de
+  salida cuando existe y salida reciente acotada a 64 KiB; se guardan en SQLite
+  con retención de 30 días (100 por sesión, 1 000 en total) y se rehidratan al
+  reabrir. Claude no publica el código de salida numérico de Bash.
+- **Salida de terminal (`l`)**: abre el visor del log PTY local de la sesión
+  (`r` actualiza, `↑↓`/`PgUp`/`PgDn` desplazan, `Esc` vuelve). La captura PTY es
+  solo Unix; en Windows el visor lo avisa.
+- **Traducción**: con `[language] auto_translate = true`, un locale y
+  `CLAUNCH_GOOGLE_TRANSLATE_API_KEY`, las respuestas del asistente se traducen
+  al terminar el turno; `v` alterna entre original y traducción. Desactivada por
+  defecto. Detalles y limitaciones en [docs/chat.md](docs/chat.md).
+
 ### Abrir con opciones
 
 Destino, shell, agente, reanudar o fork, modelo y permisos, con el comando
 resultante (`claude …`, `codex …`) a la vista antes de abrir. En una sesión
 nueva, modelo y permisos empiezan en los predeterminados del agente y `ctrl+s`
-guarda los que elijas como predeterminados.
+guarda los que elijas como predeterminados. El campo de modelo es un selector:
+ofrece las opciones fijas del agente, los modelos que descubre su catálogo local
+en segundo plano y los vistos en sesiones recientes.
 
 ![Modal de opciones de una sesión nueva, con ctrl+s para guardar los predeterminados](docs/img/options.png)
 
@@ -243,7 +274,8 @@ está en [docs/preflight.md](docs/preflight.md).
 | Pantalla | Qué muestra |
 |---|---|
 | Inicio | Repositorios, Recientes (sesiones de todos los agentes y superficies) y Sets. Arriba, los límites de cada agente y las sesiones en vivo |
-| Repo | «Nueva sesión» siempre primero (con el agente elegido) y luego sus sesiones, más recientes primero |
+| Repo | «Nueva sesión» siempre primero (con el agente elegido) y luego sus sesiones, más recientes primero; `i` abre o crea el chat |
+| Chat central (`i`) | Conversaciones abiertas y sesiones; chat integrado para Codex, Claude y OpenCode, estado de procesos y comandos, traducción opt-in y vuelta al historial |
 | Mapa (`m` / `M`) | `m` abre el mapa de sesiones activas del set seleccionado y sus conexiones; `M` abre el mapa general y `g` cambia al general. Última hora, 24 h o 7 días (`t` cambia), detalle de estado, subagentes y mensajes por conexión |
 | Set | Nombre, diseño (pestañas / paneles / ventanas), entradas (con su rama anclada y principal), vista previa del diseño y estimación de contexto |
 
@@ -252,13 +284,18 @@ está en [docs/preflight.md](docs/preflight.md).
 `↑↓`/`jk` mover · `⏎` abrir · `o` abrir con opciones (`ctrl+s` dentro: guardar
 modelo y permisos como predeterminados) · `⇥`/`←→`/`1 2 3` panel · `⇥` en un
 repo: agente de «Nueva sesión» · `/` filtrar (⏎ abre) · `u` límites de todos los
-agentes · `L` idioma · `I` integraciones opt-in · `c` continuar la sesión en
-otro agente · `m` mapa del set seleccionado
+agentes · `i` chat central · `L` idioma · `I` integraciones opt-in · `c`
+continuar la sesión en otro agente · `m` mapa del set seleccionado
 · `M` mapa general · `n` nuevo set · `e` editar set · `d` borrar ·
 `a` añadir sesión al set · `b` anclar rama · `p` principal del set · `⇧↑↓`
 reordenar · `B` bypass global de Claude · `r` reescanear · `?` ayuda · `q`
-salir. En el mapa de un set, `g` cambia al mapa general. Ratón: click, doble
-click y rueda.
+salir. En el mapa de un set, `g` cambia al mapa general. En el chat: `↑↓`
+elige sesión o conversación, `⏎` abre o envía, `n` nuevo chat, `i` abre la
+sesión en el chat, `o` la abre en su terminal, `l` muestra la salida de
+terminal, `v` alterna original/traducción, `a`/`d` aprueban o rechazan permisos
+de Codex, `Ctrl+Enter` agrega línea, `Ctrl+X` o `Ctrl+C` interrumpe el turno y
+`Esc` vuelve. En el visor de salida (`l`): `r` actualiza, `↑↓`/`PgUp`/`PgDn`
+desplazan y `Esc` cierra. Ratón: click, doble click y rueda.
 
 ### Filtrar y buscar en los prompts
 
@@ -368,6 +405,11 @@ sesión no se aplican: sigue con su modelo y sus permisos.
 - **Mapa**: se construye solo con archivos locales (`~/.claude/projects/*.jsonl`
   y `~/.claude/sessions/`). Del contenido de los mensajes entre sesiones no se
   guarda nada: solo quién habló con quién y cuándo.
+- **Chat central**: las ejecuciones de comandos observadas se guardan en
+  `runtime/supervisor.sqlite3` (comando saneado y salida reciente hasta 64 KiB),
+  con retención de 30 días; tus mensajes se envían al CLI del agente que elijas
+  y los historiales se leen de sus almacenes locales. La traducción solo hace
+  red si activas `auto_translate` y configuras la clave de Google en el entorno.
 - Ninguna otra conexión de red. Los archivos `.key` de `~/.claude/sessions` no se abren.
 
 ## Configuración
@@ -566,6 +608,8 @@ Para ensayar sin publicar (p. ej. tras tocar `release.yml`): Actions → release
 
 - `src/harness/`: un módulo por agente (dónde guarda sus datos, cómo se indexan sus sesiones y con qué argumentos se lanza) y la interfaz común.
 - `src/data/`: índice de sesiones, repos, sesiones vivas, sesiones abiertas fuera (`external.rs`, `procs.rs`), límites (`limits/`), índice de prompts (`prompt_index.rs`) y grafo (`graph.rs`).
+- `src/chat/`: chat central: bucle de conversación, eventos, ejecuciones y adaptadores de Codex, Claude Code y OpenCode.
+- `src/model_catalog.rs`: descubrimiento acotado de modelos disponibles por agente.
 - `src/handoff/`: «Continuar en…»: lectores de cada agente, Markdown, plantillas del primer prompt y registro.
 - `src/launch.rs`: Windows Terminal y `claunch run`.
 - `src/terminal.rs`: Linux, tmux o emulador gráfico.
@@ -574,7 +618,7 @@ Para ensayar sin publicar (p. ej. tras tocar `release.yml`): Actions → release
 - `install.ps1` / `install.sh`: instaladores de un comando (Windows / Linux).
 - `assets/`: icono del ejecutable (`claunch.ico`, `claunch.res`) y el script que los genera; `build.rs` lo enlaza en Windows.
 - `legacy/cc.sh`: la función `cc` de Git Bash anterior.
-- `docs/`: capturas (`img/`), agentes compatibles (`agentes.md`), límites (`limites.md`), continuidad (`continuidad.md`), idioma y traducción (`idioma.md`), traspaso (`traspaso.md`), sesiones abiertas fuera (`sesiones-externas.md`), supervisor (`supervisor.md`), preflight (`preflight.md`), integraciones opt-in (`integraciones.md`), diagnóstico del problema de `/resume` y memoria asociada.
+- `docs/`: capturas (`img/`), agentes compatibles (`agentes.md`), chat central (`chat.md`), límites (`limites.md`), continuidad (`continuidad.md`), idioma y traducción (`idioma.md`), traspaso (`traspaso.md`), sesiones abiertas fuera (`sesiones-externas.md`), supervisor (`supervisor.md`), preflight (`preflight.md`), integraciones opt-in (`integraciones.md`), diagnóstico del problema de `/resume` y memoria asociada.
 
 ## Integraciones opt-in (`I`)
 

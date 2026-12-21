@@ -30,7 +30,7 @@ pub const INFO: Info = Info {
     fork: true,
     name: true,
     worktree: false,
-    model: ModelInput::Free("anthropic/claude-sonnet-5-5"),
+    model: ModelInput::Suggested("anthropic/claude-sonnet-5-5"),
     // Pi no tiene permisos interactivos ni sandbox: son perfiles de herramientas.
     permissions: &[
         Perm {
@@ -560,7 +560,7 @@ mod tests {
         assert_eq!(INFO.permissions.first().map(|p| p.value), Some(""));
         let values: Vec<_> = INFO.permissions.iter().map(|p| p.value).collect();
         assert_eq!(values, ["", "read-only", "no-tools"]);
-        assert!(matches!(INFO.model, ModelInput::Free(_)));
+        assert!(matches!(INFO.model, ModelInput::Suggested(_)));
     }
 
     #[test]

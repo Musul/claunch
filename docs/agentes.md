@@ -25,9 +25,14 @@ scripts; `--installed` da solo los nombres de los instalados, sin indexar nada).
   las sesiones **nuevas** de ese agente (`⏎` en «Nueva sesión», entradas de set
   que abren una sesión nueva y sin modelo ni permisos propios, y «Continuar
   en…»). `ctrl+s` en las opciones de una sesión nueva guarda los elegidos (un
-  campo en blanco los borra). Al reanudar o bifurcar no se aplican. Solo valen
-  los campos que el agente admite (opencode no tiene modelo, por ejemplo); un
-  modo de permisos que el agente no conoce se pasa tal cual.
+  campo en blanco los borra). Al reanudar o bifurcar no se aplican. El modelo se
+  elige en un selector que combina las opciones fijas del agente, el catálogo
+  local consultado en segundo plano, los modelos vistos en sesiones recientes y
+  una sugerencia inicial. Solo valen los campos que el agente admite; un modo
+  de permisos que el agente no conoce se pasa tal cual.
+- **Chat central** (`i`): Codex, Claude Code y OpenCode tienen adaptadores
+  integrados; Pi y Antigravity siguen abriéndose en su terminal. Detalles de
+  transporte, permisos, traducción opt-in y salida en [chat.md](chat.md).
 - **Sesión nueva**: en la pantalla de un repo, `⇥` elige el agente y `⏎` la abre.
   `general.default_harness` fija el agente inicial; sin esa clave es el primero
   instalado, en el orden Claude Code, Codex, opencode, Antigravity y Pi.
@@ -93,6 +98,11 @@ scripts; `--installed` da solo los nombres de los instalados, sin indexar nada).
 - **Traspaso**: como origen, el `.jsonl` de la sesión siguiendo la cadena de
   mensajes; como destino, id fijado de antemano, el título del origen como
   nombre y acceso solo a la carpeta del traspaso (`--add-dir`).
+- **Chat central**: `claude --print` con entrada y salida `stream-json`, más
+  `--permission-prompts none`: las acciones que piden aprobación interactiva se
+  deniegan y se resuelven abriendo la sesión en la terminal. El historial se lee
+  del transcript local sin razonamiento ni salidas extensas; el modelo se elige
+  en el modal del chat y la traducción es opt-in.
 
 ## Codex (`codex`)
 
@@ -111,7 +121,7 @@ scripts; `--installed` da solo los nombres de los instalados, sin indexar nada).
   primer prompt.
 - **Lanzamiento**: nueva `codex`, reanudar `codex resume <id>`, fork
   `codex fork <id>`. Codex no deja fijar el id ni el nombre de una sesión nueva.
-- **Opciones**: modelo (`--model`, texto libre) y permisos:
+- **Opciones**: selector de modelo (catálogo local, historial y sugerencias) y permisos:
 
   | Modo | Flags |
   |---|---|
@@ -127,6 +137,10 @@ scripts; `--installed` da solo los nombres de los instalados, sin indexar nada).
   (`npm install -g @openai/codex`) o fija la ruta en `[harness.codex] command`.
 - **En vivo**: «trabajando» es un turno empezado y sin terminar en el rollout.
   Codex no guarda cuándo espera una aprobación.
+- **Chat central**: `codex app-server --listen stdio://` por conversación, con
+  reanudación por hilo, texto incremental, herramientas, comandos con salida
+  acotada a 64 KiB, código de salida y aprobaciones que se responden con `a`/`d`
+  desde la vista. Las ejecuciones observadas se guardan en SQLite.
 - **Fuera de claunch** (`ext`): cuando el proceso `codex` es el único que tiene
   bloqueado el lock de ese hilo. Con su servidor compartido (daemon) el lock es
   del daemon y no se marca; `codex resume <id>` por sí solo tampoco basta.
@@ -150,10 +164,17 @@ scripts; `--installed` da solo los nombres de los instalados, sin indexar nada).
   subagentes (sesiones hijas) y las archivadas. Muestra título, carpeta, primer y
   último prompt, número de prompts y modelo (`proveedor/modelo#variante`). La
   base no guarda rama git ni desde dónde se creó la sesión.
-- **Lanzamiento**: nueva `opencode`, reanudar `opencode --session <id>`.
-- **Opciones**: permisos «por defecto» o «auto» (`--auto`: aprueba lo que no esté
-  denegado). La interfaz de opencode no admite por línea de comandos fork,
-  modelo, nombre ni worktree, así que claunch no los ofrece.
+- **Lanzamiento**: nueva `opencode`, reanudar `opencode --session <id>`; si se
+  elige modelo, `opencode mini --model <proveedor/modelo>` (la TUI raíz no
+  admite `--model`).
+- **Opciones**: selector de modelo (catálogo local, historial y sugerencias) y
+  permisos «por defecto» o «auto» (`--auto`: aprueba lo que no esté denegado).
+  La interfaz de opencode no admite por línea de comandos fork, nombre ni
+  worktree, así que claunch no los ofrece.
+- **Chat central**: `opencode run --format json` con un proceso por turno,
+  reanudación por `--session` y modelo opcional con `--model`; el historial se
+  lee de los mensajes visibles de su base SQLite. No muestra formularios de
+  permiso: si el modo necesita interacción, se resuelve en la terminal.
 - **Ejecutable**: `opencode` del `PATH`; si no está, `~/.opencode/bin/opencode`
   (donde lo deja su instalador).
 - **Versiones**: solo opencode 2.x (tabla `session_v2`). Con una base de otra
@@ -183,9 +204,9 @@ scripts; `--installed` da solo los nombres de los instalados, sin indexar nada).
   antiguas no son legibles: se listan solo con lo que dice el índice.
 - **Lanzamiento**: nueva `agy`, reanudar `agy --conversation <id>`. No hay fork,
   nombre, worktree ni id fijado por línea de comandos.
-- **Opciones**: modelo (`--model`, un id de `agy models`) y permisos:
-  `accept-edits`, `auto` y `plan` (`--mode`), o `bypass`
-  (`--dangerously-skip-permissions`).
+- **Opciones**: modelo (`--model`, elegido de `agy models` y del historial
+  reciente) y permisos: `accept-edits`, `auto` y `plan` (`--mode`), o `bypass`
+  (`--dangerously-skip-permissions`). Sin chat central: se abre en su terminal.
 - **Ejecutable**: `~/.gemini/bin/agy` (el que mantiene al día su actualizador);
   si no existe, el del `PATH` o `~/.local/bin/agy`. Ese puede ser un `agy`
   1.0.x, que no tiene `--mode`: al abrir una sesión con uno de esos modos,
@@ -217,9 +238,11 @@ scripts; `--installed` da solo los nombres de los instalados, sin indexar nada).
   contenido nulo no se listan, igual que en Pi.
 - **Lanzamiento**: nueva `pi --session-id <uuid>` (claunch fija el id), reanudar
   `pi --session <archivo .jsonl>`, fork `pi --fork <archivo> --session-id <uuid>`.
-- **Opciones**: modelo (`--model proveedor/modelo`), nombre (`--name`) y perfil de
-  herramientas. Pi no tiene permisos ni sandbox: «solo lectura» deja `read`,
-  `grep`, `find` y `ls` (`--tools`) y «sin herramientas» usa `--no-tools`.
+- **Opciones**: modelo (`--model proveedor/modelo`, elegido de `pi --list-models`
+  y del historial reciente), nombre (`--name`) y perfil de herramientas. Pi no
+  tiene permisos ni sandbox: «solo lectura» deja `read`, `grep`, `find` y `ls`
+  (`--tools`) y «sin herramientas» usa `--no-tools`. Sin chat central: se abre
+  en su terminal.
 - **Qué no se puede**: sin worktree ni rama git (Pi no las guarda). El número de prompts
   cuenta todas las ramas de `/tree`. No se ven las sesiones que un proyecto
   guarda en su propia carpeta (`sessionDir` relativo o `.pi/settings.json`).

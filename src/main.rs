@@ -1,6 +1,7 @@
 //! claunch — launcher TUI de repos y sesiones de agentes de código: Claude
 //! Code, Codex, opencode, Antigravity y Pi.
 
+mod chat;
 mod claude_settings;
 mod config;
 mod continuity;
@@ -12,6 +13,7 @@ mod integrations;
 mod language;
 mod launch;
 mod log;
+mod model_catalog;
 mod paths;
 mod preflight;
 mod runtime;

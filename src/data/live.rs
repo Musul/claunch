@@ -401,6 +401,24 @@ pub fn process_snapshot(session_id: &str) -> Option<Vec<TrackedProcess>> {
     found
 }
 
+/// Añade el id de conversación cuando un arnés lo devuelve tras inicializarse.
+pub fn link_session(path: &Path, session_id: &str) {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return;
+    };
+    let Ok(mut marker) = serde_json::from_str::<Marker>(&text) else {
+        return;
+    };
+    marker.session_id = Some(session_id.to_string());
+    if let Err(err) = write_marker(path, &marker) {
+        crate::warn_log!("live: no se pudo vincular el chat a la sesión: {err:#}");
+        return;
+    }
+    if let Err(err) = crate::data::process_history::archive(&marker) {
+        crate::warn_log!("live: no se pudo archivar el vínculo de conversación: {err:#}");
+    }
+}
+
 /// Finaliza y archiva el inventario antes de borrar el marcador al terminar el
 /// proceso raíz. Los procesos descendientes que siguen vivos quedan separados.
 pub fn finish_marker(path: &Path, exit_code: Option<i32>) {

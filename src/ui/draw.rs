@@ -1,10 +1,14 @@
 //! Dibujo de pantallas, modales y avisos.
 
+use std::collections::HashMap;
+
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Margin, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Borders, Paragraph, Wrap};
+use ratatui::widgets::{
+    Block, BorderType, Borders, List, ListItem, ListState as RatatuiListState, Paragraph, Wrap,
+};
 
 use super::app::*;
 use super::theme::{self, *};
@@ -60,6 +64,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         Some(Screen::Map { sel, window, set }) => {
             draw_map(f, app, body, sel, *window, set.as_deref())
         }
+        Some(Screen::Chat { row }) => draw_chat(f, app, body, *row),
     }
     app.stack = stack;
     draw_footer(f, app, footer);
@@ -74,6 +79,327 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         draw_modal(f, app, area);
     }
     app.fx.process(f.buffer_mut(), area);
+}
+
+fn draw_chat(f: &mut Frame, app: &mut App, area: Rect, selected_row: usize) {
+    let [nav, conversation] =
+        Layout::horizontal([Constraint::Percentage(30), Constraint::Percentage(70)]).areas(area);
+    let mut items = app
+        .chat
+        .conversations
+        .iter()
+        .map(|chat| {
+            let tag = chat.harness.tag();
+            ListItem::new(Line::from(vec![
+                Span::styled(
+                    format!("{tag:<7}"),
+                    Style::new().fg(theme::harness_color(chat.harness)),
+                ),
+                Span::raw(chat.title.chars().take(26).collect::<String>()),
+                Span::styled(" [abierto]", faint()),
+            ]))
+        })
+        .collect::<Vec<_>>();
+    let sessions = app
+        .catalog
+        .sessions
+        .iter()
+        .filter(|session| {
+            !app.chat
+                .conversations
+                .iter()
+                .any(|chat| chat.thread_id.as_deref() == Some(session.meta.id.as_str()))
+        })
+        .take(300)
+        .collect::<Vec<_>>();
+    items.extend(sessions.iter().map(|session| {
+        let tag = session.meta.harness.tag();
+        let title = session.meta.title();
+        let name = if title.chars().count() > 34 {
+            format!("{}…", title.chars().take(31).collect::<String>())
+        } else {
+            title.to_string()
+        };
+        let support = if matches!(
+            session.meta.harness,
+            Harness::Codex | Harness::Claude | Harness::Opencode
+        ) {
+            "[chat]"
+        } else {
+            "[externo]"
+        };
+        ListItem::new(Line::from(vec![
+            Span::styled(
+                format!("{tag:<7}"),
+                Style::new().fg(theme::harness_color(session.meta.harness)),
+            ),
+            Span::raw(name),
+            Span::styled(format!(" {support}"), faint()),
+        ]))
+    }));
+    let mut state = RatatuiListState::default();
+    if !items.is_empty() {
+        state.select(Some(selected_row.min(items.len() - 1)));
+    }
+    let count = items.len();
+    let nav_block = Block::bordered().title(" Chats y sesiones ");
+    let nav_inner = nav_block.inner(nav);
+    f.render_stateful_widget(
+        List::new(items)
+            .block(nav_block)
+            .highlight_style(Style::new().fg(BG).bg(ACCENT).add_modifier(Modifier::BOLD)),
+        nav,
+        &mut state,
+    );
+    if app.modal.is_none() && count > 0 {
+        app.hits.push(Hit {
+            list: ListId::ChatRows,
+            rect: nav_inner,
+            idx: None,
+            offset: 0,
+            item_h: 1,
+            count,
+        });
+    }
+
+    let [transcript, composer, status_area] = Layout::vertical([
+        Constraint::Fill(1),
+        Constraint::Length(5),
+        Constraint::Length(2),
+    ])
+    .areas(conversation);
+    if let Some(chat) = app.chat.selected() {
+        let title = format!(" {} · {} ", chat.title, chat.cwd.display());
+        let mut lines = Vec::new();
+        lines.extend(
+            chat.messages
+                .iter()
+                .enumerate()
+                .flat_map(|(index, message)| {
+                    let translation_failed = chat.translation_failed(index);
+                    let strict_translation = app.cfg.language.auto_translate
+                        && message.role == chat.assistant_role
+                        && chat.show_translation
+                        && message.translation.is_none()
+                        && !translation_failed;
+                    let displayed = if strict_translation {
+                        "Respuesta original oculta mientras se traduce. Pulsa v para verla."
+                    } else if chat.show_translation {
+                        message.translation.as_deref().unwrap_or(&message.text)
+                    } else {
+                        &message.text
+                    };
+                    let role = if strict_translation {
+                        format!("{} · traducción pendiente", message.role)
+                    } else if translation_failed && chat.show_translation {
+                        format!("{} · traducción falló; original", message.role)
+                    } else if chat.show_translation && message.translation.is_some() {
+                        format!("{} · traducción", message.role)
+                    } else {
+                        message.role.clone()
+                    };
+                    std::iter::once(Line::from(Span::styled(format!("{role}:"), bold(ACCENT))))
+                        .chain(displayed.lines().map(|line| Line::from(line.to_string())))
+                        .chain(std::iter::once(Line::raw("")))
+                }),
+        );
+        let max_scroll = lines
+            .len()
+            .saturating_sub(transcript.height.saturating_sub(2) as usize);
+        let scroll = max_scroll
+            .saturating_sub(app.chat.scroll)
+            .min(u16::MAX as usize) as u16;
+        f.render_widget(
+            Paragraph::new(lines)
+                .block(Block::bordered().title(title))
+                .wrap(Wrap { trim: false })
+                .scroll((scroll, 0)),
+            transcript,
+        );
+        let composer_text = if app.chat.compose.is_empty() {
+            "Escribe un mensaje…"
+        } else {
+            &app.chat.compose
+        };
+        f.render_widget(
+            Paragraph::new(composer_text)
+                .block(Block::bordered().title(" Mensaje · Ctrl+Enter agrega línea "))
+                .wrap(Wrap { trim: false }),
+            composer,
+        );
+        let (process_status, processes_running) = chat_process_status(
+            &app.live,
+            &app.catalog,
+            &chat.executions,
+            chat.thread_id.as_deref(),
+            status_area.width as usize,
+        );
+        if processes_running {
+            app.needs_tick = true;
+        }
+        f.render_widget(
+            Paragraph::new(vec![
+                Line::from(Span::styled(chat.status.as_str(), dim())),
+                Line::from(Span::styled(
+                    util::truncate(&process_status, status_area.width as usize),
+                    faint(),
+                )),
+            ]),
+            status_area,
+        );
+    } else {
+        f.render_widget(Paragraph::new(vec![
+            Line::from(Span::styled("Chat centralizado", bold(ACCENT))),
+            Line::raw(""),
+            Line::raw("Elige una sesión para reanudarla en claunch o pulsa n para crear un chat nuevo."),
+            Line::raw("Codex, Claude Code y OpenCode tienen chat integrado; Pi y Antigravity se abren en su terminal."),
+        ]).block(Block::bordered().title(" Conversación ")).wrap(Wrap { trim: true }), transcript);
+        f.render_widget(
+            Paragraph::new("n nuevo chat · Enter abrir · i integrar · Esc volver")
+                .block(Block::bordered().title(" Mensaje ")),
+            composer,
+        );
+        f.render_widget(
+            Paragraph::new(vec![
+                Line::from(Span::styled(app.chat.status.as_str(), dim())),
+                Line::from(Span::styled("Procesos: selecciona una sesión", faint())),
+            ]),
+            status_area,
+        );
+    }
+}
+
+fn chat_process_status(
+    live_sessions: &HashMap<String, crate::data::LiveSession>,
+    catalog: &crate::data::Catalog,
+    executions: &[crate::chat::CommandExecution],
+    thread_id: Option<&str>,
+    width: usize,
+) -> (String, bool) {
+    let Some(thread_id) = thread_id else {
+        return (
+            "Procesos: esperando identificación de la sesión".into(),
+            false,
+        );
+    };
+    let live = live_sessions.get(thread_id);
+    let archived = catalog.session(thread_id);
+    let processes = live
+        .map(|session| session.processes.as_slice())
+        .filter(|processes| !processes.is_empty())
+        .or_else(|| archived.map(|session| session.processes.as_slice()))
+        .unwrap_or_default();
+    let running = processes
+        .iter()
+        .filter(|process| process.state == "running")
+        .count();
+    let lost_on_restart = processes
+        .iter()
+        .filter(|process| {
+            archived
+                .is_some_and(|session| process_lost_on_restart(&session.process_events, process))
+        })
+        .count();
+    let latest_execution = executions
+        .iter()
+        .rev()
+        .find(|execution| matches!(execution.status.as_str(), "inProgress" | "running"))
+        .or_else(|| executions.last());
+    if processes.is_empty() {
+        if let Some(execution) = latest_execution {
+            return (
+                command_execution_label(execution, width),
+                matches!(execution.status.as_str(), "inProgress" | "running"),
+            );
+        }
+        return ("Procesos observados: ninguno".into(), false);
+    }
+    let mut recent = processes.iter().rev().take(3).map(|process| {
+        let state = match process.state.as_str() {
+            "running" => "activo",
+            "ended"
+                if archived.is_some_and(|session| {
+                    process_lost_on_restart(&session.process_events, process)
+                }) =>
+            {
+                "proceso local perdido al reiniciar; remoto sin comprobar"
+            }
+            "ended" => "finalizó",
+            "detached" => "separado",
+            _ => process.state.as_str(),
+        };
+        let exit = process
+            .exit_code
+            .map(|code| format!(" · exit {code}"))
+            .unwrap_or_default();
+        let activity_ms = if process.state == "ended" {
+            process.ended_ms.unwrap_or(process.last_seen_ms)
+        } else {
+            process.last_seen_ms
+        };
+        let activity_label = if process.state == "ended" {
+            "fin"
+        } else {
+            "visto"
+        };
+        let activity_time = util::relative_time(activity_ms, util::now_ms());
+        format!(
+            "{} {state} · pid {}{exit} · {activity_label} {activity_time}",
+            process.name, process.pid,
+        )
+    });
+    let first = recent.next().unwrap_or_default();
+    let details = std::iter::once(first)
+        .chain(recent)
+        .collect::<Vec<_>>()
+        .join(" | ");
+    if let Some(execution) = latest_execution {
+        (
+            command_execution_label(execution, width),
+            running > 0 || matches!(execution.status.as_str(), "inProgress" | "running"),
+        )
+    } else {
+        (
+            format!(
+                "Procesos observados: {details} · {lost_on_restart} procesos locales perdidos al reiniciar; estado remoto sin comprobar"
+            ),
+            running > 0,
+        )
+    }
+}
+
+fn command_execution_label(execution: &crate::chat::CommandExecution, width: usize) -> String {
+    let state = match execution.status.as_str() {
+        "inProgress" | "running" => "ejecutándose",
+        "completed" if execution.exit_code.is_some_and(|code| code != 0) => "falló",
+        "completed" => "finalizó",
+        "failed" => "falló",
+        "declined" => "rechazado",
+        "interrupted" => "interrumpido",
+        other => other,
+    };
+    let exit = execution
+        .exit_code
+        .map(|code| format!(" · exit {code}"))
+        .unwrap_or_default();
+    let duration = execution
+        .duration_ms
+        .map(|ms| format!(" · {:.1}s", ms as f64 / 1000.0))
+        .unwrap_or_default();
+    let prefix = "Comando: ";
+    let observed = execution
+        .ended_ms
+        .or(execution.started_ms)
+        .map(|ms| format!(" · {}", util::relative_time(ms, util::now_ms())))
+        .unwrap_or_default();
+    let suffix = format!(" · {state}{exit}{duration}{observed}");
+    let command_width = width
+        .saturating_sub(util::width(prefix))
+        .saturating_sub(util::width(&suffix));
+    format!(
+        "{prefix}{}{suffix}",
+        util::truncate(&execution.command, command_width)
+    )
 }
 
 // ---------------------------------------------------------------- marco
@@ -262,6 +588,11 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
             ("esc", "volver"),
         ],
         (Some(Modal::Integrations(m)), _) => super::integrations_view::hints(m),
+        (Some(Modal::OutputLog(_)), _) => vec![
+            ("↑↓", "desplazar"),
+            ("r", "actualizar salida"),
+            ("esc", "cerrar"),
+        ],
         (Some(Modal::Language(_)), _) => vec![
             ("↑↓", "campo"),
             ("←→/espacio", "activar"),
@@ -306,6 +637,7 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
                 ("e", "editar"),
                 ("n", "nuevo"),
                 ("d", "borrar"),
+                ("i", "chat central"),
                 ("L", "idioma"),
                 ("⇥", "panel"),
                 ("/", "filtrar"),
@@ -317,6 +649,7 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
                     ("↑↓", "mover"),
                     ("⏎", "abrir"),
                     ("o", "opciones"),
+                    ("i", "chat central"),
                     ("⇥", "panel"),
                     ("/", "filtrar"),
                     ("m", "mapa del set"),
@@ -347,6 +680,7 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
                     ("↑↓", "mover"),
                     ("⏎", "abrir"),
                     ("o", "opciones"),
+                    ("i", "chat central"),
                     ("/", "filtrar"),
                     ("r", "refrescar"),
                     ("esc", "volver"),
@@ -375,6 +709,19 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
                 ("esc", "volver"),
             ]
         }
+        (None, Some(Screen::Chat { .. })) => vec![
+            ("↑↓", "sesiones"),
+            ("⏎", "abrir/enviar"),
+            ("o", "abrir externo"),
+            ("n", "nuevo chat"),
+            ("i", "integrar"),
+            ("l", "salida"),
+            ("Ctrl+⏎", "nueva línea"),
+            ("Ctrl+x", "interrumpir"),
+            ("v", "original/traducción"),
+            ("a/d", "aprobar/rechazar"),
+            ("esc", "volver"),
+        ],
         (None, Some(Screen::SetEditor { row, set, .. })) => {
             let entry_selected = app
                 .editor_rows(*set)
@@ -2120,9 +2467,46 @@ fn draw_modal(f: &mut Frame, app: &mut App, area: Rect) {
         Modal::BranchPicker(m) => draw_branch_picker(f, area, app, m),
         Modal::Language(m) => draw_language(f, area, m),
         Modal::Integrations(m) => super::integrations_view::draw_modal(f, area, m),
+        Modal::OutputLog(m) => draw_output_log(f, area, m),
     };
     app.fx.modal(rect);
     app.modal = Some(modal);
+}
+
+fn draw_output_log(f: &mut Frame, area: Rect, modal: &OutputLogModal) -> Rect {
+    let rect = widgets::centered(area, 112, 26.min(area.height.saturating_sub(2)));
+    let title = Line::from(vec![
+        Span::styled(" ▤ ", bold(ACCENT)),
+        Span::styled(
+            format!("Salida de terminal · {}", modal.session),
+            bold(TEXT),
+        ),
+    ]);
+    let inner = widgets::modal_frame(f, rect, title, ACCENT);
+    let mut lines = vec![Line::from(Span::styled(
+        format!(
+            "Log de sesión · {} / {} bytes · la salida capturada puede incluir texto de varias herramientas",
+            modal.cursor, modal.total
+        ),
+        faint(),
+    ))];
+    if let Some(error) = &modal.error {
+        lines.push(Line::from(Span::styled(error, Style::new().fg(AMBER))));
+    } else if modal.content.is_empty() {
+        lines.push(Line::from(Span::styled(
+            "Todavía no hay salida capturada.",
+            faint(),
+        )));
+    } else {
+        lines.extend(modal.content.lines().map(Line::raw));
+    }
+    f.render_widget(
+        Paragraph::new(lines)
+            .wrap(Wrap { trim: false })
+            .scroll((modal.scroll, 0)),
+        inner,
+    );
+    rect
 }
 
 fn draw_branch_picker(f: &mut Frame, area: Rect, app: &App, m: &BranchPickerModal) -> Rect {
@@ -2281,7 +2665,11 @@ fn draw_options(f: &mut Frame, area: Rect, m: &OptionsModal) -> Rect {
                 spans.extend(input.spans(focused, placeholder, value_w.min(36)));
             }
         }
-        let hint = field.hint();
+        let hint = if field.id == FieldId::Model && m.model_catalog_rx.is_some() {
+            "consultando modelos disponibles…"
+        } else {
+            field.hint()
+        };
         if focused && !hint.is_empty() {
             let used: usize = spans.iter().map(|s| s.width()).sum();
             if used + 4 + util::width(hint) <= w {
@@ -2299,10 +2687,10 @@ fn draw_options(f: &mut Frame, area: Rect, m: &OptionsModal) -> Rect {
         ),
     ]));
     lines.push(Line::raw(""));
-    let action = if matches!(m.purpose, OptPurpose::Entry { .. }) {
-        "Guardar en el set"
-    } else {
-        "Abrir"
+    let action = match m.purpose {
+        OptPurpose::Entry { .. } => "Guardar en el set",
+        OptPurpose::Chat { .. } => "Iniciar chat",
+        _ => "Abrir",
     };
     lines.push(Line::from(vec![
         Span::styled(
@@ -2456,7 +2844,7 @@ fn draw_confirm(f: &mut Frame, area: Rect, m: &ConfirmModal) -> Rect {
 fn draw_help(f: &mut Frame, area: Rect) -> Rect {
     // Alto: las líneas de abajo más marco y margen. En terminales bajas se
     // recorta por abajo, como siempre.
-    let rect = widgets::centered(area, 74, 38);
+    let rect = widgets::centered(area, 74, 39);
     let title = Line::from(vec![
         Span::styled(" ? ", bold(ACCENT)),
         Span::styled("Atajos ", bold(TEXT)),
@@ -2476,6 +2864,7 @@ fn draw_help(f: &mut Frame, area: Rect) -> Rect {
             "ctrl+s",
             "en opciones: guardar como predeterminado del agente",
         ),
+        ("i", "chat central (Codex, Claude y OpenCode)"),
         ("⇥", "en un repo: agente de «Nueva sesión»"),
         ("r  F5", "reescanear repos y sesiones"),
     ];
@@ -2510,7 +2899,7 @@ fn draw_help(f: &mut Frame, area: Rect) -> Rect {
             "Global",
             &[
                 ("I", "integraciones opt-in (Agent Intercom, idioma, etc.)"),
-                ("L", "idioma fijo e instrucción de traspasos"),
+                ("L", "idioma fijo, instrucción y traducción del chat"),
                 ("m", "mapa del set seleccionado"),
                 ("M", "mapa general de sesiones"),
                 ("B", "bypass global de permisos de Claude (settings.json)"),

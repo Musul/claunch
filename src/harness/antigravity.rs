@@ -42,7 +42,7 @@ pub const INFO: Info = Info {
     name: false,
     worktree: false,
     // Un id de `agy models` (depende de la cuenta); `--model` acepta cualquiera.
-    model: ModelInput::Free("gemini-3.8-flash-high"),
+    model: ModelInput::Suggested("gemini-3.8-flash-high"),
     permissions: &[
         Perm {
             value: "",

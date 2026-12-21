@@ -61,8 +61,10 @@ rutas detectadas por marcadores propios y los restaura después; si el proveedor
 modifica o duplica un marcador, devuelve error en vez de perder el original.
 Decodifica las entidades HTML básicas de la respuesta.
 
-En esta entrega la configuración y el módulo de traducción quedan preparados y
-probados por unidades; la conexión con la presentación del chat integrado y con
-los mensajes de Agent Intercom llega en una integración posterior. Activar
-`auto_translate` sin esa integración no envía texto a Google por sí solo. La
-traducción es optativa y puede incurrir en cargos de Google Cloud.
+En esta entrega la traducción está conectada al chat central: al terminar un
+turno del asistente, si `auto_translate` está activo y hay locale y clave, se
+traduce la respuesta completa en segundo plano; el original se conserva y `v`
+alterna entre traducción y original. Si la traducción falla, se muestra el
+original con el aviso correspondiente. Activar `auto_translate` sin clave o sin
+locale válido no envía texto a Google. La traducción es optativa y puede
+incurrir en cargos de Google Cloud. Ver [chat](chat.md).

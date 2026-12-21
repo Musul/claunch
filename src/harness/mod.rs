@@ -45,10 +45,8 @@ pub enum Harness {
 pub enum ModelInput {
     /// Lista cerrada de alias; el primero, vacío, es «por defecto».
     Choice(&'static [&'static str]),
-    /// Texto libre; lleva un ejemplo para mostrar como marcador.
-    Free(&'static str),
-    /// El harness no acepta modelo al arrancar.
-    None,
+    /// Sugerencia inicial; el formulario la combina con catálogos e historial.
+    Suggested(&'static str),
 }
 
 /// Un modo de permisos: el valor que se guarda en la config, su rótulo y su ayuda.

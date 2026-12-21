@@ -36,7 +36,7 @@ pub const INFO: Info = Info {
     fork: true,
     name: false,
     worktree: false,
-    model: ModelInput::Free("gpt-5.5"),
+    model: ModelInput::Suggested("gpt-5.5"),
     permissions: &[
         Perm {
             value: "",
@@ -1768,7 +1768,7 @@ mod tests {
     #[test]
     fn info_declares_only_what_codex_supports() {
         assert_eq!((INFO.fork, INFO.name, INFO.worktree), (true, false, false));
-        assert!(matches!(INFO.model, ModelInput::Free(_)));
+        assert!(matches!(INFO.model, ModelInput::Suggested(_)));
     }
 
     // ---- ejecutable
