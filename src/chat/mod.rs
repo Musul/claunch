@@ -78,7 +78,10 @@ fn append_bounded(buffer: &mut String, value: &str, truncated: &mut bool) {
         .saturating_add(value.len())
         .saturating_sub(MAX_COMMAND_OUTPUT);
     if overflow > 0 {
-        let start = utf8_tail_start(buffer, overflow);
+        let mut start = overflow;
+        while !buffer.is_char_boundary(start) {
+            start += 1;
+        }
         buffer.drain(..start);
         *truncated = true;
     }
