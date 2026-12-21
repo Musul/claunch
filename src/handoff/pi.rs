@@ -41,12 +41,16 @@ pub fn read(path: &Path) -> anyhow::Result<Transcript> {
         // camino: se guardan solo su `id` y su `parentId`.
         if memchr::memmem::find(head, b"\"role\":\"toolResult\"").is_some() {
             if let Ok(l) = serde_json::from_slice::<Link>(raw) {
-                entries.push(serde_json::json!({"type": "tool-result", "id": l.id, "parentId": l.parent_id}));
+                entries.push(
+                    serde_json::json!({"type": "tool-result", "id": l.id, "parentId": l.parent_id}),
+                );
             }
             return;
         }
         if let Ok(v) = serde_json::from_slice::<Value>(raw)
-            && v.get("type").and_then(Value::as_str).is_some_and(|k| k != "session")
+            && v.get("type")
+                .and_then(Value::as_str)
+                .is_some_and(|k| k != "session")
         {
             entries.push(v);
         }
@@ -60,9 +64,20 @@ pub fn read(path: &Path) -> anyhow::Result<Transcript> {
 
 /// Índices del camino raíz → hoja (o todos, en orden, si no hay ids).
 fn path_order(entries: &[Value]) -> Vec<usize> {
-    let id = |e: &Value| e.get("id").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string);
-    let by_id: HashMap<String, usize> = entries.iter().enumerate().filter_map(|(i, e)| id(e).map(|k| (k, i))).collect();
-    let Some(leaf) = entries.iter().rposition(|e| id(e).is_some()) else { return (0..entries.len()).collect() };
+    let id = |e: &Value| {
+        e.get("id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    };
+    let by_id: HashMap<String, usize> = entries
+        .iter()
+        .enumerate()
+        .filter_map(|(i, e)| id(e).map(|k| (k, i)))
+        .collect();
+    let Some(leaf) = entries.iter().rposition(|e| id(e).is_some()) else {
+        return (0..entries.len()).collect();
+    };
     let mut out = Vec::new();
     let mut seen = HashSet::new();
     let mut cur = Some(leaf);
@@ -71,7 +86,11 @@ fn path_order(entries: &[Value]) -> Vec<usize> {
             break;
         }
         out.push(i);
-        cur = entries[i].get("parentId").and_then(Value::as_str).and_then(|p| by_id.get(p)).copied();
+        cur = entries[i]
+            .get("parentId")
+            .and_then(Value::as_str)
+            .and_then(|p| by_id.get(p))
+            .copied();
     }
     out.reverse();
     out
@@ -85,9 +104,16 @@ fn apply(e: &Value, t: &mut Transcript) {
             match export::str_of(m, "role").unwrap_or("") {
                 "user" => t.user(&user_text(m.get("content").unwrap_or(&Value::Null)), ts),
                 "assistant" => {
-                    for b in m.get("content").and_then(Value::as_array).into_iter().flatten() {
+                    for b in m
+                        .get("content")
+                        .and_then(Value::as_array)
+                        .into_iter()
+                        .flatten()
+                    {
                         match export::str_of(b, "type") {
-                            Some("text") => t.text(b.get("text").and_then(Value::as_str).unwrap_or("")),
+                            Some("text") => {
+                                t.text(b.get("text").and_then(Value::as_str).unwrap_or(""))
+                            }
                             Some("toolCall") => {
                                 let name = export::str_of(b, "name").unwrap_or("herramienta");
                                 let args = b.get("arguments").unwrap_or(&Value::Null);
@@ -101,7 +127,10 @@ fn apply(e: &Value, t: &mut Transcript) {
                 // Un comando `!` del usuario.
                 "bashExecution" => {
                     if let Some(cmd) = export::str_of(m, "command") {
-                        t.mark(&format!("— el usuario ejecutó `{}` —", export::one_line(cmd)));
+                        t.mark(&format!(
+                            "— el usuario ejecutó `{}` —",
+                            export::one_line(cmd)
+                        ));
                     }
                 }
                 _ => {}
@@ -120,7 +149,9 @@ fn user_text(content: &Value) -> String {
             let mut out: Vec<String> = Vec::new();
             for b in blocks {
                 match export::str_of(b, "type") {
-                    Some("text") => out.extend(b.get("text").and_then(Value::as_str).map(str::to_string)),
+                    Some("text") => {
+                        out.extend(b.get("text").and_then(Value::as_str).map(str::to_string))
+                    }
                     Some("image") => out.push("[imagen]".into()),
                     _ => {}
                 }
@@ -138,7 +169,10 @@ fn tool_arg(name: &str, args: &Value) -> String {
         "grep" | "find" => "pattern",
         _ => "",
     };
-    export::str_of(args, key).map(str::to_string).or_else(|| export::first_string(args)).unwrap_or_default()
+    export::str_of(args, key)
+        .map(str::to_string)
+        .or_else(|| export::first_string(args))
+        .unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -148,7 +182,9 @@ mod tests {
 
     #[test]
     fn follows_the_active_branch() {
-        let dir = std::env::temp_dir().join("claunch-tests").join(format!("traspaso-pi-{}", std::process::id()));
+        let dir = std::env::temp_dir()
+            .join("claunch-tests")
+            .join(format!("traspaso-pi-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let p = dir.join("sesion.jsonl");
         let lines = [
@@ -167,7 +203,14 @@ mod tests {
         assert_eq!(t.user_prompts(), ["primero inventado", "segundo [imagen]"]);
         let items = &t.turns[0].items;
         assert!(matches!(&items[0], Item::Tool(x) if x.name == "read" && x.arg == "src/a.rs"));
-        assert_eq!(items[1..], [Item::Text("Visto.".into()), Item::Mark(COMPACTED.into()), Item::Mark("— el usuario ejecutó `ls -la` —".into())]);
+        assert_eq!(
+            items[1..],
+            [
+                Item::Text("Visto.".into()),
+                Item::Mark(COMPACTED.into()),
+                Item::Mark("— el usuario ejecutó `ls -la` —".into())
+            ]
+        );
         // v1: sin ids, orden de archivo.
         let v1 = dir.join("v1.jsonl");
         std::fs::write(&v1, "{\"type\":\"session\",\"cwd\":\"/r\"}\n{\"type\":\"message\",\"message\":{\"role\":\"user\",\"content\":\"uno\"}}\n{\"type\":\"message\",\"message\":{\"role\":\"user\",\"content\":\"dos\"}}\n").unwrap();

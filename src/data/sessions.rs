@@ -120,14 +120,22 @@ pub fn mtime_ms(md: &std::fs::Metadata) -> i64 {
 /// Indexa (o actualiza) un `.jsonl` de sesión. `prev` es la entrada del índice
 /// anterior. El id inicial es el nombre del archivo sin extensión; `on_line`
 /// puede cambiarlo si el harness lo guarda dentro.
-pub fn index_jsonl(path: &Path, prev: Option<&SessionMeta>, harness: Harness, on_line: LineFn) -> std::io::Result<SessionMeta> {
+pub fn index_jsonl(
+    path: &Path,
+    prev: Option<&SessionMeta>,
+    harness: Harness,
+    on_line: LineFn,
+) -> std::io::Result<SessionMeta> {
     let md = std::fs::metadata(path)?;
     let size = md.len();
     let mtime = mtime_ms(&md);
     if let Some(p) = prev
-        && p.size == size && p.mtime_ms == mtime && p.file == path {
-            return Ok(p.clone());
-        }
+        && p.size == size
+        && p.mtime_ms == mtime
+        && p.file == path
+    {
+        return Ok(p.clone());
+    }
 
     let mut file = File::open(path)?;
 
@@ -151,8 +159,18 @@ pub fn index_jsonl(path: &Path, prev: Option<&SessionMeta>, harness: Harness, on
 
     let mut buf = Vec::with_capacity(size as usize);
     file.read_to_end(&mut buf)?;
-    let id = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-    let mut meta = SessionMeta { harness, id, file: path.to_path_buf(), size, mtime_ms: mtime, ..Default::default() };
+    let id = path
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let mut meta = SessionMeta {
+        harness,
+        id,
+        file: path.to_path_buf(),
+        size,
+        mtime_ms: mtime,
+        ..Default::default()
+    };
     let consumed = parse_lines(&buf, &mut meta, on_line);
     advance(&mut meta, &buf, consumed, 0);
     Ok(meta)
@@ -212,7 +230,11 @@ pub fn clean_prompt(text: &str) -> Option<String> {
     }
     if let Some(name) = tag(t, "command-name") {
         let args = tag(t, "command-args").unwrap_or("");
-        let cmd = if name.starts_with('/') { name.to_string() } else { format!("/{name}") };
+        let cmd = if name.starts_with('/') {
+            name.to_string()
+        } else {
+            format!("/{name}")
+        };
         return Some(collapse(&format!("{cmd} {args}")));
     }
     if let Some(cmd) = tag(t, "bash-input") {
@@ -277,7 +299,10 @@ mod tests {
         assert_eq!(m1.indexed_to, "id=abc\r\nuno\n\ndos\n".len() as u64);
 
         // Sin cambios devuelve lo anterior tal cual.
-        assert_eq!(index_jsonl(&p, Some(&m1), Harness::Pi, count_lines).unwrap(), m1);
+        assert_eq!(
+            index_jsonl(&p, Some(&m1), Harness::Pi, count_lines).unwrap(),
+            m1
+        );
 
         let mut f = std::fs::OpenOptions::new().append(true).open(&p).unwrap();
         writeln!(f, " ahora sí\ntres").unwrap();
@@ -293,13 +318,24 @@ mod tests {
     #[test]
     fn id_defaults_to_file_stem() {
         let p = tmp("0f6c2b1e.jsonl", "uno\n");
-        assert_eq!(index_jsonl(&p, None, Harness::Codex, count_lines).unwrap().id, "0f6c2b1e");
+        assert_eq!(
+            index_jsonl(&p, None, Harness::Codex, count_lines)
+                .unwrap()
+                .id,
+            "0f6c2b1e"
+        );
     }
 
     #[test]
     fn clean_prompt_rules() {
-        assert_eq!(clean_prompt("<local-command-stdout>x</local-command-stdout>"), None);
-        assert_eq!(clean_prompt("<bash-input>ls -la</bash-input>").as_deref(), Some("! ls -la"));
+        assert_eq!(
+            clean_prompt("<local-command-stdout>x</local-command-stdout>"),
+            None
+        );
+        assert_eq!(
+            clean_prompt("<bash-input>ls -la</bash-input>").as_deref(),
+            Some("! ls -la")
+        );
         assert_eq!(clean_prompt("  a\n\nb ").as_deref(), Some("a b"));
     }
 

@@ -36,14 +36,21 @@ fn previous_path() -> PathBuf {
 fn read_json(path: &std::path::Path) -> anyhow::Result<Option<Value>> {
     match std::fs::read_to_string(path) {
         Ok(t) if t.trim().is_empty() => Ok(Some(Value::Object(Map::new()))),
-        Ok(t) => Ok(Some(serde_json::from_str(&t).with_context(|| format!("{} no es JSON válido", path.display()))?)),
+        Ok(t) => {
+            Ok(Some(serde_json::from_str(&t).with_context(|| {
+                format!("{} no es JSON válido", path.display())
+            })?))
+        }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e).with_context(|| format!("no se pudo leer {}", path.display())),
     }
 }
 
 fn default_mode(v: &Value) -> Option<String> {
-    v.get("permissions")?.get("defaultMode")?.as_str().map(String::from)
+    v.get("permissions")?
+        .get("defaultMode")?
+        .as_str()
+        .map(String::from)
 }
 
 fn policy_blocks() -> bool {
@@ -59,7 +66,12 @@ fn policy_blocks() -> bool {
         read_json(p)
             .ok()
             .flatten()
-            .and_then(|v| v.get("permissions")?.get("disableBypassPermissionsMode")?.as_str().map(|s| s == "disable"))
+            .and_then(|v| {
+                v.get("permissions")?
+                    .get("disableBypassPermissionsMode")?
+                    .as_str()
+                    .map(|s| s == "disable")
+            })
             .unwrap_or(false)
     })
 }
@@ -67,7 +79,11 @@ fn policy_blocks() -> bool {
 pub fn status() -> anyhow::Result<BypassStatus> {
     let v = read_json(&settings_path())?.unwrap_or(Value::Object(Map::new()));
     let mode = default_mode(&v);
-    Ok(BypassStatus { enabled: mode.as_deref() == Some(BYPASS), mode, blocked_by_policy: policy_blocks() })
+    Ok(BypassStatus {
+        enabled: mode.as_deref() == Some(BYPASS),
+        mode,
+        blocked_by_policy: policy_blocks(),
+    })
 }
 
 /// Activa o desactiva. Devuelve la ruta del respaldo (si había archivo).
@@ -75,11 +91,17 @@ pub fn set_bypass(on: bool) -> anyhow::Result<Option<PathBuf>> {
     let path = settings_path();
     let original = read_json(&path)?;
     let mut v = original.clone().unwrap_or(Value::Object(Map::new()));
-    let Value::Object(root) = &mut v else { bail!("{} no es un objeto JSON", path.display()) };
+    let Value::Object(root) = &mut v else {
+        bail!("{} no es un objeto JSON", path.display())
+    };
     let current = default_mode(&Value::Object(root.clone()));
 
-    let perms = root.entry("permissions").or_insert_with(|| Value::Object(Map::new()));
-    let Value::Object(perms) = perms else { bail!("`permissions` en {} no es un objeto", path.display()) };
+    let perms = root
+        .entry("permissions")
+        .or_insert_with(|| Value::Object(Map::new()));
+    let Value::Object(perms) = perms else {
+        bail!("`permissions` en {} no es un objeto", path.display())
+    };
 
     if on {
         if current.as_deref() == Some(BYPASS) {
@@ -93,7 +115,10 @@ pub fn set_bypass(on: bool) -> anyhow::Result<Option<PathBuf>> {
         if current.as_deref() != Some(BYPASS) {
             return Ok(None);
         }
-        let prev = read_json(&previous_path()).ok().flatten().and_then(|p| p.get("defaultMode")?.as_str().map(String::from));
+        let prev = read_json(&previous_path())
+            .ok()
+            .flatten()
+            .and_then(|p| p.get("defaultMode")?.as_str().map(String::from));
         match prev.filter(|p| p != BYPASS) {
             Some(p) => {
                 perms.insert("defaultMode".into(), Value::String(p));
@@ -112,7 +137,8 @@ pub fn set_bypass(on: bool) -> anyhow::Result<Option<PathBuf>> {
             let time = jiff::Zoned::now().strftime("%H%M%S").to_string();
             b = path.with_file_name(format!("settings.json.bak-claunch-bypass-{date}-{time}"));
         }
-        std::fs::copy(&path, &b).with_context(|| format!("no se pudo respaldar en {}", b.display()))?;
+        std::fs::copy(&path, &b)
+            .with_context(|| format!("no se pudo respaldar en {}", b.display()))?;
         Some(b)
     } else {
         None
@@ -125,13 +151,20 @@ pub fn set_bypass(on: bool) -> anyhow::Result<Option<PathBuf>> {
     // Verificación en la fuente: solo cambió permissions.defaultMode.
     let after = read_json(&path)?.context("settings.json desapareció tras escribir")?;
     if strip_mode(after.clone()) != strip_mode(original.unwrap_or(Value::Object(Map::new()))) {
-        bail!("verificación fallida: cambiaron otras claves; restaura desde {:?}", backup);
+        bail!(
+            "verificación fallida: cambiaron otras claves; restaura desde {:?}",
+            backup
+        );
     }
     let now_on = default_mode(&after).as_deref() == Some(BYPASS);
     if now_on != on {
         bail!("verificación fallida: defaultMode no quedó como se esperaba");
     }
-    crate::info_log!("bypass global {} (respaldo {:?})", if on { "activado" } else { "desactivado" }, backup);
+    crate::info_log!(
+        "bypass global {} (respaldo {:?})",
+        if on { "activado" } else { "desactivado" },
+        backup
+    );
     Ok(backup)
 }
 
@@ -140,9 +173,10 @@ fn strip_mode(mut v: Value) -> Value {
     if let Some(Value::Object(p)) = v.get_mut("permissions") {
         p.remove("defaultMode");
         if p.is_empty()
-            && let Value::Object(root) = &mut v {
-                root.remove("permissions");
-            }
+            && let Value::Object(root) = &mut v
+        {
+            root.remove("permissions");
+        }
     }
     v
 }
@@ -197,10 +231,17 @@ mod tests {
 
     #[test]
     fn strip_ignores_only_default_mode() {
-        let a: Value = serde_json::from_str(r#"{"env":{"X":"1"},"permissions":{"allow":["a"],"defaultMode":"plan"}}"#).unwrap();
-        let b: Value = serde_json::from_str(r#"{"env":{"X":"1"},"permissions":{"allow":["a"],"defaultMode":"bypassPermissions"}}"#).unwrap();
+        let a: Value = serde_json::from_str(
+            r#"{"env":{"X":"1"},"permissions":{"allow":["a"],"defaultMode":"plan"}}"#,
+        )
+        .unwrap();
+        let b: Value = serde_json::from_str(
+            r#"{"env":{"X":"1"},"permissions":{"allow":["a"],"defaultMode":"bypassPermissions"}}"#,
+        )
+        .unwrap();
         assert_eq!(strip_mode(a), strip_mode(b.clone()));
-        let c: Value = serde_json::from_str(r#"{"env":{"X":"2"},"permissions":{"allow":["a"]}}"#).unwrap();
+        let c: Value =
+            serde_json::from_str(r#"{"env":{"X":"2"},"permissions":{"allow":["a"]}}"#).unwrap();
         assert_ne!(strip_mode(b), strip_mode(c));
     }
 

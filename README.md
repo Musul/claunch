@@ -74,6 +74,11 @@ El emulador se elige solo: `general.terminal` si lo configuras, luego
 Terminal) y después `x-terminal-emulator`, kitty, Alacritty, WezTerm, Ghostty,
 foot, Terminator o xterm. En Linux no hay opción de shell: la sesión arranca con
 `/bin/sh` y, si `keep_shell_open = true`, al salir del agente queda tu `$SHELL`.
+Para Kitty con tmux, configura `terminal = ["kitty", "tmux"]`: fuera de tmux
+abre Kitty conectada a una sesión tmux de claunch; dentro de tmux reutiliza la
+sesión actual. En el editor de sets, los paneles admiten cuadrícula, columnas,
+filas, panel principal a la izquierda o arriba; puedes ajustar su tamaño y
+reordenar las sesiones para elegir cuál ocupa el panel principal.
 
 ### Opciones del instalador
 
@@ -140,6 +145,14 @@ de Claude Code; las sesiones de otros agentes aparecen cuando están abiertas.
 
 ![Editor de sets con vista previa de paneles](docs/img/sets.png)
 
+Al editar un set, claunch muestra una estimación del contexto por sesión y del
+total acumulado: archivos de instrucciones (`CLAUDE.md` y equivalentes), metadatos
+del catálogo de skills y servidores MCP configurados. Las skills completas se
+cuentan aparte como contenido bajo demanda. MCP usa una reserva aproximada por
+servidor; claunch no inicia los servidores para leer sus herramientas. Es una
+estimación local (≈1 token por 3,5 caracteres), no incluye prompt base ni
+historial y puede variar según el agente/modelo.
+
 ### Abrir con opciones
 
 Destino, shell, agente, reanudar o fork, modelo y permisos, con el comando
@@ -180,6 +193,8 @@ claude`. Detalles en [docs/traspaso.md](docs/traspaso.md).
 claunch                      # la interfaz
 claunch open "Mi proyecto"   # abre un set sin interfaz
 claunch agents               # agentes detectados: ejecutable, datos y sesiones (--json para scripts)
+claunch sessions --json      # sesiones, repo, rama y estado (--harness / --repo / --limit)
+claunch sets --json          # sets configurados; solo lectura
 claunch usage                # límites y consumo de hoy de todos los agentes (--agy pregunta también a Antigravity)
 claunch usage --json         # lo mismo en JSON, un objeto por agente (formato nuevo de la 0.5: docs/limites.md)
 claunch demo                 # la interfaz con datos de ejemplo (para mostrarla)
@@ -189,6 +204,9 @@ claunch bypass off
 claunch setup                # reinstala el ejecutable (y en Windows, los perfiles de Windows Terminal)
 claunch setup --uninstall    # borra los perfiles de Windows Terminal
 ```
+
+`claunch sessions --json` y `claunch sets --json` permiten consultar sesiones,
+sets y arneses desde scripts o agentes sin abrir la interfaz.
 
 ### Pantallas
 
@@ -337,7 +355,7 @@ keep_shell_open = true          # al salir del agente queda la shell en la carpe
 exit_after_launch = false
 show_usage = true               # fila de límites de todos los agentes; false = no se consulta nada
 wt_profile = ""                 # Windows: GUID de perfil WT (setup pone «claunch · Git Bash»)
-terminal = []                   # Linux: ["tmux"], ["kitty"], ["gnome-terminal", "--"]…; vacío = autodetectar
+terminal = ["kitty", "tmux"]   # Linux: Kitty + tmux; también ["kitty"], ["tmux"] o [] para autodetectar
 tab_color = ""                  # vacío: cada agente usa su color; "#RRGGBB": el mismo para todas
 
 [harness.codex]                 # opcional, igual para claude, opencode, antigravity y pi
@@ -394,8 +412,19 @@ demás agentes.
   de datos. Título: nombre puesto por el usuario > título automático > primer prompt.
 - **Repos**: escanea `general.scan_roots` (por defecto Desktop, Documents,
   Downloads, source, Projects, dev, code, repos y, en Linux, también projects,
-  src, git, work y workspace; profundidad 5) y une las carpetas con sesiones.
-  Subcarpetas y worktrees se agrupan bajo su repo.
+  src, git, work y workspace; profundidad 5). La lista principal muestra solo
+  repositorios con un directorio `.git` dentro de esas raíces; también aparecen
+  aunque todavía no tengan sesiones. Subcarpetas y worktrees se agrupan bajo su
+  repo. Para limitar la búsqueda a una carpeta, configura por ejemplo:
+
+  ```toml
+  [general]
+  scan_roots = ["~/Documentos/repos"]
+  scan_depth = 5
+  ```
+
+  Las sesiones de otros directorios se siguen indexando para Recientes, pero no
+  añaden carpetas ajenas a la lista de repos.
 - **Mapa**: cada mensaje entre sesiones de Claude queda en el historial del emisor
   (`SendMessage`) y del receptor (`origin.kind = "peer"`); claunch los cruza, los
   cuenta sin duplicar y reconoce las sesiones por su tubería de mensajería, su id

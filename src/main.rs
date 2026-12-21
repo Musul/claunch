@@ -35,6 +35,9 @@ uso:
       hub start|stop|status     hub local (Node >= 24)
       install --client ID...    instala en clientes explícitos (con instantánea)
       revert | forget           restaura archivos previos / olvida conexión
+  claunch sessions [--json] [--harness ID] [--repo NOMBRE] [--limit N]
+                                sesiones indexadas, su repo y estado en vivo
+  claunch sets [--json]          sets configurados y sus entradas
   claunch bypass [status|on|off] [--yes]
                                 bypass global de permisos de Claude (~/.claude/settings.json)
   claunch usage [--json] [--agy]
@@ -44,7 +47,8 @@ uso:
 ";
 
 #[cfg(windows)]
-const HELP_PLATFORM: &str = "  claunch setup [--uninstall]   instala en ~/.local/bin y añade perfiles a Windows Terminal
+const HELP_PLATFORM: &str =
+    "  claunch setup [--uninstall]   instala en ~/.local/bin y añade perfiles a Windows Terminal
   claunch --version
 
 archivos:
@@ -71,6 +75,8 @@ fn main() -> ExitCode {
         Some("open") => open_set(rest),
         Some("agents" | "harness" | "harnesses") => report(ui::agents(rest)),
         Some("integrations") => integrations::cli(rest),
+        Some("sessions") => report(ui::sessions(rest)),
+        Some("sets") => report(ui::sets(rest)),
         Some("usage") => data::limits::cli(rest),
         Some("snapshot") => report(ui::snapshot(rest)),
         Some("demo") => report(ui::run_demo()),
@@ -109,8 +115,19 @@ fn open_set(args: &[String]) -> ExitCode {
         eprintln!("claunch: {e}");
         return ExitCode::from(1);
     }
-    let Some(idx) = cfg.sets.iter().position(|s| util::fold(&s.name) == util::fold(&name)) else {
-        eprintln!("claunch: no hay un set llamado «{name}». Sets: {}", cfg.sets.iter().map(|s| s.name.as_str()).collect::<Vec<_>>().join(", "));
+    let Some(idx) = cfg
+        .sets
+        .iter()
+        .position(|s| util::fold(&s.name) == util::fold(&name))
+    else {
+        eprintln!(
+            "claunch: no hay un set llamado «{name}». Sets: {}",
+            cfg.sets
+                .iter()
+                .map(|s| s.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
         return ExitCode::from(1);
     };
     report(ui::open_set_headless(cfg, idx))

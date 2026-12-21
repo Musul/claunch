@@ -39,8 +39,16 @@ pub const INFO: Info = Info {
     worktree: false,
     model: ModelInput::None,
     permissions: &[
-        Perm { value: "", label: "por defecto", hint: "" },
-        Perm { value: "auto", label: "auto", hint: "aprueba los permisos que no estén denegados (--auto)" },
+        Perm {
+            value: "",
+            label: "por defecto",
+            hint: "",
+        },
+        Perm {
+            value: "auto",
+            label: "auto",
+            hint: "aprueba los permisos que no estén denegados (--auto)",
+        },
     ],
 };
 
@@ -62,7 +70,10 @@ fn warn_once(flag: &AtomicBool, msg: &str) {
 pub fn home() -> PathBuf {
     match std::env::var_os("XDG_DATA_HOME") {
         Some(dir) if !dir.is_empty() => PathBuf::from(dir).join("opencode"),
-        _ => crate::paths::home().join(".local").join("share").join("opencode"),
+        _ => crate::paths::home()
+            .join(".local")
+            .join("share")
+            .join("opencode"),
     }
 }
 
@@ -72,7 +83,11 @@ fn db_path(home: &Path, env_db: Option<&str>) -> PathBuf {
     match env_db.map(str::trim) {
         Some(v) if !v.is_empty() && v != ":memory:" => {
             let p = Path::new(v);
-            if p.is_absolute() { p.to_path_buf() } else { home.join(p) }
+            if p.is_absolute() {
+                p.to_path_buf()
+            } else {
+                home.join(p)
+            }
         }
         _ => home.join("opencode.db"),
     }
@@ -95,7 +110,10 @@ pub fn index(_home: &Path, unit: &Path, prev: &Prev) -> Vec<(PathBuf, SessionMet
         Ok(found) => found,
         Err(e) => {
             // `e` es de SQLite (sin contenido de mensajes).
-            warn_once(&WARNED_OPEN, &format!("opencode: no se pudo leer {}: {e}", unit.display()));
+            warn_once(
+                &WARNED_OPEN,
+                &format!("opencode: no se pudo leer {}: {e}", unit.display()),
+            );
             prev.iter().map(|(k, m)| (k.clone(), m.clone())).collect()
         }
     }
@@ -143,15 +161,29 @@ fn read_all(unit: &Path, prev: &Prev) -> rusqlite::Result<Vec<(PathBuf, SessionM
     let conn = sqlite::open_readonly(unit)?;
     // `columns`/`has_table` tragan los errores: esta consulta distingue una base ilegible
     // (bloqueada, corrupta, no SQLite) de una base con otro esquema.
-    conn.query_row("SELECT count(*) FROM sqlite_master", [], |r| r.get::<_, i64>(0))?;
+    conn.query_row("SELECT count(*) FROM sqlite_master", [], |r| {
+        r.get::<_, i64>(0)
+    })?;
     let cols = sqlite::columns(&conn, "session_v2");
-    if !["id", "directory"].iter().all(|c| cols.iter().any(|x| x == c)) {
+    if !["id", "directory"]
+        .iter()
+        .all(|c| cols.iter().any(|x| x == c))
+    {
         // opencode 1.x u otra versión: no hay nada que listar.
-        warn_once(&WARNED_SCHEMA, "opencode: la base no tiene session_v2 con id y directory (¿otra versión?)");
+        warn_once(
+            &WARNED_SCHEMA,
+            "opencode: la base no tiene session_v2 con id y directory (¿otra versión?)",
+        );
         return Ok(Vec::new());
     }
     // Columnas que pueden faltar según la versión: se piden como NULL.
-    let col = |name: &str| if cols.iter().any(|c| c == name) { format!("`{name}`") } else { "NULL".to_string() };
+    let col = |name: &str| {
+        if cols.iter().any(|c| c == name) {
+            format!("`{name}`")
+        } else {
+            "NULL".to_string()
+        }
+    };
     // Hijas (subagentes) fuera; un fork tiene `parent_id` y `fork_session_id` y se queda.
     let sql = format!(
         "SELECT id, directory, {title}, {slug}, {model}, {created}, {updated}, {idle}, {busy}, {archived} FROM session_v2 \
@@ -172,7 +204,9 @@ fn read_all(unit: &Path, prev: &Prev) -> rusqlite::Result<Vec<(PathBuf, SessionM
         let mut stmt = conn.prepare(&sql)?;
         let mut q = stmt.query([])?;
         while let Some(r) = q.next()? {
-            let (Some(id), Some(directory)) = (text(r, 0), text(r, 1)) else { continue };
+            let (Some(id), Some(directory)) = (text(r, 0), text(r, 1)) else {
+                continue;
+            };
             rows.push(SessionRow {
                 id,
                 directory,
@@ -189,7 +223,9 @@ fn read_all(unit: &Path, prev: &Prev) -> rusqlite::Result<Vec<(PathBuf, SessionM
     }
     let msgs = {
         let m = sqlite::columns(&conn, "session_message");
-        ["session_id", "type", "seq", "data"].iter().all(|c| m.iter().any(|x| x == c))
+        ["session_id", "type", "seq", "data"]
+            .iter()
+            .all(|c| m.iter().any(|x| x == c))
     };
     let mut out = Vec::new();
     for row in rows {
@@ -200,13 +236,21 @@ fn read_all(unit: &Path, prev: &Prev) -> rusqlite::Result<Vec<(PathBuf, SessionM
         let key = PathBuf::from(&row.id);
         let old = prev.get(&key);
         // Un fallo en una sesión (página dañada, base ocupada) no tira el resto: se conserva su dato anterior.
-        let sig = if msgs { user_sig(&conn, &row.id) } else { Ok((0, 0)) };
+        let sig = if msgs {
+            user_sig(&conn, &row.id)
+        } else {
+            Ok((0, 0))
+        };
         let fp = match &sig {
             Ok(s) => fingerprint(&row, *s),
             Err(_) => 0,
         };
         let built = match sig {
-            Ok(_) if old.is_some_and(|p| p.fingerprint == fp && p.file == unit && p.harness == Harness::Opencode) => {
+            Ok(_)
+                if old.is_some_and(|p| {
+                    p.fingerprint == fp && p.file == unit && p.harness == Harness::Opencode
+                }) =>
+            {
                 out.push((key, old.cloned().unwrap_or_default()));
                 continue;
             }
@@ -216,7 +260,10 @@ fn read_all(unit: &Path, prev: &Prev) -> rusqlite::Result<Vec<(PathBuf, SessionM
         match built {
             Ok(m) => out.push((key, m)),
             Err(e) => {
-                warn_once(&WARNED_OPEN, &format!("opencode: no se pudo leer una sesión: {e}"));
+                warn_once(
+                    &WARNED_OPEN,
+                    &format!("opencode: no se pudo leer una sesión: {e}"),
+                );
                 if let Some(p) = old {
                     out.push((key, p.clone()));
                 }
@@ -250,14 +297,32 @@ fn fingerprint(r: &SessionRow, sig: (i64, i64)) -> u64 {
     }
     eat(&sig.0.to_le_bytes());
     eat(&sig.1.to_le_bytes());
-    for s in [Some(&r.directory), r.title.as_ref(), r.slug.as_ref(), r.model.as_ref()] {
+    for s in [
+        Some(&r.directory),
+        r.title.as_ref(),
+        r.slug.as_ref(),
+        r.model.as_ref(),
+    ] {
         eat(s.map_or(b"-".as_slice(), |s| s.as_bytes()));
     }
     h
 }
 
-fn build(conn: &Connection, unit: &Path, r: &SessionRow, fp: u64, n: i64) -> rusqlite::Result<SessionMeta> {
-    let (first, last) = if n > 0 { (edge_prompt(conn, &r.id, "ASC")?, edge_prompt(conn, &r.id, "DESC")?) } else { (None, None) };
+fn build(
+    conn: &Connection,
+    unit: &Path,
+    r: &SessionRow,
+    fp: u64,
+    n: i64,
+) -> rusqlite::Result<SessionMeta> {
+    let (first, last) = if n > 0 {
+        (
+            edge_prompt(conn, &r.id, "ASC")?,
+            edge_prompt(conn, &r.id, "DESC")?,
+        )
+    } else {
+        (None, None)
+    };
     // Última actividad: `time_idle` (fin del último turno), o `time_busy` si hay un
     // turno en curso. `time_updated` también sube al archivar o mover, por eso solo es respaldo.
     let activity = match (r.idle, r.busy) {
@@ -319,7 +384,12 @@ fn model_label(raw: &str) -> Option<String> {
         // No es JSON: se muestra tal cual si parece un nombre de modelo.
         return Some(raw.to_string()).filter(|s| !s.is_empty() && !s.starts_with(['{', '[']));
     };
-    let field = |k: &str| v.get(k).and_then(|x| x.as_str()).map(str::trim).filter(|s| !s.is_empty());
+    let field = |k: &str| {
+        v.get(k)
+            .and_then(|x| x.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    };
     let mut s = String::new();
     if let Some(p) = field("providerID") {
         s.push_str(p);
@@ -365,7 +435,9 @@ mod tests {
     impl Tmp {
         fn new() -> Tmp {
             let n = N.fetch_add(1, Ordering::Relaxed);
-            let dir = std::env::temp_dir().join("claunch-tests").join(format!("opencode-{}-{n}", std::process::id()));
+            let dir = std::env::temp_dir()
+                .join("claunch-tests")
+                .join(format!("opencode-{}-{n}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).unwrap();
             Tmp { dir }
@@ -505,7 +577,10 @@ INSERT INTO session_message(id,session_id,type,seq,time_created,time_updated,dat
             )
             .unwrap();
         let m = run(&t, &Prev::new());
-        assert_eq!(m[&key("ses_eee")].first_prompt.as_deref(), Some("desde displayText"));
+        assert_eq!(
+            m[&key("ses_eee")].first_prompt.as_deref(),
+            Some("desde displayText")
+        );
     }
 
     #[test]
@@ -541,10 +616,15 @@ INSERT INTO session_message(id,session_id,type,seq,time_created,time_updated,dat
         let full = run(&t, &Prev::new());
         assert_eq!(incr, full);
         let a = &full[&key("ses_aaa")];
-        assert_eq!((a.prompts, a.last_prompt.as_deref(), a.ai_title.as_deref()), (3, Some("tercero"), Some("Otro título")));
+        assert_eq!(
+            (a.prompts, a.last_prompt.as_deref(), a.ai_title.as_deref()),
+            (3, Some("tercero"), Some("Otro título"))
+        );
         assert_eq!(full.len(), 4);
         // Desaparece una sesión (borrada): sale del resultado.
-        t.conn().execute_batch("DELETE FROM session_v2 WHERE id = 'ses_ggg';").unwrap();
+        t.conn()
+            .execute_batch("DELETE FROM session_v2 WHERE id = 'ses_ggg';")
+            .unwrap();
         assert!(!run(&t, &full).contains_key(&key("ses_ggg")));
     }
 
@@ -553,15 +633,31 @@ INSERT INTO session_message(id,session_id,type,seq,time_created,time_updated,dat
         let t = fixture();
         let first = run(&t, &Prev::new());
         // Mismo nº de prompts y mismo seq: no se vuelve a leer el texto (se nota porque el cambio no aparece).
-        t.conn().execute_batch(r#"UPDATE session_message SET data = '{"text":"editado"}' WHERE id = 'm1';"#).unwrap();
-        assert_eq!(run(&t, &first)[&key("ses_aaa")].first_prompt.as_deref(), Some("hola mundo"));
+        t.conn()
+            .execute_batch(
+                r#"UPDATE session_message SET data = '{"text":"editado"}' WHERE id = 'm1';"#,
+            )
+            .unwrap();
+        assert_eq!(
+            run(&t, &first)[&key("ses_aaa")].first_prompt.as_deref(),
+            Some("hola mundo")
+        );
         // Un prompt nuevo sin tocar la fila de la sesión sí se ve (no está verificado que time_updated suba).
         t.conn().execute_batch(r#"INSERT INTO session_message VALUES ('m9','ses_aaa','user',30,1,1,'{"text":"nuevo"}');"#).unwrap();
         let m = run(&t, &first);
         let a = &m[&key("ses_aaa")];
-        assert_eq!((a.prompts, a.last_prompt.as_deref(), a.first_prompt.as_deref()), (3, Some("nuevo"), Some("editado")));
+        assert_eq!(
+            (
+                a.prompts,
+                a.last_prompt.as_deref(),
+                a.first_prompt.as_deref()
+            ),
+            (3, Some("nuevo"), Some("editado"))
+        );
         // Un cambio en la huella (time_idle) también fuerza la relectura.
-        t.conn().execute_batch("UPDATE session_v2 SET time_idle = time_idle + 1 WHERE id = 'ses_ddd';").unwrap();
+        t.conn()
+            .execute_batch("UPDATE session_v2 SET time_idle = time_idle + 1 WHERE id = 'ses_ddd';")
+            .unwrap();
         assert_eq!(run(&t, &first)[&key("ses_ddd")].mtime_ms, 1790001100001);
     }
 
@@ -581,14 +677,25 @@ INSERT INTO session_message(id,session_id,type,seq,time_created,time_updated,dat
     fn odd_directories_and_ids_pass_through_untouched() {
         let t = fixture();
         let c = t.conn();
-        for (id, dir) in [("u1", r"\srv\share\proy"), ("u2", "/home/ñandú/con espacios/"), ("u3", "C:/Users/x/proy/"), ("u4", "  ")] {
+        for (id, dir) in [
+            ("u1", r"\srv\share\proy"),
+            ("u2", "/home/ñandú/con espacios/"),
+            ("u3", "C:/Users/x/proy/"),
+            ("u4", "  "),
+        ] {
             c.execute("INSERT INTO session_v2(id,project_id,slug,directory,title,version,time_created,time_updated,resume_attempts) VALUES (?1,'p','s',?2,'T','2',1,1,0)", [id, dir]).unwrap();
         }
         let m = run(&t, &Prev::new());
         assert_eq!(m[&key("u1")].cwd.as_deref(), Some(r"\srv\share\proy"));
-        assert_eq!(m[&key("u2")].cwd.as_deref(), Some("/home/ñandú/con espacios/"));
+        assert_eq!(
+            m[&key("u2")].cwd.as_deref(),
+            Some("/home/ñandú/con espacios/")
+        );
         assert_eq!(m[&key("u3")].cwd.as_deref(), Some("C:/Users/x/proy/"));
-        assert!(!m.contains_key(&key("u4")), "directory en blanco no se lista");
+        assert!(
+            !m.contains_key(&key("u4")),
+            "directory en blanco no se lista"
+        );
     }
 
     #[test]
@@ -613,18 +720,36 @@ INSERT INTO session_message(id,session_id,type,seq,time_created,time_updated,dat
         assert!(e.has_messages);
         // Con un texto legible entre la basura, se encuentra.
         c.execute_batch(r#"INSERT INTO session_message VALUES ('z8','ses_eee','user',0,1,1,'{"text":"vivo"}');"#).unwrap();
-        assert_eq!(run(&t, &Prev::new())[&key("ses_eee")].first_prompt.as_deref(), Some("vivo"));
+        assert_eq!(
+            run(&t, &Prev::new())[&key("ses_eee")]
+                .first_prompt
+                .as_deref(),
+            Some("vivo")
+        );
     }
 
     #[test]
     fn multi_megabyte_prompt_is_cheap_and_truncated() {
         let t = fixture();
         let big = "x".repeat(6_000_000);
-        t.conn().execute("INSERT INTO session_message VALUES ('big','ses_eee','user',1,1,1,?1)", [format!("{{\"text\":\"{big}\"}}")]).unwrap();
+        t.conn()
+            .execute(
+                "INSERT INTO session_message VALUES ('big','ses_eee','user',1,1,1,?1)",
+                [format!("{{\"text\":\"{big}\"}}")],
+            )
+            .unwrap();
         let t0 = std::time::Instant::now();
         let m = run(&t, &Prev::new());
         assert!(t0.elapsed().as_secs() < 5);
-        assert!(m[&key("ses_eee")].first_prompt.as_deref().unwrap().chars().count() < 1000);
+        assert!(
+            m[&key("ses_eee")]
+                .first_prompt
+                .as_deref()
+                .unwrap()
+                .chars()
+                .count()
+                < 1000
+        );
     }
 
     #[test]
@@ -638,7 +763,10 @@ INSERT INTO session_message(id,session_id,type,seq,time_created,time_updated,dat
             )
             .unwrap();
         let m = run(&t, &Prev::new());
-        assert!(!m.contains_key(&key("a")), "un marcador de archivado ilegible sigue siendo archivada");
+        assert!(
+            !m.contains_key(&key("a")),
+            "un marcador de archivado ilegible sigue siendo archivada"
+        );
         assert!(m.contains_key(&key("b")));
     }
 
@@ -651,7 +779,8 @@ INSERT INTO session_message(id,session_id,type,seq,time_created,time_updated,dat
         let first = run(&t, &Prev::new());
         // Escritor con bloqueo exclusivo: la lectura no debe dejar al usuario sin sesiones.
         let w = t.conn();
-        w.execute_batch("PRAGMA locking_mode=EXCLUSIVE; BEGIN EXCLUSIVE;").unwrap();
+        w.execute_batch("PRAGMA locking_mode=EXCLUSIVE; BEGIN EXCLUSIVE;")
+            .unwrap();
         let during = run(&t, &first);
         w.execute_batch("ROLLBACK;").unwrap();
         assert_eq!(during, first);
@@ -661,9 +790,15 @@ INSERT INTO session_message(id,session_id,type,seq,time_created,time_updated,dat
     fn archived_and_restored_sessions_follow_the_row() {
         let t = fixture();
         let first = run(&t, &Prev::new());
-        t.conn().execute_batch("UPDATE session_v2 SET time_archived = 1790009000000 WHERE id = 'ses_aaa';").unwrap();
+        t.conn()
+            .execute_batch(
+                "UPDATE session_v2 SET time_archived = 1790009000000 WHERE id = 'ses_aaa';",
+            )
+            .unwrap();
         assert!(!run(&t, &first).contains_key(&key("ses_aaa")));
-        t.conn().execute_batch("UPDATE session_v2 SET time_archived = NULL WHERE id = 'ses_ccc';").unwrap();
+        t.conn()
+            .execute_batch("UPDATE session_v2 SET time_archived = NULL WHERE id = 'ses_ccc';")
+            .unwrap();
         // ses_ccc tiene parent_id nulo: al desarchivarla aparece.
         assert!(run(&t, &first).contains_key(&key("ses_ccc")));
     }
@@ -674,7 +809,11 @@ INSERT INTO session_message(id,session_id,type,seq,time_created,time_updated,dat
         let first = run(&t, &Prev::new());
         assert_eq!(first.len(), 3);
         // Archivo que no es SQLite.
-        std::fs::write(t.db(), "esto no es una base de datos, ni de lejos; solo texto que ocupa lo suyo".repeat(10)).unwrap();
+        std::fs::write(
+            t.db(),
+            "esto no es una base de datos, ni de lejos; solo texto que ocupa lo suyo".repeat(10),
+        )
+        .unwrap();
         assert_eq!(run(&t, &first), first);
         // Base que ya no existe.
         std::fs::remove_file(t.db()).unwrap();
@@ -701,9 +840,14 @@ INSERT INTO session_message(id,session_id,type,seq,time_created,time_updated,dat
             .unwrap();
         let m = run(&t, &Prev::new());
         let s = &m[&key("s1")];
-        assert_eq!((s.cwd.as_deref(), s.mtime_ms, s.has_messages, s.started_ms), (Some("/work/a"), 1790000000000, false, Some(1790000000000)));
+        assert_eq!(
+            (s.cwd.as_deref(), s.mtime_ms, s.has_messages, s.started_ms),
+            (Some("/work/a"), 1790000000000, false, Some(1790000000000))
+        );
         // Con session_message pero sin sus columnas: sigue sin fallar.
-        t.conn().execute_batch("CREATE TABLE session_message (id text);").unwrap();
+        t.conn()
+            .execute_batch("CREATE TABLE session_message (id text);")
+            .unwrap();
         assert_eq!(run(&t, &Prev::new()).len(), 1);
     }
 
@@ -712,7 +856,11 @@ INSERT INTO session_message(id,session_id,type,seq,time_created,time_updated,dat
         let t = fixture();
         let big = "palabra ".repeat(200_000);
         let c = t.conn();
-        c.execute("INSERT INTO session_message VALUES ('big','ses_eee','user',1,1,1,?1)", [format!("{{\"text\":\"{big}\"}}")]).unwrap();
+        c.execute(
+            "INSERT INTO session_message VALUES ('big','ses_eee','user',1,1,1,?1)",
+            [format!("{{\"text\":\"{big}\"}}")],
+        )
+        .unwrap();
         // Tiempos como real y texto en una fila: no deben abortar la lectura.
         c.execute_batch(
             "INSERT INTO session_v2(id,project_id,slug,directory,title,version,time_created,time_updated,time_idle,resume_attempts)
@@ -720,14 +868,28 @@ INSERT INTO session_message(id,session_id,type,seq,time_created,time_updated,dat
         )
         .unwrap();
         let m = run(&t, &Prev::new());
-        assert!(m[&key("ses_eee")].first_prompt.as_deref().unwrap().chars().count() < 1000);
+        assert!(
+            m[&key("ses_eee")]
+                .first_prompt
+                .as_deref()
+                .unwrap()
+                .chars()
+                .count()
+                < 1000
+        );
         let h = &m[&key("ses_hhh")];
-        assert_eq!((h.started_ms, h.mtime_ms), (Some(1790000000000), 1790000000002));
+        assert_eq!(
+            (h.started_ms, h.mtime_ms),
+            (Some(1790000000000), 1790000000002)
+        );
     }
 
     #[test]
     fn model_labels() {
-        assert_eq!(model_label(r#"{"id":"m","providerID":"p","variant":"v"}"#).as_deref(), Some("p/m#v"));
+        assert_eq!(
+            model_label(r#"{"id":"m","providerID":"p","variant":"v"}"#).as_deref(),
+            Some("p/m#v")
+        );
         assert_eq!(model_label(r#"{"id":"m"}"#).as_deref(), Some("m"));
         assert_eq!(model_label(r#"{"providerID":"p"}"#), None);
         assert_eq!(model_label("p/m").as_deref(), Some("p/m"));
@@ -750,20 +912,42 @@ INSERT INTO session_message(id,session_id,type,seq,time_created,time_updated,dat
     fn args_for_new_resume_and_fork() {
         let none = LaunchOptions::default();
         assert_eq!(args(&Mode::New, &none), (vec![], None));
-        let resume = (vec!["--session".to_string(), "ses_a".to_string()], Some("ses_a".to_string()));
+        let resume = (
+            vec!["--session".to_string(), "ses_a".to_string()],
+            Some("ses_a".to_string()),
+        );
         assert_eq!(args(&Mode::Resume("ses_a".into()), &none), resume);
         // Sin fork en la TUI raíz: se reanuda, aunque se pida bifurcar, con modelo o con nombre.
-        let opts = LaunchOptions { fork: true, model: Some("x/y".into()), name: Some("nombre".into()), worktree: Some("wt".into()), ..LaunchOptions::default() };
+        let opts = LaunchOptions {
+            fork: true,
+            model: Some("x/y".into()),
+            name: Some("nombre".into()),
+            worktree: Some("wt".into()),
+            ..LaunchOptions::default()
+        };
         assert_eq!(args(&Mode::Fork("ses_a".into()), &opts), resume);
         assert_eq!(args(&Mode::New, &opts), (vec![], None));
         // Permisos: "auto" -> --auto; el resto se ignora.
-        let auto = LaunchOptions { permission_mode: Some("auto".into()), ..LaunchOptions::default() };
+        let auto = LaunchOptions {
+            permission_mode: Some("auto".into()),
+            ..LaunchOptions::default()
+        };
         assert_eq!(args(&Mode::New, &auto).0, ["--auto"]);
-        assert_eq!(args(&Mode::Resume("ses_a".into()), &auto).0, ["--auto", "--session", "ses_a"]);
+        assert_eq!(
+            args(&Mode::Resume("ses_a".into()), &auto).0,
+            ["--auto", "--session", "ses_a"]
+        );
         for p in ["", "plan", "bypass", "acceptEdits"] {
-            let o = LaunchOptions { permission_mode: Some(p.into()), ..LaunchOptions::default() };
+            let o = LaunchOptions {
+                permission_mode: Some(p.into()),
+                ..LaunchOptions::default()
+            };
             assert!(args(&Mode::New, &o).0.is_empty(), "{p}");
         }
-        assert!(INFO.permissions.iter().all(|p| p.value.is_empty() || p.value == "auto"));
+        assert!(
+            INFO.permissions
+                .iter()
+                .all(|p| p.value.is_empty() || p.value == "auto")
+        );
     }
 }

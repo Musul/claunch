@@ -66,7 +66,9 @@ enum Target {
     /// Id completo o prefijo (`pi --session <id>`).
     Prefix(String),
     /// Bifurca otra sesión; `new` es el id de la nueva si el argv lo fija.
-    Fork { new: Option<String> },
+    Fork {
+        new: Option<String>,
+    },
     /// La última, un selector o algo que no nombra ninguna.
     Other,
 }
@@ -107,6 +109,9 @@ struct Seen {
 struct Class {
     role: Role,
     target: Target,
+    /// Codex app-server conserva locks de los hilos que tiene cargados; estos
+    /// identifican hilos abiertos, aunque no cuál está seleccionado en la TUI.
+    codex_app_server: bool,
     /// Carpeta que da el argv (`codex -C`, `opencode <carpeta>`).
     dir: Option<PathBuf>,
     cwd: Option<PathBuf>,
@@ -192,7 +197,10 @@ impl Tracker {
         if visible.is_empty() {
             // Sin sesiones que unir no se mira el sistema (solo Claude, o
             // nada indexado todavía).
-            *self = Tracker { pass: self.pass, ..Default::default() };
+            *self = Tracker {
+                pass: self.pass,
+                ..Default::default()
+            };
             return;
         }
         let procs = os.list();
@@ -200,8 +208,10 @@ impl Tracker {
         if !windows {
             self.read_exes(os, &procs);
         }
-        let named: Vec<(&RawProc, Harness)> =
-            procs.iter().filter_map(|p| Some((p, self.kind(p, windows).filter(|h| visible.has(*h))?))).collect();
+        let named: Vec<(&RawProc, Harness)> = procs
+            .iter()
+            .filter_map(|p| Some((p, self.kind(p, windows).filter(|h| visible.has(*h))?)))
+            .collect();
         self.forget(&named);
         let me = std::process::id();
         if !named.is_empty() {
@@ -217,12 +227,31 @@ impl Tracker {
         }
 
         let mut found: Vec<Union<'_, '_>> = Vec::new();
-        if let Some(home) = cfg.home(Harness::Codex).filter(|_| visible.has(Harness::Codex)) {
-            self.codex(os, &home.join("thread-writer-locks"), &visible, &by_pid, &cands, now, &mut found);
+        if let Some(home) = cfg
+            .home(Harness::Codex)
+            .filter(|_| visible.has(Harness::Codex))
+        {
+            self.codex(
+                os,
+                &home.join("thread-writer-locks"),
+                &visible,
+                &by_pid,
+                &cands,
+                now,
+                &mut found,
+            );
         }
-        if let Some(home) = cfg.home(Harness::Antigravity).filter(|_| visible.has(Harness::Antigravity)) {
-            let dirs: Vec<PathBuf> = antigravity::DATA_DIRS.iter().map(|d| home.join(d).join("presence")).collect();
-            self.antigravity(os, &dirs, &visible, &by_pid, &cands, windows, now, &mut found);
+        if let Some(home) = cfg
+            .home(Harness::Antigravity)
+            .filter(|_| visible.has(Harness::Antigravity))
+        {
+            let dirs: Vec<PathBuf> = antigravity::DATA_DIRS
+                .iter()
+                .map(|d| home.join(d).join("presence"))
+                .collect();
+            self.antigravity(
+                os, &dirs, &visible, &by_pid, &cands, windows, now, &mut found,
+            );
         }
         self.opencode(&visible, &cands, &mut found);
         self.pi(&visible, &cands, &mut found);
@@ -258,14 +287,24 @@ impl Tracker {
     /// Olvida los procesos que ya no están y, si cambió el conjunto de
     /// procesos de un agente, los titulares de sus locks.
     fn forget(&mut self, named: &[(&RawProc, Harness)]) {
-        let alive: HashMap<u32, &str> = named.iter().map(|(p, _)| (p.pid, p.proc_start.as_str())).collect();
-        self.seen.retain(|pid, s| alive.get(pid) == Some(&s.proc_start.as_str()));
+        let alive: HashMap<u32, &str> = named
+            .iter()
+            .map(|(p, _)| (p.pid, p.proc_start.as_str()))
+            .collect();
+        self.seen
+            .retain(|pid, s| alive.get(pid) == Some(&s.proc_start.as_str()));
         let mut groups: HashMap<Harness, Vec<(u32, String)>> = HashMap::new();
         for (p, h) in named {
-            groups.entry(*h).or_default().push((p.pid, p.proc_start.clone()));
+            groups
+                .entry(*h)
+                .or_default()
+                .push((p.pid, p.proc_start.clone()));
         }
         groups.values_mut().for_each(|g| g.sort());
-        let changed: Vec<Harness> = Harness::ALL.into_iter().filter(|h| groups.get(h) != self.groups.get(h)).collect();
+        let changed: Vec<Harness> = Harness::ALL
+            .into_iter()
+            .filter(|h| groups.get(h) != self.groups.get(h))
+            .collect();
         self.held.retain(|_, c| !changed.contains(&c.harness));
         self.groups = groups;
     }
@@ -274,14 +313,22 @@ impl Tracker {
     /// el agente. `comm` es el nombre con el que se invocó: un enlace `oc ->
     /// opencode` se llama `oc`, pero su ejecutable sigue siendo opencode.
     fn read_exes(&mut self, os: &impl Os, procs: &[RawProc]) {
-        let alive: HashMap<u32, &str> = procs.iter().map(|p| (p.pid, p.proc_start.as_str())).collect();
-        self.exes.retain(|pid, (start, _)| alive.get(pid) == Some(&start.as_str()));
+        let alive: HashMap<u32, &str> = procs
+            .iter()
+            .map(|p| (p.pid, p.proc_start.as_str()))
+            .collect();
+        self.exes
+            .retain(|pid, (start, _)| alive.get(pid) == Some(&start.as_str()));
         for p in procs {
             if candidate(&p.name, false).is_some() || self.exes.contains_key(&p.pid) {
                 continue;
             }
             let exe = os.exe(p);
-            let h = exe.as_deref().and_then(Path::file_name).and_then(|n| n.to_str()).and_then(|n| candidate(n, false));
+            let h = exe
+                .as_deref()
+                .and_then(Path::file_name)
+                .and_then(|n| n.to_str())
+                .and_then(|n| candidate(n, false));
             self.exes.insert(p.pid, (p.proc_start.clone(), h));
         }
     }
@@ -293,7 +340,10 @@ impl Tracker {
             if windows {
                 return None;
             }
-            self.exes.get(&p.pid).filter(|(start, _)| *start == p.proc_start).and_then(|(_, h)| *h)
+            self.exes
+                .get(&p.pid)
+                .filter(|(start, _)| *start == p.proc_start)
+                .and_then(|(_, h)| *h)
         })
     }
 
@@ -301,14 +351,25 @@ impl Tracker {
     /// `claunch run` (solo se guarda eso). Uno que no se deja leer se
     /// reintenta en la pasada siguiente.
     fn read_claunch(&mut self, os: &impl Os, procs: &[RawProc], me: u32, windows: bool) {
-        let ours: HashMap<u32, &RawProc> = procs.iter().filter(|p| p.pid != me && is_claunch(&p.name, windows)).map(|p| (p.pid, p)).collect();
-        self.claunch.retain(|pid, (start, _)| ours.get(pid).is_some_and(|p| p.proc_start == *start));
+        let ours: HashMap<u32, &RawProc> = procs
+            .iter()
+            .filter(|p| p.pid != me && is_claunch(&p.name, windows))
+            .map(|p| (p.pid, p))
+            .collect();
+        self.claunch
+            .retain(|pid, (start, _)| ours.get(pid).is_some_and(|p| p.proc_start == *start));
         for (pid, p) in ours {
             if self.claunch.contains_key(&pid) {
                 continue;
             }
             if let Some(d) = os.inspect(p) {
-                self.claunch.insert(pid, (p.proc_start.clone(), d.argv.get(1).is_some_and(|a| a == "run")));
+                self.claunch.insert(
+                    pid,
+                    (
+                        p.proc_start.clone(),
+                        d.argv.get(1).is_some_and(|a| a == "run"),
+                    ),
+                );
             }
         }
     }
@@ -323,7 +384,12 @@ impl Tracker {
         if !is_claunch(&p.name, windows) {
             return None;
         }
-        Some(self.claunch.get(&p.pid).filter(|(start, _)| *start == p.proc_start).is_none_or(|(_, run)| *run))
+        Some(
+            self.claunch
+                .get(&p.pid)
+                .filter(|(start, _)| *start == p.proc_start)
+                .is_none_or(|(_, run)| *run),
+        )
     }
 
     /// `true` si `p` lo abrió claunch (y ya lo ve `live`, o lo verá en cuanto
@@ -338,16 +404,27 @@ impl Tracker {
     /// ventanas que abre (una consola, un emulador de terminal) son hijas
     /// suyas y, con la shell que se queda abierta al salir del agente, en
     /// ellas se abren a mano sesiones que sí son externas.
-    fn from_claunch(&self, p: &RawProc, by_pid: &HashMap<u32, &RawProc>, own: &[(u32, Option<String>)], me: u32, windows: bool) -> bool {
+    fn from_claunch(
+        &self,
+        p: &RawProc,
+        by_pid: &HashMap<u32, &RawProc>,
+        own: &[(u32, Option<String>)],
+        me: u32,
+        windows: bool,
+    ) -> bool {
         let mut cur = p;
         for depth in 0..MAX_DEPTH {
-            if own.iter().any(|(pid, start)| *pid == cur.pid && start.as_ref().is_none_or(|s| *s == cur.proc_start)) {
+            if own.iter().any(|(pid, start)| {
+                *pid == cur.pid && start.as_ref().is_none_or(|s| *s == cur.proc_start)
+            }) {
                 return true;
             }
             if let Some(run) = self.claunch_run(cur, me, windows) {
                 return run || depth <= 1;
             }
-            let Some(&parent) = by_pid.get(&cur.ppid) else { return false };
+            let Some(&parent) = by_pid.get(&cur.ppid) else {
+                return false;
+            };
             // Un «padre» nacido después que el hijo es otro proceso con el pid
             // reciclado: la familia acaba aquí.
             if parent.pid == cur.pid || parent.started_ms > cur.started_ms {
@@ -360,37 +437,65 @@ impl Tracker {
 
     /// Lee y clasifica un proceso si no está en caché o toca releerlo.
     fn read(&mut self, os: &impl Os, p: &RawProc, h: Harness) {
-        let fresh = self.seen.get(&p.pid).filter(|s| s.proc_start == p.proc_start).is_some_and(|s| {
-            // El argv no cambia; la carpeta, sí (y una sesión de Pi la necesita).
-            let reread = !s.read || (h == Harness::Pi && s.class.as_ref().is_some_and(|c| c.role == Role::Interactive));
-            !reread || self.pass - s.pass < REREAD_PASSES
-        });
+        let fresh = self
+            .seen
+            .get(&p.pid)
+            .filter(|s| s.proc_start == p.proc_start)
+            .is_some_and(|s| {
+                // El argv no cambia; la carpeta, sí (y una sesión de Pi la necesita).
+                let reread = !s.read
+                    || (h == Harness::Pi
+                        && s.class
+                            .as_ref()
+                            .is_some_and(|c| c.role == Role::Interactive));
+                !reread || self.pass - s.pass < REREAD_PASSES
+            });
         if fresh {
             return;
         }
         let detail = os.inspect(p);
         let class = detail.as_ref().and_then(|d| {
             let (role, target, dir) = classify(h, &p.name, d.exe.as_deref(), &d.argv)?;
-            Some(Class { role, target, dir, cwd: d.cwd.clone(), tty: d.tty })
+            Some(Class {
+                role,
+                target,
+                codex_app_server: h == Harness::Codex
+                    && d.argv.get(1).is_some_and(|arg| arg == "app-server"),
+                dir,
+                cwd: d.cwd.clone(),
+                tty: d.tty,
+            })
         });
         // `detail` (con el argv) se suelta aquí.
-        self.seen.insert(p.pid, Seen { proc_start: p.proc_start.clone(), class, read: detail.is_some(), pass: self.pass });
+        self.seen.insert(
+            p.pid,
+            Seen {
+                proc_start: p.proc_start.clone(),
+                class,
+                read: detail.is_some(),
+                pass: self.pass,
+            },
+        );
     }
 
     fn class(&self, p: &RawProc) -> Option<&Class> {
-        self.seen.get(&p.pid).filter(|s| s.proc_start == p.proc_start)?.class.as_ref()
+        self.seen
+            .get(&p.pid)
+            .filter(|s| s.proc_start == p.proc_start)?
+            .class
+            .as_ref()
     }
 
     /// Lo clasificado de un proceso que abre una sesión en una terminal.
     fn interactive(&self, p: &RawProc) -> Option<&Class> {
         // Un TUI sin terminal en la entrada o la salida no es una sesión que se use.
-        self.class(p).filter(|c| c.role == Role::Interactive && c.tty != Some(false))
+        self.class(p)
+            .filter(|c| c.role == Role::Interactive && c.tty != Some(false))
     }
 
-    /// Codex: el único titular del lock del hilo es un `codex` interactivo.
-    /// El id del argv no basta: en modo servidor compartido (daemon) el lock
-    /// lo tiene el daemon y el hilo puede seguir cargado aunque la terminal
-    /// haya cambiado de sesión.
+    /// Codex: el lock vincula el proceso a un hilo. Un CLI interactivo identifica
+    /// una conversación abierta; un app-server puede conservar varias cargadas,
+    /// así que se marcan como abiertas/en reposo sin afirmar cuál está elegida.
     #[allow(clippy::too_many_arguments)]
     fn codex<'m, 'p>(
         &mut self,
@@ -402,15 +507,26 @@ impl Tracker {
         now: Instant,
         found: &mut Vec<Union<'m, 'p>>,
     ) {
-        // Solo los hilos visibles: los subagentes (ocultos) viven en el mismo
-        // proceso y no hacen dudar de cuál mira el usuario.
-        let locks = self.locks(os, Harness::Codex, &[dir.to_path_buf()], visible, false, by_pid, now);
-        for (meta, pid) in single_holders(&locks) {
-            // Un daemon, VS Code (`app-server`), `exec` o un proceso de claunch: no.
-            if let Some(&(p, Harness::Codex)) = cands.get(&pid)
-                && self.interactive(p).is_some()
-            {
-                found.push((Harness::Codex, meta, p));
+        // Solo los hilos visibles: los subagentes (ocultos) no se muestran como
+        // chats del usuario.
+        let locks = self.locks(
+            os,
+            Harness::Codex,
+            &[dir.to_path_buf()],
+            visible,
+            false,
+            by_pid,
+            now,
+        );
+        for lock in locks {
+            let (Some(meta), Some(pid)) = (lock.meta, lock.holder) else {
+                continue;
+            };
+            if let Some(&(p, Harness::Codex)) = cands.get(&pid) {
+                let class = self.class(p);
+                if self.interactive(p).is_some() || class.is_some_and(|c| c.codex_app_server) {
+                    found.push((Harness::Codex, meta, p));
+                }
             }
         }
     }
@@ -435,7 +551,12 @@ impl Tracker {
         // sea nueva y aún sin indexar) basta para dudar.
         let locks = self.locks(os, Harness::Antigravity, dirs, visible, true, by_pid, now);
         // Un `agy` cuyo padre es otro `agy` es su actualizador o un auxiliar.
-        let ok = |p: &RawProc| self.interactive(p).is_some() && !child_of(p, by_pid, |q| self.kind(q, windows) == Some(Harness::Antigravity));
+        let ok = |p: &RawProc| {
+            self.interactive(p).is_some()
+                && !child_of(p, by_pid, |q| {
+                    self.kind(q, windows) == Some(Harness::Antigravity)
+                })
+        };
         for (meta, pid) in single_holders(&locks) {
             if let Some(&(p, Harness::Antigravity)) = cands.get(&pid)
                 && ok(p)
@@ -448,8 +569,16 @@ impl Tracker {
             if h != Harness::Antigravity || holding.contains(&p.pid) || !ok(p) {
                 continue;
             }
-            let Some(Class { target: Target::Id(id), .. }) = self.class(p) else { continue };
-            let [meta] = visible.get(Harness::Antigravity, id) else { continue };
+            let Some(Class {
+                target: Target::Id(id),
+                ..
+            }) = self.class(p)
+            else {
+                continue;
+            };
+            let [meta] = visible.get(Harness::Antigravity, id) else {
+                continue;
+            };
             // Bloqueada por otro, o por alguien que no se sabe: no es de este.
             if locks.iter().any(|l| l.id == meta.id) {
                 continue;
@@ -460,16 +589,29 @@ impl Tracker {
 
     /// opencode: TUI o `mini` con `-s <id>` (sin `--fork`) de una sesión del
     /// índice local. Con reserva: la TUI puede tener otras pestañas.
-    fn opencode<'m, 'p>(&self, visible: &Visible<'m>, cands: &HashMap<u32, (&'p RawProc, Harness)>, found: &mut Vec<Union<'m, 'p>>) {
+    fn opencode<'m, 'p>(
+        &self,
+        visible: &Visible<'m>,
+        cands: &HashMap<u32, (&'p RawProc, Harness)>,
+        found: &mut Vec<Union<'m, 'p>>,
+    ) {
         for &(p, h) in cands.values() {
             if h != Harness::Opencode {
                 continue;
             }
-            let Some(c) = self.interactive(p) else { continue };
+            let Some(c) = self.interactive(p) else {
+                continue;
+            };
             let Target::Id(id) = &c.target else { continue };
-            let [meta] = visible.get(Harness::Opencode, id) else { continue };
+            let [meta] = visible.get(Harness::Opencode, id) else {
+                continue;
+            };
             if let Some(dir) = &c.dir {
-                let dir = if dir.is_absolute() { Some(dir.clone()) } else { c.cwd.as_ref().map(|cwd| cwd.join(dir)) };
+                let dir = if dir.is_absolute() {
+                    Some(dir.clone())
+                } else {
+                    c.cwd.as_ref().map(|cwd| cwd.join(dir))
+                };
                 // Si el posicional no es una carpeta, es un subcomando que claunch no conoce.
                 if !dir.is_some_and(|d| d.is_dir()) {
                     continue;
@@ -481,29 +623,58 @@ impl Tracker {
 
     /// Pi (solo Windows: en Linux reescribe su argv). Resuelve la sesión en el
     /// proyecto de su carpeta, así que la unión exige que case también ella.
-    fn pi<'m, 'p>(&self, visible: &Visible<'m>, cands: &HashMap<u32, (&'p RawProc, Harness)>, found: &mut Vec<Union<'m, 'p>>) {
+    fn pi<'m, 'p>(
+        &self,
+        visible: &Visible<'m>,
+        cands: &HashMap<u32, (&'p RawProc, Harness)>,
+        found: &mut Vec<Union<'m, 'p>>,
+    ) {
         for &(p, h) in cands.values() {
             if h != Harness::Pi {
                 continue;
             }
-            let Some(c) = self.interactive(p) else { continue };
+            let Some(c) = self.interactive(p) else {
+                continue;
+            };
             // Un proceso elevado no deja leer su carpeta: sin ella no se sabe el proyecto.
-            let Some(cwd) = c.cwd.as_deref() else { continue };
+            let Some(cwd) = c.cwd.as_deref() else {
+                continue;
+            };
             let project = paths::key(cwd);
-            let here = |m: &SessionMeta| m.cwd.as_deref().is_some_and(|d| paths::key(Path::new(d)) == project);
+            let here = |m: &SessionMeta| {
+                m.cwd
+                    .as_deref()
+                    .is_some_and(|d| paths::key(Path::new(d)) == project)
+            };
             let meta = match &c.target {
                 // Con ese id en otro proyecto, Pi crea otra sesión con el mismo id.
-                Target::Id(id) | Target::Fork { new: Some(id) } => single(visible.get(Harness::Pi, id).iter().copied().filter(|m| here(m))),
+                Target::Id(id) | Target::Fork { new: Some(id) } => single(
+                    visible
+                        .get(Harness::Pi, id)
+                        .iter()
+                        .copied()
+                        .filter(|m| here(m)),
+                ),
                 Target::File(f) => {
                     let file = paths::key(&cwd.join(f));
-                    single(visible.all(Harness::Pi).filter(|m| paths::key(&m.file) == file))
+                    single(
+                        visible
+                            .all(Harness::Pi)
+                            .filter(|m| paths::key(&m.file) == file),
+                    )
                 }
                 // Pi busca en el proyecto el id exacto y, si no, el primer
                 // prefijo; si solo lo encuentra en otro proyecto, bifurca. Aquí
                 // se exige que en el proyecto solo haya una.
                 Target::Prefix(x) => {
-                    let mine: Vec<&SessionMeta> = visible.all(Harness::Pi).filter(|m| here(m) && m.id.starts_with(x.as_str())).collect();
-                    mine.iter().copied().find(|m| m.id == *x).or_else(|| single(mine.iter().copied()))
+                    let mine: Vec<&SessionMeta> = visible
+                        .all(Harness::Pi)
+                        .filter(|m| here(m) && m.id.starts_with(x.as_str()))
+                        .collect();
+                    mine.iter()
+                        .copied()
+                        .find(|m| m.id == *x)
+                        .or_else(|| single(mine.iter().copied()))
                 }
                 _ => None,
             };
@@ -531,10 +702,18 @@ impl Tracker {
         let mut out = Vec::new();
         let mut seen: Vec<PathBuf> = Vec::new();
         for dir in dirs {
-            let Ok(entries) = std::fs::read_dir(dir) else { continue };
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                continue;
+            };
             for e in entries.flatten() {
                 let path = e.path();
-                let Some(id) = path.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_suffix(".lock")) else { continue };
+                let Some(id) = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .and_then(|n| n.strip_suffix(".lock"))
+                else {
+                    continue;
+                };
                 let meta = match visible.get(h, id) {
                     [meta] => Some(*meta),
                     // Un id repetido no dice qué sesión es.
@@ -545,13 +724,18 @@ impl Tracker {
                 };
                 if os.locked(&path) == Some(true) {
                     let holder = self.holder(os, h, &path, by_pid, now);
-                    out.push(Lock { id: id.to_string(), meta, holder });
+                    out.push(Lock {
+                        id: id.to_string(),
+                        meta,
+                        holder,
+                    });
                     seen.push(path);
                 }
             }
         }
         // Lo de los locks sueltos o borrados ya no sirve.
-        self.held.retain(|path, c| c.harness != h || seen.contains(path));
+        self.held
+            .retain(|path, c| c.harness != h || seen.contains(path));
         out
     }
 
@@ -559,16 +743,30 @@ impl Tracker {
     /// único proceso que tiene abierto el archivo; en Linux, el único que
     /// figura en `/proc/locks`. Allí preguntar es otra lectura de
     /// `/proc/locks`, como `locked`, y no se guarda.
-    fn holder(&mut self, os: &impl Os, h: Harness, path: &Path, by_pid: &HashMap<u32, &RawProc>, now: Instant) -> Option<u32> {
+    fn holder(
+        &mut self,
+        os: &impl Os,
+        h: Harness,
+        path: &Path,
+        by_pid: &HashMap<u32, &RawProc>,
+        now: Instant,
+    ) -> Option<u32> {
         let cache = os.windows();
         if cache && let Some(c) = self.held.get(path) {
             // `None`: el titular ya no vive (o su pid es de otro proceso).
             let owner = match &c.owner {
-                Some((pid, start)) => by_pid.get(pid).filter(|p| p.proc_start == *start).map(|p| Some(*p)),
+                Some((pid, start)) => by_pid
+                    .get(pid)
+                    .filter(|p| p.proc_start == *start)
+                    .map(|p| Some(*p)),
                 None => Some(None),
             };
             if let Some(owner) = owner {
-                let ttl = if owner.is_some_and(|p| self.interactive(p).is_some()) { MARKED_TTL } else { HOLDER_TTL };
+                let ttl = if owner.is_some_and(|p| self.interactive(p).is_some()) {
+                    MARKED_TTL
+                } else {
+                    HOLDER_TTL
+                };
                 if now.saturating_duration_since(c.at) < ttl {
                     return owner.map(|p| p.pid);
                 }
@@ -577,7 +775,11 @@ impl Tracker {
         self.held.remove(path);
         // Esta TUI no cuenta: es la que pregunta.
         let me = std::process::id();
-        let pids: Vec<u32> = os.holders(path).into_iter().filter(|pid| *pid != me).collect();
+        let pids: Vec<u32> = os
+            .holders(path)
+            .into_iter()
+            .filter(|pid| *pid != me)
+            .collect();
         let owner = match pids.as_slice() {
             // Codex abre un momento los locks de otros hilos al limpiar y al
             // publicar: con dos o más se pregunta otra vez en la pasada siguiente.
@@ -588,7 +790,14 @@ impl Tracker {
         };
         let pid = owner.map(|p| p.pid);
         if cache {
-            self.held.insert(path.to_path_buf(), Held { harness: h, owner: owner.map(|p| (p.pid, p.proc_start.clone())), at: now });
+            self.held.insert(
+                path.to_path_buf(),
+                Held {
+                    harness: h,
+                    owner: owner.map(|p| (p.pid, p.proc_start.clone())),
+                    at: now,
+                },
+            );
         }
         pid
     }
@@ -610,7 +819,10 @@ fn single_holders<'m>(locks: &[Lock<'m>]) -> Vec<(&'m SessionMeta, u32)> {
     for pid in locks.iter().filter_map(|l| l.holder) {
         *count.entry(pid).or_default() += 1;
     }
-    locks.iter().filter_map(|l| Some((l.meta?, l.holder.filter(|pid| count[pid] == 1)?))).collect()
+    locks
+        .iter()
+        .filter_map(|l| Some((l.meta?, l.holder.filter(|pid| count[pid] == 1)?)))
+        .collect()
 }
 
 /// El único elemento, si solo hay uno.
@@ -632,8 +844,15 @@ impl<'m> Visible<'m> {
                 continue;
             }
             // Las mismas que lista el catálogo (`Catalog::build`).
-            for m in prev.values().filter(|m| m.has_messages && !m.hidden && m.cwd.is_some()) {
-                by.entry(*h).or_default().entry(m.id.as_str()).or_default().push(m);
+            for m in prev
+                .values()
+                .filter(|m| m.has_messages && !m.hidden && m.cwd.is_some())
+            {
+                by.entry(*h)
+                    .or_default()
+                    .entry(m.id.as_str())
+                    .or_default()
+                    .push(m);
             }
         }
         Visible { by }
@@ -648,11 +867,18 @@ impl<'m> Visible<'m> {
     }
 
     fn get(&self, h: Harness, id: &str) -> &[&'m SessionMeta] {
-        self.by.get(&h).and_then(|m| m.get(id)).map(Vec::as_slice).unwrap_or(&[])
+        self.by
+            .get(&h)
+            .and_then(|m| m.get(id))
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
     }
 
     fn all(&self, h: Harness) -> impl Iterator<Item = &'m SessionMeta> + '_ {
-        self.by.get(&h).into_iter().flat_map(|m| m.values().flatten().copied())
+        self.by
+            .get(&h)
+            .into_iter()
+            .flat_map(|m| m.values().flatten().copied())
     }
 }
 
@@ -695,12 +921,18 @@ fn candidate(name: &str, windows: bool) -> Option<Harness> {
 }
 
 fn is_claunch(name: &str, windows: bool) -> bool {
-    if windows { name.eq_ignore_ascii_case("claunch.exe") } else { name == "claunch" }
+    if windows {
+        name.eq_ignore_ascii_case("claunch.exe")
+    } else {
+        name == "claunch"
+    }
 }
 
 /// El padre de `p` (si nació antes que él) cumple `is`.
 fn child_of(p: &RawProc, by_pid: &HashMap<u32, &RawProc>, is: impl Fn(&RawProc) -> bool) -> bool {
-    by_pid.get(&p.ppid).is_some_and(|q| q.pid != p.pid && q.started_ms <= p.started_ms && is(q))
+    by_pid
+        .get(&p.ppid)
+        .is_some_and(|q| q.pid != p.pid && q.started_ms <= p.started_ms && is(q))
 }
 
 // ---------------------------------------------------------------- argv
@@ -708,7 +940,12 @@ fn child_of(p: &RawProc, by_pid: &HashMap<u32, &RawProc>, is: impl Fn(&RawProc) 
 /// Rol, sesión nombrada y carpeta explícita de un proceso del agente `h`
 /// según su argv. `None`: no es de ese agente o su argv no se entiende sin
 /// dudas (y entonces no se une).
-fn classify(h: Harness, name: &str, exe: Option<&Path>, argv: &[String]) -> Option<(Role, Target, Option<PathBuf>)> {
+fn classify(
+    h: Harness,
+    name: &str,
+    exe: Option<&Path>,
+    argv: &[String],
+) -> Option<(Role, Target, Option<PathBuf>)> {
     let args = argv.get(1..)?;
     match h {
         // Publica sus sesiones él mismo (`live::scan`).
@@ -728,7 +965,11 @@ fn is_node(name: &str, exe: Option<&Path>) -> bool {
         let n = n.to_ascii_lowercase();
         n == "node" || n == "node.exe"
     };
-    node(name) || exe.and_then(|e| e.file_name()).and_then(|n| n.to_str()).is_some_and(node)
+    node(name)
+        || exe
+            .and_then(|e| e.file_name())
+            .and_then(|n| n.to_str())
+            .is_some_and(node)
 }
 
 /// Script que ejecuta node (su primer argumento que no es una opción), con
@@ -744,12 +985,21 @@ fn node_script(args: &[String]) -> Option<(usize, String)> {
 }
 
 fn is_uuid(s: &str) -> bool {
-    s.len() == 36 && s.bytes().enumerate().all(|(i, b)| if matches!(i, 8 | 13 | 18 | 23) { b == b'-' } else { b.is_ascii_hexdigit() })
+    s.len() == 36
+        && s.bytes().enumerate().all(|(i, b)| {
+            if matches!(i, 8 | 13 | 18 | 23) {
+                b == b'-'
+            } else {
+                b.is_ascii_hexdigit()
+            }
+        })
 }
 
 /// Palabra en minúsculas con guiones, como los subcomandos.
 fn is_word(s: &str) -> bool {
-    s.bytes().next().is_some_and(|b| b.is_ascii_lowercase()) && s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    s.bytes().next().is_some_and(|b| b.is_ascii_lowercase())
+        && s.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
 /// Opciones y posicionales de un argv.
@@ -765,7 +1015,11 @@ impl<'a> Args<'a> {
     /// `-x valor`. `values` son las opciones con valor; `multi`, las que se
     /// comen todos los valores que las siguen.
     fn parse(args: &'a [String], values: &[&str], multi: &[&str]) -> Args<'a> {
-        let mut out = Args { opts: Vec::new(), pos: Vec::new(), before_dashes: usize::MAX };
+        let mut out = Args {
+            opts: Vec::new(),
+            pos: Vec::new(),
+            before_dashes: usize::MAX,
+        };
         let mut it = args.iter().map(String::as_str).peekable();
         while let Some(a) = it.next() {
             if a == "--" {
@@ -784,7 +1038,9 @@ impl<'a> Args<'a> {
                 }
             } else {
                 match a.char_indices().nth(2) {
-                    Some((i, _)) if values.contains(&&a[..i]) => (&a[..i], Some(a[i..].strip_prefix('=').unwrap_or(&a[i..]))),
+                    Some((i, _)) if values.contains(&&a[..i]) => {
+                        (&a[..i], Some(a[i..].strip_prefix('=').unwrap_or(&a[i..])))
+                    }
                     _ => (a, None),
                 }
             };
@@ -811,7 +1067,11 @@ impl<'a> Args<'a> {
     /// opciones acaban en el primer posicional; lo que sigue es del
     /// subcomando. Los nombres se guardan sin guiones.
     fn parse_go(args: &'a [String], values: &[&str]) -> Args<'a> {
-        let mut out = Args { opts: Vec::new(), pos: Vec::new(), before_dashes: usize::MAX };
+        let mut out = Args {
+            opts: Vec::new(),
+            pos: Vec::new(),
+            before_dashes: usize::MAX,
+        };
         let mut it = args.iter().map(String::as_str);
         while let Some(a) = it.next() {
             if a == "--" {
@@ -819,7 +1079,11 @@ impl<'a> Args<'a> {
                 out.pos.extend(it);
                 break;
             }
-            let Some(flag) = a.strip_prefix("--").or_else(|| a.strip_prefix('-')).filter(|f| !f.is_empty() && !f.starts_with('-')) else {
+            let Some(flag) = a
+                .strip_prefix("--")
+                .or_else(|| a.strip_prefix('-'))
+                .filter(|f| !f.is_empty() && !f.starts_with('-'))
+            else {
                 out.pos.push(a);
                 out.pos.extend(it);
                 break;
@@ -828,7 +1092,13 @@ impl<'a> Args<'a> {
                 Some((k, v)) => (k, Some(v)),
                 None => (flag, None),
             };
-            let value = if inline.is_some() { inline } else if values.contains(&name) { it.next() } else { None };
+            let value = if inline.is_some() {
+                inline
+            } else if values.contains(&name) {
+                it.next()
+            } else {
+                None
+            };
             out.opts.push((name, value));
         }
         out
@@ -840,19 +1110,43 @@ impl<'a> Args<'a> {
 
     /// Valor de la última aparición de la opción.
     fn value(&self, names: &[&str]) -> Option<&'a str> {
-        self.opts.iter().rev().find(|(n, _)| names.contains(n)).and_then(|(_, v)| *v)
+        self.opts
+            .iter()
+            .rev()
+            .find(|(n, _)| names.contains(n))
+            .and_then(|(_, v)| *v)
     }
 
     /// El subcomando: el primer posicional, si va antes de `--`.
     fn command(&self) -> Option<&'a str> {
-        if self.before_dashes == 0 { None } else { self.pos.first().copied() }
+        if self.before_dashes == 0 {
+            None
+        } else {
+            self.pos.first().copied()
+        }
     }
 }
 
 /// Opciones de `codex` que llevan valor (`--help` de la 0.167).
 const CODEX_VALUES: &[&str] = &[
-    "-c", "--config", "--enable", "--disable", "--remote", "--remote-auth-token-env", "-m", "--model", "--local-provider", "-p",
-    "--profile", "-s", "--sandbox", "-C", "--cd", "--add-dir", "-a", "--ask-for-approval",
+    "-c",
+    "--config",
+    "--enable",
+    "--disable",
+    "--remote",
+    "--remote-auth-token-env",
+    "-m",
+    "--model",
+    "--local-provider",
+    "-p",
+    "--profile",
+    "-s",
+    "--sandbox",
+    "-C",
+    "--cd",
+    "--add-dir",
+    "-a",
+    "--ask-for-approval",
 ];
 /// `-i/--image <FILE>...` se come todos los valores que la siguen.
 const CODEX_MULTI: &[&str] = &["-i", "--image"];
@@ -889,10 +1183,36 @@ fn codex(args: &[String]) -> Option<(Role, Target, Option<PathBuf>)> {
 }
 
 /// Opciones de `opencode` (TUI y `mini`) que llevan valor (`--help` de la 2.2.5).
-const OPENCODE_VALUES: &[&str] = &["-s", "--session", "--server", "--prompt", "--log-level", "-m", "--model", "--agent", "--replay-limit"];
+const OPENCODE_VALUES: &[&str] = &[
+    "-s",
+    "--session",
+    "--server",
+    "--prompt",
+    "--log-level",
+    "-m",
+    "--model",
+    "--agent",
+    "--replay-limit",
+];
 /// Subcomandos de `opencode` sin sesión interactiva, salvo `run` (`--help` de la 2.2.5).
-const OPENCODE_HELPERS: &[&str] =
-    &["serve", "acp", "api", "session", "service", "debug", "models", "stats", "auth", "mcp", "plugin", "upgrade", "update", "uninstall", "reload", "pair"];
+const OPENCODE_HELPERS: &[&str] = &[
+    "serve",
+    "acp",
+    "api",
+    "session",
+    "service",
+    "debug",
+    "models",
+    "stats",
+    "auth",
+    "mcp",
+    "plugin",
+    "upgrade",
+    "update",
+    "uninstall",
+    "reload",
+    "pair",
+];
 
 fn opencode(args: &[String]) -> Option<(Role, Target, Option<PathBuf>)> {
     let a = Args::parse(args, OPENCODE_VALUES, &[]);
@@ -919,12 +1239,41 @@ fn opencode(args: &[String]) -> Option<(Role, Target, Option<PathBuf>)> {
 
 /// Opciones de `agy` que llevan valor (su `--help`); las demás son interruptores.
 const AGY_VALUES: &[&str] = &[
-    "add-dir", "agent", "conversation", "effort", "i", "prompt-interactive", "input-format", "json-schema", "log-file", "mode", "model",
-    "output-format", "p", "print", "print-timeout", "project", "prompt", "settings",
+    "add-dir",
+    "agent",
+    "conversation",
+    "effort",
+    "i",
+    "prompt-interactive",
+    "input-format",
+    "json-schema",
+    "log-file",
+    "mode",
+    "model",
+    "output-format",
+    "p",
+    "print",
+    "print-timeout",
+    "project",
+    "prompt",
+    "settings",
 ];
 /// Subcomandos de `agy` (su `--help`): ninguno es una sesión interactiva.
-const AGY_COMMANDS: &[&str] =
-    &["acp", "agent", "agents", "changelog", "help", "install", "mcp", "mic-serve", "models", "plugin", "plugins", "remote-control", "update"];
+const AGY_COMMANDS: &[&str] = &[
+    "acp",
+    "agent",
+    "agents",
+    "changelog",
+    "help",
+    "install",
+    "mcp",
+    "mic-serve",
+    "models",
+    "plugin",
+    "plugins",
+    "remote-control",
+    "update",
+];
 
 fn agy(args: &[String]) -> Option<(Role, Target, Option<PathBuf>)> {
     let a = Args::parse_go(args, AGY_VALUES);
@@ -932,7 +1281,9 @@ fn agy(args: &[String]) -> Option<(Role, Target, Option<PathBuf>)> {
         return Some((Role::Helper, Target::Other, None));
     }
     match a.command() {
-        Some(sub) if AGY_COMMANDS.contains(&sub) => return Some((Role::Helper, Target::Other, None)),
+        Some(sub) if AGY_COMMANDS.contains(&sub) => {
+            return Some((Role::Helper, Target::Other, None));
+        }
         // Un posicional que no es subcomando: no se sabe qué hace.
         Some(_) => return None,
         None => {}
@@ -968,7 +1319,10 @@ fn pi(name: &str, exe: Option<&Path>, args: &[String]) -> Option<(Role, Target, 
         return None;
     }
     let args = &args[at + 1..];
-    if args.first().is_some_and(|a| PI_COMMANDS.contains(&a.as_str())) {
+    if args
+        .first()
+        .is_some_and(|a| PI_COMMANDS.contains(&a.as_str()))
+    {
         return Some((Role::Helper, Target::Other, None));
     }
     let p = PiArgs::parse(args);
@@ -982,7 +1336,9 @@ fn pi(name: &str, exe: Option<&Path>, args: &[String]) -> Option<(Role, Target, 
         // Sin archivo, o en una carpeta de sesiones que claunch no indexa.
         Target::Other
     } else if p.fork {
-        Target::Fork { new: p.session_id.map(str::to_string) }
+        Target::Fork {
+            new: p.session_id.map(str::to_string),
+        }
     } else if p.session_id.is_some() && (p.session.is_some() || p.cont || p.resume) {
         // `--session-id` no se combina con `--session`, `-c` ni `-r`: Pi da error.
         Target::Other
@@ -990,7 +1346,11 @@ fn pi(name: &str, exe: Option<&Path>, args: &[String]) -> Option<(Role, Target, 
         Target::Id(id.to_string())
     } else if let Some(s) = p.session {
         // Pi la toma por ruta si lleva una barra o acaba en `.jsonl`.
-        if s.contains(['/', '\\']) || s.ends_with(".jsonl") { Target::File(PathBuf::from(s)) } else { Target::Prefix(s.to_string()) }
+        if s.contains(['/', '\\']) || s.ends_with(".jsonl") {
+            Target::File(PathBuf::from(s))
+        } else {
+            Target::Prefix(s.to_string())
+        }
     } else if p.cont || p.resume {
         Target::Other
     } else {
@@ -1031,9 +1391,30 @@ impl<'a> PiArgs<'a> {
                 "--resume" | "-r" => p.resume = true,
                 "--no-session" => p.no_session = true,
                 // Las que llevan valor solo lo toman si lo hay.
-                "--mode" | "--provider" | "--model" | "--api-key" | "--system-prompt" | "--append-system-prompt" | "--name" | "-n"
-                | "--session" | "--session-id" | "--fork" | "--session-dir" | "--models" | "--tools" | "-t" | "--exclude-tools" | "-xt"
-                | "--thinking" | "--export" | "--extension" | "-e" | "--skill" | "--prompt-template" | "--theme"
+                "--mode"
+                | "--provider"
+                | "--model"
+                | "--api-key"
+                | "--system-prompt"
+                | "--append-system-prompt"
+                | "--name"
+                | "-n"
+                | "--session"
+                | "--session-id"
+                | "--fork"
+                | "--session-dir"
+                | "--models"
+                | "--tools"
+                | "-t"
+                | "--exclude-tools"
+                | "-xt"
+                | "--thinking"
+                | "--export"
+                | "--extension"
+                | "-e"
+                | "--skill"
+                | "--prompt-template"
+                | "--theme"
                     if next.is_some() =>
                 {
                     i += 1;
@@ -1049,7 +1430,9 @@ impl<'a> PiArgs<'a> {
                 }
                 "--print" | "-p" => {
                     p.print = true;
-                    if next.is_some_and(|n| !n.starts_with('@') && (!n.starts_with('-') || n.starts_with("---"))) {
+                    if next.is_some_and(|n| {
+                        !n.starts_with('@') && (!n.starts_with('-') || n.starts_with("---"))
+                    }) {
                         i += 1;
                     }
                 }
@@ -1110,31 +1493,80 @@ mod tests {
     fn codex_argv() {
         let c = |v: &[&str]| of(Harness::Codex, "codex.exe", v);
         assert_eq!(c(&["codex"]), open(Target::New));
-        assert_eq!(c(&["codex", "-m", "gpt-5.5", "arregla el login"]), open(Target::New));
-        assert_eq!(c(&["codex", "resume", UUID.to_uppercase().as_str()]), open(Target::Id(UUID.into())));
-        assert_eq!(c(&["codex", "resume", "mi-hilo"]), open(Target::Name("mi-hilo".into())));
+        assert_eq!(
+            c(&["codex", "-m", "gpt-5.5", "arregla el login"]),
+            open(Target::New)
+        );
+        assert_eq!(
+            c(&["codex", "resume", UUID.to_uppercase().as_str()]),
+            open(Target::Id(UUID.into()))
+        );
+        assert_eq!(
+            c(&["codex", "resume", "mi-hilo"]),
+            open(Target::Name("mi-hilo".into()))
+        );
         assert_eq!(c(&["codex", "resume", "--last"]), open(Target::Other));
-        assert_eq!(c(&["codex", "fork", UUID]), open(Target::Fork { new: None }));
+        assert_eq!(
+            c(&["codex", "fork", UUID]),
+            open(Target::Fork { new: None })
+        );
         // Las opciones con valor no se toman por el subcomando; `-C` da la carpeta.
         assert_eq!(
             c(&["codex", "-c", "model=x", "-C", "/r/app", "resume", UUID]),
-            Some((Role::Interactive, Target::Id(UUID.into()), Some(PathBuf::from("/r/app"))))
+            Some((
+                Role::Interactive,
+                Target::Id(UUID.into()),
+                Some(PathBuf::from("/r/app"))
+            ))
         );
-        assert_eq!(c(&["codex", "--cd=/r/app", "-s", "read-only"]), Some((Role::Interactive, Target::New, Some(PathBuf::from("/r/app")))));
+        assert_eq!(
+            c(&["codex", "--cd=/r/app", "-s", "read-only"]),
+            Some((
+                Role::Interactive,
+                Target::New,
+                Some(PathBuf::from("/r/app"))
+            ))
+        );
         // `-i` se come sus imágenes, y tras `--` todo es el prompt.
-        assert_eq!(c(&["codex", "-i", "a.png", "b.png", "--", "exec"]), open(Target::New));
+        assert_eq!(
+            c(&["codex", "-i", "a.png", "b.png", "--", "exec"]),
+            open(Target::New)
+        );
         assert_eq!(role(c(&["codex", "exec", "hola"])), Some(Role::Batch));
-        assert_eq!(role(c(&["codex", "e", "--json", "hola"])), Some(Role::Batch));
-        assert_eq!(role(c(&["codex", "-a", "never", "review"])), Some(Role::Batch));
+        assert_eq!(
+            role(c(&["codex", "e", "--json", "hola"])),
+            Some(Role::Batch)
+        );
+        assert_eq!(
+            role(c(&["codex", "-a", "never", "review"])),
+            Some(Role::Batch)
+        );
         // VS Code, la app y el daemon (`app-server`), y `agents`, que es multisesión.
-        assert_eq!(role(c(&["codex", "-c", "features.code_mode_host=true", "app-server", "--analytics-default-enabled"])), Some(Role::Helper));
-        assert_eq!(role(c(&["codex", "app-server", "--listen", "unix://"])), Some(Role::Helper));
+        assert_eq!(
+            role(c(&[
+                "codex",
+                "-c",
+                "features.code_mode_host=true",
+                "app-server",
+                "--analytics-default-enabled"
+            ])),
+            Some(Role::Helper)
+        );
+        assert_eq!(
+            role(c(&["codex", "app-server", "--listen", "unix://"])),
+            Some(Role::Helper)
+        );
         assert_eq!(role(c(&["codex", "agents"])), Some(Role::Helper));
         assert_eq!(role(c(&["codex", "subcomando-nuevo"])), Some(Role::Helper));
         assert_eq!(role(c(&["codex", "--version"])), Some(Role::Helper));
         assert_eq!(of(Harness::Codex, "codex.exe", &[]), None);
         // Su envoltorio de npm es un `node` (candidato de Pi): no es una sesión de Pi.
-        let wrapper = argv(&["node", r"C:\npm\\node_modules\@openai\codex\bin\codex.js", "resume", UUID]);
+        let wrapper = argv(&[
+            "node",
+            r"C:\npm\\node_modules\@openai\codex\bin\codex.js",
+            "resume",
+            UUID,
+        ]);
         assert_eq!(classify(Harness::Pi, "node.exe", None, &wrapper), None);
     }
 
@@ -1142,18 +1574,43 @@ mod tests {
     fn opencode_argv() {
         let o = |v: &[&str]| of(Harness::Opencode, "opencode.exe", v);
         assert_eq!(o(&["opencode"]), open(Target::New));
-        assert_eq!(o(&["opencode", "-s", "ses_1"]), open(Target::Id("ses_1".into())));
         assert_eq!(
-            o(&["opencode", "--session=ses_1", "--server", "http://x:4096", "../app"]),
-            Some((Role::Interactive, Target::Id("ses_1".into()), Some(PathBuf::from("../app"))))
+            o(&["opencode", "-s", "ses_1"]),
+            open(Target::Id("ses_1".into()))
         );
-        assert_eq!(o(&["opencode", "mini", "-s", "ses_1"]), open(Target::Id("ses_1".into())));
+        assert_eq!(
+            o(&[
+                "opencode",
+                "--session=ses_1",
+                "--server",
+                "http://x:4096",
+                "../app"
+            ]),
+            Some((
+                Role::Interactive,
+                Target::Id("ses_1".into()),
+                Some(PathBuf::from("../app"))
+            ))
+        );
+        assert_eq!(
+            o(&["opencode", "mini", "-s", "ses_1"]),
+            open(Target::Id("ses_1".into()))
+        );
         // `mini --fork` estrena sesión: el id del argv no es la que se usa.
-        assert_eq!(o(&["opencode", "mini", "-s", "ses_1", "--fork"]), open(Target::Fork { new: None }));
+        assert_eq!(
+            o(&["opencode", "mini", "-s", "ses_1", "--fork"]),
+            open(Target::Fork { new: None })
+        );
         assert_eq!(o(&["opencode", "-c"]), open(Target::Other));
         assert_eq!(o(&["opencode", "-c", "-s", "ses_1"]), open(Target::Other));
-        assert_eq!(role(o(&["opencode", "run", "-s", "ses_1", "hola"])), Some(Role::Batch));
-        assert_eq!(role(o(&["opencode", "serve", "--service"])), Some(Role::Helper));
+        assert_eq!(
+            role(o(&["opencode", "run", "-s", "ses_1", "hola"])),
+            Some(Role::Batch)
+        );
+        assert_eq!(
+            role(o(&["opencode", "serve", "--service"])),
+            Some(Role::Helper)
+        );
         assert_eq!(role(o(&["opencode", "--version"])), Some(Role::Helper));
         assert_eq!(o(&["opencode", "a", "b"]), None);
     }
@@ -1162,15 +1619,30 @@ mod tests {
     fn antigravity_argv() {
         let a = |v: &[&str]| of(Harness::Antigravity, "agy.exe", v);
         assert_eq!(a(&["agy"]), open(Target::New));
-        assert_eq!(a(&["agy", "--conversation", "c-1", "--mode", "plan"]), open(Target::Id("c-1".into())));
-        assert_eq!(a(&["agy", "-conversation=c-1"]), open(Target::Id("c-1".into())));
+        assert_eq!(
+            a(&["agy", "--conversation", "c-1", "--mode", "plan"]),
+            open(Target::Id("c-1".into()))
+        );
+        assert_eq!(
+            a(&["agy", "-conversation=c-1"]),
+            open(Target::Id("c-1".into()))
+        );
         assert_eq!(a(&["agy", "-i", "hola", "--model", "m"]), open(Target::New));
         assert_eq!(a(&["agy", "-c"]), open(Target::Other));
         assert_eq!(role(a(&["agy", "-p", "hola"])), Some(Role::Batch));
-        assert_eq!(role(a(&["agy", "-p", "/usage", "--output-format", "json"])), Some(Role::Batch));
-        assert_eq!(role(a(&["agy", "--prompt=hola", "--conversation", "c-1"])), Some(Role::Batch));
+        assert_eq!(
+            role(a(&["agy", "-p", "/usage", "--output-format", "json"])),
+            Some(Role::Batch)
+        );
+        assert_eq!(
+            role(a(&["agy", "--prompt=hola", "--conversation", "c-1"])),
+            Some(Role::Batch)
+        );
         // Lo que va tras el subcomando es suyo.
-        assert_eq!(role(a(&["agy", "mcp", "--conversation", "c-1"])), Some(Role::Helper));
+        assert_eq!(
+            role(a(&["agy", "mcp", "--conversation", "c-1"])),
+            Some(Role::Helper)
+        );
         assert_eq!(role(a(&["agy", "--remote-agent"])), Some(Role::Helper));
         assert_eq!(role(a(&["agy", "--help"])), Some(Role::Helper));
         assert_eq!(a(&["agy", "hola"]), None);
@@ -1185,30 +1657,88 @@ mod tests {
             of(Harness::Pi, "node.exe", &v)
         };
         assert_eq!(p(&[]), open(Target::New));
-        assert_eq!(p(&["--session-id", "abc", "--model", "x"]), open(Target::Id("abc".into())));
-        assert_eq!(p(&["--session", r"C:\s\a.jsonl"]), open(Target::File(PathBuf::from(r"C:\s\a.jsonl"))));
-        assert_eq!(p(&["--session", "5c4b"]), open(Target::Prefix("5c4b".into())));
-        assert_eq!(p(&["--fork", "5c4b", "--session-id", "nueva"]), open(Target::Fork { new: Some("nueva".into()) }));
+        assert_eq!(
+            p(&["--session-id", "abc", "--model", "x"]),
+            open(Target::Id("abc".into()))
+        );
+        assert_eq!(
+            p(&["--session", r"C:\s\a.jsonl"]),
+            open(Target::File(PathBuf::from(r"C:\s\a.jsonl")))
+        );
+        assert_eq!(
+            p(&["--session", "5c4b"]),
+            open(Target::Prefix("5c4b".into()))
+        );
+        assert_eq!(
+            p(&["--fork", "5c4b", "--session-id", "nueva"]),
+            open(Target::Fork {
+                new: Some("nueva".into())
+            })
+        );
         assert_eq!(p(&["--fork", "5c4b"]), open(Target::Fork { new: None }));
         assert_eq!(p(&["-c"]), open(Target::Other));
         assert_eq!(p(&["--session-id", "abc", "-c"]), open(Target::Other));
-        assert_eq!(p(&["--no-session", "--session-id", "abc"]), open(Target::Other));
-        assert_eq!(p(&["--session-dir", "/otra", "--session-id", "abc"]), open(Target::Other));
+        assert_eq!(
+            p(&["--no-session", "--session-id", "abc"]),
+            open(Target::Other)
+        );
+        assert_eq!(
+            p(&["--session-dir", "/otra", "--session-id", "abc"]),
+            open(Target::Other)
+        );
         // Valores y prompts sueltos no confunden la lectura.
-        assert_eq!(p(&["--api-key", "k", "--desconocida", "v", "--session-id", "abc", "hola"]), open(Target::Id("abc".into())));
-        assert_eq!(p(&["--mode", "text", "--session-id", "abc"]), open(Target::Id("abc".into())));
-        assert_eq!(role(p(&["-p", "hola", "--session-id", "abc"])), Some(Role::Batch));
+        assert_eq!(
+            p(&[
+                "--api-key",
+                "k",
+                "--desconocida",
+                "v",
+                "--session-id",
+                "abc",
+                "hola"
+            ]),
+            open(Target::Id("abc".into()))
+        );
+        assert_eq!(
+            p(&["--mode", "text", "--session-id", "abc"]),
+            open(Target::Id("abc".into()))
+        );
+        assert_eq!(
+            role(p(&["-p", "hola", "--session-id", "abc"])),
+            Some(Role::Batch)
+        );
         assert_eq!(role(p(&["--mode", "rpc"])), Some(Role::Batch));
-        assert_eq!(role(p(&["--mode", "json", "--session-id", "abc"])), Some(Role::Batch));
+        assert_eq!(
+            role(p(&["--mode", "json", "--session-id", "abc"])),
+            Some(Role::Batch)
+        );
         assert_eq!(role(p(&["--export", "x.html"])), Some(Role::Batch));
         assert_eq!(role(p(&["--list-models"])), Some(Role::Helper));
         assert_eq!(role(p(&["install", "npm:x"])), Some(Role::Helper));
         // Otros programas de node, el modo RPC, o algo que no es node.
-        assert_eq!(of(Harness::Pi, "node.exe", &["node", "server.js", "--session-id", "abc"]), None);
+        assert_eq!(
+            of(
+                Harness::Pi,
+                "node.exe",
+                &["node", "server.js", "--session-id", "abc"]
+            ),
+            None
+        );
         let rpc = "/usr/lib/node_modules/@earendil-works/pi-coding-agent/dist/rpc-entry.js";
-        assert_eq!(role(of(Harness::Pi, "node.exe", &["node", rpc])), Some(Role::Helper));
+        assert_eq!(
+            role(of(Harness::Pi, "node.exe", &["node", rpc])),
+            Some(Role::Helper)
+        );
         assert_eq!(of(Harness::Pi, "bash.exe", &["bash", cli]), None);
-        assert_eq!(classify(Harness::Pi, "x", Some(Path::new("/usr/bin/node")), &argv(&["node", cli])), open(Target::New));
+        assert_eq!(
+            classify(
+                Harness::Pi,
+                "x",
+                Some(Path::new("/usr/bin/node")),
+                &argv(&["node", cli])
+            ),
+            open(Target::New)
+        );
     }
 
     /// Un sistema de mentira: procesos con su argv y su carpeta, y quién tiene
@@ -1228,9 +1758,30 @@ mod tests {
     }
 
     impl FakeOs {
-        fn add(&mut self, pid: u32, ppid: u32, name: &str, started_ms: i64, argv: &[&str], cwd: Option<&Path>) {
-            self.procs.push(RawProc { pid, ppid, name: name.into(), started_ms, proc_start: format!("t{started_ms}") });
-            self.details.insert(pid, ProcDetail { argv: super::tests::argv(argv), cwd: cwd.map(Path::to_path_buf), ..Default::default() });
+        fn add(
+            &mut self,
+            pid: u32,
+            ppid: u32,
+            name: &str,
+            started_ms: i64,
+            argv: &[&str],
+            cwd: Option<&Path>,
+        ) {
+            self.procs.push(RawProc {
+                pid,
+                ppid,
+                name: name.into(),
+                started_ms,
+                proc_start: format!("t{started_ms}"),
+            });
+            self.details.insert(
+                pid,
+                ProcDetail {
+                    argv: super::tests::argv(argv),
+                    cwd: cwd.map(Path::to_path_buf),
+                    ..Default::default()
+                },
+            );
         }
     }
 
@@ -1277,13 +1828,30 @@ mod tests {
 
     impl Env {
         fn new(name: &str) -> Env {
-            let dir = std::env::temp_dir().join("claunch-tests").join(format!("external-{name}-{}", std::process::id()));
+            let dir = std::env::temp_dir()
+                .join("claunch-tests")
+                .join(format!("external-{name}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
             for d in ["app", "api"] {
                 std::fs::create_dir_all(dir.join(d)).unwrap();
             }
-            let sources = [Harness::Codex, Harness::Opencode, Harness::Antigravity, Harness::Pi].into_iter().map(|h| (h, dir.join(h.id()))).collect();
-            Env { cfg: ScanConfig { sources, ..Default::default() }, metas: HashMap::new(), dir }
+            let sources = [
+                Harness::Codex,
+                Harness::Opencode,
+                Harness::Antigravity,
+                Harness::Pi,
+            ]
+            .into_iter()
+            .map(|h| (h, dir.join(h.id())))
+            .collect();
+            Env {
+                cfg: ScanConfig {
+                    sources,
+                    ..Default::default()
+                },
+                metas: HashMap::new(),
+                dir,
+            }
         }
 
         fn app(&self) -> PathBuf {
@@ -1300,20 +1868,32 @@ mod tests {
             let m = SessionMeta {
                 harness: h,
                 id: id.into(),
-                file: self.dir.join(h.id()).join(project).join(format!("{id}.jsonl")),
+                file: self
+                    .dir
+                    .join(h.id())
+                    .join(project)
+                    .join(format!("{id}.jsonl")),
                 cwd: Some(cwd.to_string_lossy().into_owned()),
                 has_messages: true,
                 mtime_ms: 1_000,
                 ..Default::default()
             };
-            self.metas.entry(h).or_default().entry(h.index_key(&m)).or_insert(m)
+            self.metas
+                .entry(h)
+                .or_default()
+                .entry(h.index_key(&m))
+                .or_insert(m)
         }
 
         /// El lock (vacío) de la sesión: el de Codex o el `presence` de Antigravity.
         fn lock(&self, h: Harness, id: &str) -> PathBuf {
             let dir = match h {
                 Harness::Codex => self.dir.join("codex").join("thread-writer-locks"),
-                _ => self.dir.join("antigravity").join("antigravity-cli").join("presence"),
+                _ => self
+                    .dir
+                    .join("antigravity")
+                    .join("antigravity-cli")
+                    .join("presence"),
             };
             std::fs::create_dir_all(&dir).unwrap();
             let path = dir.join(format!("{id}.lock"));
@@ -1321,7 +1901,13 @@ mod tests {
             path
         }
 
-        fn scan(&self, t: &mut Tracker, os: &FakeOs, own: &[(u32, Option<String>)], live: HashMap<String, LiveSession>) -> HashMap<String, LiveSession> {
+        fn scan(
+            &self,
+            t: &mut Tracker,
+            os: &FakeOs,
+            own: &[(u32, Option<String>)],
+            live: HashMap<String, LiveSession>,
+        ) -> HashMap<String, LiveSession> {
             self.scan_at(t, os, own, live, Instant::now())
         }
 
@@ -1359,14 +1945,28 @@ mod tests {
         let mut os = FakeOs::default();
         os.add(P, 1, "WindowsTerminal.exe", 1_000, &["wt"], None);
         // Lanzado con otro hilo: manda el lock, que dice con cuál trabaja ahora.
-        os.add(P + 1, P, "codex.exe", 50_000, &["codex", "resume", &thread(9)], Some(&app));
+        os.add(
+            P + 1,
+            P,
+            "codex.exe",
+            50_000,
+            &["codex", "resume", &thread(9)],
+            Some(&app),
+        );
         os.locks.insert(lock.clone(), vec![P + 1]);
         let mut t = Tracker::default();
         let live = e.scan(&mut t, &os, &[], HashMap::new());
         let l = &live[UUID];
         assert!(l.external);
         assert_eq!(
-            (l.harness, l.pid, l.session_id.as_str(), l.status.as_str(), l.entrypoint.as_str(), l.started_ms),
+            (
+                l.harness,
+                l.pid,
+                l.session_id.as_str(),
+                l.status.as_str(),
+                l.entrypoint.as_str(),
+                l.started_ms
+            ),
             (Harness::Codex, P + 1, UUID, "idle", "cli", 50_000)
         );
         assert_eq!(l.cwd, app.to_string_lossy());
@@ -1398,8 +1998,15 @@ mod tests {
         let mut t = Tracker::default();
         assert!(e.scan(&mut t, &os, &[], HashMap::new())[UUID].is_busy());
         // Un «trabajando» de antes de que arrancara el proceso es de otro que murió a medias.
-        e.metas.get_mut(&Harness::Codex).unwrap().values_mut().for_each(|m| m.mtime_ms = 10_000);
-        assert_eq!(e.scan(&mut t, &os, &[], HashMap::new())[UUID].status, "idle");
+        e.metas
+            .get_mut(&Harness::Codex)
+            .unwrap()
+            .values_mut()
+            .for_each(|m| m.mtime_ms = 10_000);
+        assert_eq!(
+            e.scan(&mut t, &os, &[], HashMap::new())[UUID].status,
+            "idle"
+        );
     }
 
     #[test]
@@ -1407,23 +2014,47 @@ mod tests {
         let mut e = Env::new("dudas");
         let app = e.app();
         let ids: Vec<String> = (1..=5).map(thread).collect();
-        let locks: Vec<PathBuf> = ids.iter().map(|id| {
-            e.session(Harness::Codex, id, &app);
-            e.lock(Harness::Codex, id)
-        }).collect();
+        let locks: Vec<PathBuf> = ids
+            .iter()
+            .map(|id| {
+                e.session(Harness::Codex, id, &app);
+                e.lock(Harness::Codex, id)
+            })
+            .collect();
         let mut os = FakeOs::default();
-        // VS Code, la app o el daemon, con su `app-server`.
-        os.add(P + 1, 1, "codex.exe", 1_000, &["codex", "app-server", "--analytics-default-enabled"], None);
+        // El app-server conserva cargado este hilo: se lista como abierto/idle.
+        os.add(
+            P + 1,
+            1,
+            "codex.exe",
+            1_000,
+            &["codex", "app-server", "--analytics-default-enabled"],
+            None,
+        );
         os.locks.insert(locks[0].clone(), vec![P + 1]);
         // Un `codex exec`.
-        os.add(P + 2, 1, "codex.exe", 2_000, &["codex", "exec", "hola"], None);
+        os.add(
+            P + 2,
+            1,
+            "codex.exe",
+            2_000,
+            &["codex", "exec", "hola"],
+            None,
+        );
         os.locks.insert(locks[1].clone(), vec![P + 2]);
-        // Una terminal con dos hilos visibles abiertos: no se sabe cuál se mira.
+        // Un CLI interactivo abierto se asocia a sus hilos bloqueados.
         os.add(P + 3, 1, "codex.exe", 3_000, &["codex"], None);
         os.locks.insert(locks[2].clone(), vec![P + 3]);
         os.locks.insert(locks[3].clone(), vec![P + 3]);
         // `resume <id>` sin que nadie tenga el lock: en Codex el argv no basta.
-        os.add(P + 4, 1, "codex.exe", 4_000, &["codex", "resume", &ids[4]], None);
+        os.add(
+            P + 4,
+            1,
+            "codex.exe",
+            4_000,
+            &["codex", "resume", &ids[4]],
+            None,
+        );
         // El titular no se deja leer (otro usuario, o ya no es el mismo proceso).
         os.add(P + 5, 1, "codex.exe", 5_000, &["codex"], None);
         os.details.remove(&(P + 5));
@@ -1431,10 +2062,18 @@ mod tests {
         e.session(Harness::Codex, &other, &app);
         os.locks.insert(e.lock(Harness::Codex, &other), vec![P + 5]);
         // Un hilo oculto (subagente) o que no está en el índice no se mira.
-        os.locks.insert(e.lock(Harness::Codex, &thread(7)), vec![P + 6]);
+        os.locks
+            .insert(e.lock(Harness::Codex, &thread(7)), vec![P + 6]);
         let mut t = Tracker::default();
-        assert!(e.scan(&mut t, &os, &[], HashMap::new()).is_empty());
-        assert_eq!(os.asked.get(), 5, "solo se pregunta por los locks de sesiones visibles");
+        let live = e.scan(&mut t, &os, &[], HashMap::new());
+        assert_eq!(live.len(), 3, "app-server y los dos hilos cargados por CLI");
+        assert_eq!(live[&ids[0]].status, "idle");
+        assert!(live.contains_key(&ids[2]) && live.contains_key(&ids[3]));
+        assert_eq!(
+            os.asked.get(),
+            5,
+            "solo se pregunta por los locks de sesiones visibles"
+        );
     }
 
     #[test]
@@ -1442,10 +2081,13 @@ mod tests {
         let mut e = Env::new("propios");
         let app = e.app();
         let ids: Vec<String> = (1..=6).map(thread).collect();
-        let locks: Vec<PathBuf> = ids.iter().map(|id| {
-            e.session(Harness::Codex, id, &app);
-            e.lock(Harness::Codex, id)
-        }).collect();
+        let locks: Vec<PathBuf> = ids
+            .iter()
+            .map(|id| {
+                e.session(Harness::Codex, id, &app);
+                e.lock(Harness::Codex, id)
+            })
+            .collect();
         let me = std::process::id();
         let mut os = FakeOs::default();
         // El proceso de un aviso…
@@ -1474,7 +2116,10 @@ mod tests {
         // Un aviso de otro proceso que tuvo el mismo pid no tapa al de ahora.
         let own = [(P + 1, Some("t1".to_string()))];
         let live = e.scan(&mut t, &os, &own, HashMap::new());
-        assert_eq!(keys(&live), [ids[0].as_str(), ids[1].as_str(), ids[4].as_str()]);
+        assert_eq!(
+            keys(&live),
+            [ids[0].as_str(), ids[1].as_str(), ids[4].as_str()]
+        );
     }
 
     #[test]
@@ -1482,17 +2127,34 @@ mod tests {
         let mut e = Env::new("ventanas");
         let app = e.app();
         let ids: Vec<String> = (1..=6).map(thread).collect();
-        let locks: Vec<PathBuf> = ids.iter().map(|id| {
-            e.session(Harness::Codex, id, &app);
-            e.lock(Harness::Codex, id)
-        }).collect();
+        let locks: Vec<PathBuf> = ids
+            .iter()
+            .map(|id| {
+                e.session(Harness::Codex, id, &app);
+                e.lock(Harness::Codex, id)
+            })
+            .collect();
         let me = std::process::id();
         let mut os = FakeOs::default();
         os.add(me, 1, "pruebas.exe", 1_000, &["pruebas"], None);
         // La consola que abrió esta TUI (sin Windows Terminal), con la shell que
         // queda abierta al salir del agente, y un `codex` lanzado allí a mano.
-        os.add(P + 1, me, "bash.exe", 2_000, &["bash", "--login", "-i"], None);
-        os.add(P + 2, P + 1, "codex.exe", 3_000, &["codex", "resume", &ids[0]], None);
+        os.add(
+            P + 1,
+            me,
+            "bash.exe",
+            2_000,
+            &["bash", "--login", "-i"],
+            None,
+        );
+        os.add(
+            P + 2,
+            P + 1,
+            "codex.exe",
+            3_000,
+            &["codex", "resume", &ids[0]],
+            None,
+        );
         // Lo mismo un nivel más abajo: un emulador de terminal y su shell.
         os.add(P + 3, me, "kitty", 2_000, &["kitty"], None);
         os.add(P + 4, P + 3, "sh", 2_100, &["sh"], None);
@@ -1504,20 +2166,36 @@ mod tests {
         // El agente de «Esta terminal» de esa otra TUI, antes de su aviso: no.
         os.add(P + 9, P + 6, "codex.exe", 3_000, &["codex"], None);
         // Un `claunch run` en una ventana de esta TUI: su agente, tampoco.
-        os.add(P + 10, P + 1, "claunch.exe", 2_500, &["claunch", "run", "C:/datos/launch/x.json"], None);
+        os.add(
+            P + 10,
+            P + 1,
+            "claunch.exe",
+            2_500,
+            &["claunch", "run", "C:/datos/launch/x.json"],
+            None,
+        );
         os.add(P + 11, P + 10, "codex.exe", 3_000, &["codex"], None);
         // Un claunch que no se deja leer cuenta como `claunch run`.
         os.add(P + 12, 1, "claunch.exe", 1_500, &["claunch"], None);
         os.details.remove(&(P + 12));
         os.add(P + 13, P + 12, "bash.exe", 2_000, &["bash"], None);
         os.add(P + 14, P + 13, "codex.exe", 3_000, &["codex"], None);
-        for (lock, pid) in locks.iter().zip([P + 2, P + 5, P + 8, P + 9, P + 11, P + 14]) {
+        for (lock, pid) in locks
+            .iter()
+            .zip([P + 2, P + 5, P + 8, P + 9, P + 11, P + 14])
+        {
             os.locks.insert(lock.clone(), vec![pid]);
         }
         let mut t = Tracker::default();
         let live = e.scan(&mut t, &os, &[], HashMap::new());
-        assert_eq!(keys(&live), [ids[0].as_str(), ids[1].as_str(), ids[2].as_str()]);
-        assert_eq!((live[&ids[0]].pid, live[&ids[1]].pid, live[&ids[2]].pid), (P + 2, P + 5, P + 8));
+        assert_eq!(
+            keys(&live),
+            [ids[0].as_str(), ids[1].as_str(), ids[2].as_str()]
+        );
+        assert_eq!(
+            (live[&ids[0]].pid, live[&ids[1]].pid, live[&ids[2]].pid),
+            (P + 2, P + 5, P + 8)
+        );
         // El argv de cada claunch se lee una vez (el que no se deja, en cada
         // pasada); el de esta TUI, nunca.
         let read = os.inspected.get();
@@ -1527,32 +2205,53 @@ mod tests {
     }
 
     #[test]
-    fn a_thread_that_passes_to_a_service_stops_being_external() {
+    fn a_thread_that_passes_to_an_app_server_counts_as_open() {
         let mut e = Env::new("relevo");
         let app = e.app();
         e.session(Harness::Codex, UUID, &app);
         let lock = e.lock(Harness::Codex, UUID);
         for linux in [false, true] {
             let codex = if linux { "codex" } else { "codex.exe" };
-            let mut os = FakeOs { linux, ..Default::default() };
+            let mut os = FakeOs {
+                linux,
+                ..Default::default()
+            };
             os.add(P + 1, 1, codex, 1_000, &["codex"], Some(&app));
             // VS Code, la aplicación o el daemon, ya en marcha.
-            os.add(P + 2, 1, codex, 2_000, &["codex", "app-server", "--analytics-default-enabled"], None);
+            os.add(
+                P + 2,
+                1,
+                codex,
+                2_000,
+                &["codex", "app-server", "--analytics-default-enabled"],
+                None,
+            );
             os.locks.insert(lock.clone(), vec![P + 1]);
             let (mut t, t0) = (Tracker::default(), Instant::now());
-            assert_eq!(e.scan_at(&mut t, &os, &[], HashMap::new(), t0)[UUID].pid, P + 1);
+            assert_eq!(
+                e.scan_at(&mut t, &os, &[], HashMap::new(), t0)[UUID].pid,
+                P + 1
+            );
             // La terminal suelta el hilo y lo toma el servicio entre dos
-            // pasadas, sin que cambien los procesos.
+            // pasadas, sin que cambien los procesos. Un app-server que conserva
+            // el lock mantiene el hilo abierto, aunque no diga cuál se usa.
             os.locks.insert(lock.clone(), vec![P + 2]);
-            let next = e.scan_at(&mut t, &os, &[], HashMap::new(), t0 + Duration::from_millis(1_500));
+            let next = e.scan_at(
+                &mut t,
+                &os,
+                &[],
+                HashMap::new(),
+                t0 + Duration::from_millis(1_500),
+            );
             if linux {
                 // Preguntar es leer otra vez `/proc/locks`: se ve en la pasada siguiente.
-                assert!(next.is_empty());
+                assert_eq!(next[UUID].pid, P + 2);
             } else {
                 // En Windows preguntar cuesta y se guarda, pero para una
                 // terminal solo unas pasadas (no los 15 s del resto).
                 assert_eq!(next[UUID].pid, P + 1);
-                assert!(e.scan_at(&mut t, &os, &[], HashMap::new(), t0 + MARKED_TTL).is_empty());
+                let later = e.scan_at(&mut t, &os, &[], HashMap::new(), t0 + MARKED_TTL);
+                assert_eq!(later[UUID].pid, P + 2);
             }
             assert_eq!(os.asked.get(), 2, "linux: {linux}");
         }
@@ -1565,10 +2264,14 @@ mod tests {
         e.session(Harness::Opencode, "ses_1", &app);
         e.session(Harness::Codex, UUID, &app);
         let lock = e.lock(Harness::Codex, UUID);
-        let mut os = FakeOs { linux: true, ..Default::default() };
+        let mut os = FakeOs {
+            linux: true,
+            ..Default::default()
+        };
         // `~/bin/oc -> opencode`: su `comm` es `oc`.
         os.add(P + 1, 1, "oc", 5_000, &["oc", "-s", "ses_1"], Some(&app));
-        os.exes.insert(P + 1, PathBuf::from("/home/ana/.opencode/bin/opencode"));
+        os.exes
+            .insert(P + 1, PathBuf::from("/home/ana/.opencode/bin/opencode"));
         // Lo mismo con Codex, que se une por su lock.
         os.add(P + 2, 1, "cx", 6_000, &["cx"], Some(&app));
         os.exes.insert(P + 2, PathBuf::from("/opt/codex/bin/codex"));
@@ -1603,11 +2306,32 @@ mod tests {
         let mut os = FakeOs::default();
         // `codex resume <id>` por el shim de npm: `node codex.js` y su hijo
         // `codex.exe`, que es quien tiene el lock.
-        os.add(P + 1, 1, "node.exe", 1_000, &["node", js, "resume", &a], Some(&app));
-        os.add(P + 2, P + 1, "codex.exe", 1_100, &["codex", "resume", &a], Some(&app));
+        os.add(
+            P + 1,
+            1,
+            "node.exe",
+            1_000,
+            &["node", js, "resume", &a],
+            Some(&app),
+        );
+        os.add(
+            P + 2,
+            P + 1,
+            "codex.exe",
+            1_100,
+            &["codex", "resume", &a],
+            Some(&app),
+        );
         os.locks.insert(la, vec![P + 2]);
         // Un envoltorio que tuviera él el lock tampoco sería la sesión.
-        os.add(P + 3, 1, "node.exe", 2_000, &["node", js, "resume", &b], Some(&app));
+        os.add(
+            P + 3,
+            1,
+            "node.exe",
+            2_000,
+            &["node", js, "resume", &b],
+            Some(&app),
+        );
         os.locks.insert(lb, vec![P + 3]);
         let mut t = Tracker::default();
         let live = e.scan(&mut t, &os, &[], HashMap::new());
@@ -1625,9 +2349,20 @@ mod tests {
         let mut os = FakeOs::default();
         os.add(P + 1, 1, "codex.exe", 1_000, &["codex"], None);
         os.locks.insert(lock, vec![P + 1]);
-        let before = LiveSession { harness: Harness::Codex, pid: 123, session_id: UUID.into(), status: "busy".into(), ..Default::default() };
+        let before = LiveSession {
+            harness: Harness::Codex,
+            pid: 123,
+            session_id: UUID.into(),
+            status: "busy".into(),
+            ..Default::default()
+        };
         let mut t = Tracker::default();
-        let live = e.scan(&mut t, &os, &[], HashMap::from([(UUID.to_string(), before.clone())]));
+        let live = e.scan(
+            &mut t,
+            &os,
+            &[],
+            HashMap::from([(UUID.to_string(), before.clone())]),
+        );
         assert_eq!(live, HashMap::from([(UUID.to_string(), before)]));
     }
 
@@ -1639,21 +2374,91 @@ mod tests {
             e.session(Harness::Opencode, id, &app);
         }
         let mut os = FakeOs::default();
-        os.add(P + 1, 1, "opencode.exe", 5_000, &["opencode", "-s", "ses_1"], Some(&app));
+        os.add(
+            P + 1,
+            1,
+            "opencode.exe",
+            5_000,
+            &["opencode", "-s", "ses_1"],
+            Some(&app),
+        );
         // Otra TUI con la misma sesión, abierta después: se queda la primera.
-        os.add(P + 2, 1, "opencode.exe", 6_000, &["opencode", "--session", "ses_1"], Some(&api));
+        os.add(
+            P + 2,
+            1,
+            "opencode.exe",
+            6_000,
+            &["opencode", "--session", "ses_1"],
+            Some(&api),
+        );
         // `mini --fork`, `-c`, `run`, el servicio y la aplicación de escritorio: no.
-        os.add(P + 3, 1, "opencode.exe", 7_000, &["opencode", "mini", "-s", "ses_2", "--fork"], Some(&app));
-        os.add(P + 4, 1, "opencode.exe", 7_000, &["opencode", "-c", "-s", "ses_2"], Some(&app));
-        os.add(P + 5, 1, "opencode.exe", 7_000, &["opencode", "run", "-s", "ses_2", "hola"], Some(&app));
-        os.add(P + 6, 1, "opencode-cli.exe", 7_000, &["opencode-cli", "serve", "--service"], None);
-        os.add(P + 7, 1, "OpenCode.exe", 7_000, &["OpenCode", "-s", "ses_2"], None);
+        os.add(
+            P + 3,
+            1,
+            "opencode.exe",
+            7_000,
+            &["opencode", "mini", "-s", "ses_2", "--fork"],
+            Some(&app),
+        );
+        os.add(
+            P + 4,
+            1,
+            "opencode.exe",
+            7_000,
+            &["opencode", "-c", "-s", "ses_2"],
+            Some(&app),
+        );
+        os.add(
+            P + 5,
+            1,
+            "opencode.exe",
+            7_000,
+            &["opencode", "run", "-s", "ses_2", "hola"],
+            Some(&app),
+        );
+        os.add(
+            P + 6,
+            1,
+            "opencode-cli.exe",
+            7_000,
+            &["opencode-cli", "serve", "--service"],
+            None,
+        );
+        os.add(
+            P + 7,
+            1,
+            "OpenCode.exe",
+            7_000,
+            &["OpenCode", "-s", "ses_2"],
+            None,
+        );
         // Con carpeta: vale si existe (relativa a la del proceso)…
-        os.add(P + 8, 1, "opencode.exe", 8_000, &["opencode", "-s", "ses_3", "app"], Some(&e.dir));
+        os.add(
+            P + 8,
+            1,
+            "opencode.exe",
+            8_000,
+            &["opencode", "-s", "ses_3", "app"],
+            Some(&e.dir),
+        );
         // …y no si no lo es (sería un subcomando que claunch no conoce).
-        os.add(P + 9, 1, "opencode.exe", 9_000, &["opencode", "-s", "ses_2", "subcomando-nuevo"], Some(&app));
+        os.add(
+            P + 9,
+            1,
+            "opencode.exe",
+            9_000,
+            &["opencode", "-s", "ses_2", "subcomando-nuevo"],
+            Some(&app),
+        );
         // Un id que no está en el índice local (`--server` de otra máquina).
-        os.add(P + 10, 1, "opencode.exe", 9_000, &["opencode", "--server", "http://otra:4096", "-s", "ses_9"], Some(&app));
+        os.add(
+            P + 10,
+            1,
+            "opencode.exe",
+            9_000,
+            &["opencode", "--server", "http://otra:4096", "-s", "ses_9"],
+            Some(&app),
+        );
         let mut t = Tracker::default();
         let live = e.scan(&mut t, &os, &[], HashMap::new());
         assert_eq!(keys(&live), ["ses_1", "ses_3"]);
@@ -1669,23 +2474,64 @@ mod tests {
         for id in ["c-1", "c-2", "c-3", "c-4", "c-5"] {
             e.session(Harness::Antigravity, id, &app);
         }
-        let (c1, c3) = (e.lock(Harness::Antigravity, "c-1"), e.lock(Harness::Antigravity, "c-3"));
-        let (c5, nueva) = (e.lock(Harness::Antigravity, "c-5"), e.lock(Harness::Antigravity, "sin-indexar"));
+        let (c1, c3) = (
+            e.lock(Harness::Antigravity, "c-1"),
+            e.lock(Harness::Antigravity, "c-3"),
+        );
+        let (c5, nueva) = (
+            e.lock(Harness::Antigravity, "c-5"),
+            e.lock(Harness::Antigravity, "sin-indexar"),
+        );
         let mut os = FakeOs::default();
         // Tiene la presencia de c-1 aunque se lanzara con c-2: manda el lock.
-        os.add(P + 1, 1, "agy.exe", 5_000, &["agy", "--conversation", "c-2"], Some(&app));
+        os.add(
+            P + 1,
+            1,
+            "agy.exe",
+            5_000,
+            &["agy", "--conversation", "c-2"],
+            Some(&app),
+        );
         os.locks.insert(c1, vec![P + 1]);
         // Un `agy` hijo de otro (su actualizador) no cuenta, aunque tenga un lock.
         os.add(P + 2, P + 1, "agy.exe", 6_000, &["agy"], None);
         os.locks.insert(c3, vec![P + 2]);
         // `--conversation` sin lock que diga otra cosa: cuenta por el argv.
-        os.add(P + 3, 1, "agy.exe", 7_000, &["agy", "--conversation", "c-4"], Some(&app));
+        os.add(
+            P + 3,
+            1,
+            "agy.exe",
+            7_000,
+            &["agy", "--conversation", "c-4"],
+            Some(&app),
+        );
         // `-p` no es una sesión interactiva.
-        os.add(P + 4, 1, "agy.exe", 4_000, &["agy", "-p", "hola", "--conversation", "c-4"], None);
+        os.add(
+            P + 4,
+            1,
+            "agy.exe",
+            4_000,
+            &["agy", "-p", "hola", "--conversation", "c-4"],
+            None,
+        );
         // La conversación la tiene otro proceso: no es de este.
-        os.add(P + 5, 1, "agy.exe", 9_000, &["agy", "--conversation", "c-3"], Some(&app));
+        os.add(
+            P + 5,
+            1,
+            "agy.exe",
+            9_000,
+            &["agy", "--conversation", "c-3"],
+            Some(&app),
+        );
         // Con dos presencias, aunque una sea de una conversación aún sin indexar: no se sabe cuál.
-        os.add(P + 6, 1, "agy.exe", 9_500, &["agy", "--conversation", "c-5"], Some(&app));
+        os.add(
+            P + 6,
+            1,
+            "agy.exe",
+            9_500,
+            &["agy", "--conversation", "c-5"],
+            Some(&app),
+        );
         os.locks.insert(c5, vec![P + 6]);
         os.locks.insert(nueva, vec![P + 6]);
         let mut t = Tracker::default();
@@ -1702,7 +2548,11 @@ mod tests {
         e.session(Harness::Pi, "abc", &app);
         // El mismo id en otro proyecto (Pi lo permite).
         e.session(Harness::Pi, "abc", &api);
-        let f1 = e.session(Harness::Pi, "f1", &api).file.to_string_lossy().into_owned();
+        let f1 = e
+            .session(Harness::Pi, "f1", &api)
+            .file
+            .to_string_lossy()
+            .into_owned();
         e.session(Harness::Pi, "5c4b3a2f", &app);
         e.session(Harness::Pi, "5c4b9999", &app);
         e.session(Harness::Pi, "g1", &api);
@@ -1710,23 +2560,93 @@ mod tests {
         e.session(Harness::Pi, "y9", &app);
         let mut os = FakeOs::default();
         // `--session-id`: casan id y carpeta.
-        os.add(P + 1, 1, "node.exe", 5_000, &["node", cli, "--session-id", "abc"], Some(&app));
+        os.add(
+            P + 1,
+            1,
+            "node.exe",
+            5_000,
+            &["node", cli, "--session-id", "abc"],
+            Some(&app),
+        );
         // Por ruta: vale aunque sea de otro proyecto (Pi usa la carpeta de su cabecera).
-        os.add(P + 2, 1, "node.exe", 6_000, &["node", cli, "--session", &f1], Some(&app));
+        os.add(
+            P + 2,
+            1,
+            "node.exe",
+            6_000,
+            &["node", cli, "--session", &f1],
+            Some(&app),
+        );
         // Prefijo: ambiguo en el proyecto, no; único, sí.
-        os.add(P + 3, 1, "node.exe", 7_000, &["node", cli, "--session", "5c4b"], Some(&app));
-        os.add(P + 4, 1, "node.exe", 8_000, &["node", cli, "--session", "5c4b3"], Some(&app));
+        os.add(
+            P + 3,
+            1,
+            "node.exe",
+            7_000,
+            &["node", cli, "--session", "5c4b"],
+            Some(&app),
+        );
+        os.add(
+            P + 4,
+            1,
+            "node.exe",
+            8_000,
+            &["node", cli, "--session", "5c4b3"],
+            Some(&app),
+        );
         // `--session` de otro proyecto: Pi bifurca a una sesión nueva.
-        os.add(P + 5, 1, "node.exe", 9_000, &["node", cli, "--session", "g1"], Some(&app));
+        os.add(
+            P + 5,
+            1,
+            "node.exe",
+            9_000,
+            &["node", cli, "--session", "g1"],
+            Some(&app),
+        );
         // `-p` y `--mode rpc` no son sesiones interactivas.
-        os.add(P + 6, 1, "node.exe", 10_000, &["node", cli, "-p", "hola", "--session-id", "x9"], Some(&app));
-        os.add(P + 7, 1, "node.exe", 10_000, &["node", cli, "--mode", "rpc", "--session-id", "x9"], Some(&app));
+        os.add(
+            P + 6,
+            1,
+            "node.exe",
+            10_000,
+            &["node", cli, "-p", "hola", "--session-id", "x9"],
+            Some(&app),
+        );
+        os.add(
+            P + 7,
+            1,
+            "node.exe",
+            10_000,
+            &["node", cli, "--mode", "rpc", "--session-id", "x9"],
+            Some(&app),
+        );
         // Sin carpeta (un proceso elevado) no se sabe el proyecto.
-        os.add(P + 8, 1, "node.exe", 11_000, &["node", cli, "--session-id", "x9"], None);
+        os.add(
+            P + 8,
+            1,
+            "node.exe",
+            11_000,
+            &["node", cli, "--session-id", "x9"],
+            None,
+        );
         // `--session-id` desde otra carpeta: Pi crea otra sesión con ese id.
-        os.add(P + 9, 1, "node.exe", 12_000, &["node", cli, "--session-id", "y9"], Some(&api));
+        os.add(
+            P + 9,
+            1,
+            "node.exe",
+            12_000,
+            &["node", cli, "--session-id", "y9"],
+            Some(&api),
+        );
         // Otro programa de node.
-        os.add(P + 10, 1, "node.exe", 1_000, &["node", "server.js", "--session-id", "y9"], Some(&app));
+        os.add(
+            P + 10,
+            1,
+            "node.exe",
+            1_000,
+            &["node", "server.js", "--session-id", "y9"],
+            Some(&app),
+        );
         let mut t = Tracker::default();
         let live = e.scan(&mut t, &os, &[], HashMap::new());
         assert_eq!(keys(&live), ["5c4b3a2f", "abc", "f1"]);
@@ -1737,11 +2657,18 @@ mod tests {
         for _ in 0..REREAD_PASSES {
             e.scan(&mut t, &os, &[], HashMap::new());
         }
-        assert_eq!(os.inspected.get(), read + 7, "los siete Pi interactivos, una vez");
+        assert_eq!(
+            os.inspected.get(),
+            read + 7,
+            "los siete Pi interactivos, una vez"
+        );
         // En Linux Pi reescribe su argv: no se detecta, y ni se mira el sistema si no hay más.
         os.linux = true;
         let listed = os.listed.get();
-        assert!(e.scan(&mut Tracker::default(), &os, &[], HashMap::new()).is_empty());
+        assert!(
+            e.scan(&mut Tracker::default(), &os, &[], HashMap::new())
+                .is_empty()
+        );
         assert_eq!(os.listed.get(), listed);
     }
 
@@ -1751,12 +2678,26 @@ mod tests {
         let app = e.app();
         e.session(Harness::Opencode, "ses_1", &app);
         let mut os = FakeOs::default();
-        os.add(P + 1, 1, "opencode.exe", 5_000, &["opencode", "-s", "ses_1"], Some(&app));
+        os.add(
+            P + 1,
+            1,
+            "opencode.exe",
+            5_000,
+            &["opencode", "-s", "ses_1"],
+            Some(&app),
+        );
         let mut t = Tracker::default();
         assert_eq!(keys(&e.scan(&mut t, &os, &[], HashMap::new())), ["ses_1"]);
         // El mismo pid, reciclado por otro proceso: se vuelve a leer y ya no es la sesión.
         os = FakeOs::default();
-        os.add(P + 1, 1, "opencode.exe", 9_000, &["opencode", "serve"], Some(&app));
+        os.add(
+            P + 1,
+            1,
+            "opencode.exe",
+            9_000,
+            &["opencode", "serve"],
+            Some(&app),
+        );
         assert!(e.scan(&mut t, &os, &[], HashMap::new()).is_empty());
         assert_eq!(os.inspected.get(), 1);
     }
@@ -1767,17 +2708,39 @@ mod tests {
         use crate::ui::testutil;
         let (mut app, _, _) = testutil::mixed("external-ui");
         let started_ms = app.now_ms() - 2 * 3_600_000;
-        let l = LiveSession { harness: Harness::Codex, pid: 4321, session_id: "x1".into(), status: "busy".into(), started_ms, external: true, ..Default::default() };
+        let l = LiveSession {
+            harness: Harness::Codex,
+            pid: 4321,
+            session_id: "x1".into(),
+            status: "busy".into(),
+            started_ms,
+            external: true,
+            ..Default::default()
+        };
         app.live = Arc::new(HashMap::from([("x1".to_string(), l)]));
         let buf = testutil::render(&mut app, 120, 32);
-        let rows: Vec<String> = (0..buf.area.height).map(|y| testutil::row_text(&buf, y)).collect();
-        let row = rows.iter().find(|r| r.contains("Codex en beta")).expect("fila de la sesión");
+        let rows: Vec<String> = (0..buf.area.height)
+            .map(|y| testutil::row_text(&buf, y))
+            .collect();
+        let row = rows
+            .iter()
+            .find(|r| r.contains("Codex en beta"))
+            .expect("fila de la sesión");
         assert!(row.contains(" ext Codex en beta"), "{row}");
-        assert_eq!(rows.iter().filter(|r| r.contains(" ext ")).count(), 1, "solo la externa");
+        assert_eq!(
+            rows.iter().filter(|r| r.contains(" ext ")).count(),
+            1,
+            "solo la externa"
+        );
         // Al reanudarla salta la guarda, con su propio texto.
         let i = app.catalog.by_id["x1"];
         app.launch_session(i);
-        let Some(Modal::Guard(g)) = &app.modal else { panic!("se esperaba la guarda de «ya abierta»") };
-        assert_eq!(g.conflicts[0].detail, "abierta fuera de claunch · pid 4321 · trabajando · desde hace 2 h");
+        let Some(Modal::Guard(g)) = &app.modal else {
+            panic!("se esperaba la guarda de «ya abierta»")
+        };
+        assert_eq!(
+            g.conflicts[0].detail,
+            "abierta fuera de claunch · pid 4321 · trabajando · desde hace 2 h"
+        );
     }
 }

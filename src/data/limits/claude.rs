@@ -25,14 +25,22 @@ pub(super) fn to_agent(u: &Usage) -> AgentUsage {
             rank: l.rank,
         })
         .collect();
-    AgentUsage { plan: u.plan_label(), windows, observed_ms: u.fetched_ms, ..AgentUsage::empty(Harness::Claude, Source::Api, u.fetched_ms) }
+    AgentUsage {
+        plan: u.plan_label(),
+        windows,
+        observed_ms: u.fetched_ms,
+        ..AgentUsage::empty(Harness::Claude, Source::Api, u.fetched_ms)
+    }
 }
 
 /// Estado a partir de una lectura; un fallo conserva el último dato bueno.
 pub(super) fn state(outcome: Outcome) -> AgentState {
     match outcome {
         Outcome::Fresh(u) => AgentState::Ready(to_agent(&u)),
-        Outcome::Failed { reason, last } => AgentState::NoData { reason, last: last.as_ref().map(to_agent) },
+        Outcome::Failed { reason, last } => AgentState::NoData {
+            reason,
+            last: last.as_ref().map(to_agent),
+        },
     }
 }
 
@@ -45,44 +53,57 @@ pub(super) fn once(home: &Path) -> AgentState {
 }
 
 pub(super) fn no_home() -> AgentState {
-    AgentState::NoData { reason: "sin sesión de Claude: ejecuta claude e inicia sesión".into(), last: None }
+    AgentState::NoData {
+        reason: "sin sesión de Claude: ejecuta claude e inicia sesión".into(),
+        last: None,
+    }
 }
 
 /// Hilo propio, como en la 0.4: lee al arrancar y luego cuando toca según la
 /// caché compartida y los 429. Va aparte del hilo de límites porque la
 /// consulta puede tardar hasta 15 s y no debe retrasar las lecturas locales.
 pub(super) fn spawn(home: PathBuf, tx: Sender<WorkerMsg>) {
-    let spawned = std::thread::Builder::new().name("claunch-usage".into()).spawn(move || {
-        let agent = usage::agent();
-        let mut last: Option<Usage> = None;
-        let mut last_reason = String::new();
-        loop {
-            let (outcome, wait) = usage::poll(&agent, &home);
-            let outcome = match outcome {
-                Outcome::Fresh(u) => {
-                    last = Some(u.clone());
-                    last_reason.clear();
-                    Outcome::Fresh(u)
-                }
-                Outcome::Failed { reason, last: cached } => {
-                    if reason != last_reason {
-                        crate::warn_log!("uso del plan: {reason}");
-                        last_reason = reason.clone();
+    let spawned = std::thread::Builder::new()
+        .name("claunch-usage".into())
+        .spawn(move || {
+            let agent = usage::agent();
+            let mut last: Option<Usage> = None;
+            let mut last_reason = String::new();
+            loop {
+                let (outcome, wait) = usage::poll(&agent, &home);
+                let outcome = match outcome {
+                    Outcome::Fresh(u) => {
+                        last = Some(u.clone());
+                        last_reason.clear();
+                        Outcome::Fresh(u)
                     }
-                    // El dato más nuevo entre el propio y el de la caché.
-                    let best = match (cached, last.clone()) {
-                        (Some(a), Some(b)) => Some(if a.fetched_ms >= b.fetched_ms { a } else { b }),
-                        (a, b) => a.or(b),
-                    };
-                    Outcome::Failed { reason, last: best }
+                    Outcome::Failed {
+                        reason,
+                        last: cached,
+                    } => {
+                        if reason != last_reason {
+                            crate::warn_log!("uso del plan: {reason}");
+                            last_reason = reason.clone();
+                        }
+                        // El dato más nuevo entre el propio y el de la caché.
+                        let best = match (cached, last.clone()) {
+                            (Some(a), Some(b)) => {
+                                Some(if a.fetched_ms >= b.fetched_ms { a } else { b })
+                            }
+                            (a, b) => a.or(b),
+                        };
+                        Outcome::Failed { reason, last: best }
+                    }
+                };
+                if tx
+                    .send(WorkerMsg::Limits(Harness::Claude, state(outcome)))
+                    .is_err()
+                {
+                    return;
                 }
-            };
-            if tx.send(WorkerMsg::Limits(Harness::Claude, state(outcome))).is_err() {
-                return;
+                std::thread::sleep(wait);
             }
-            std::thread::sleep(wait);
-        }
-    });
+        });
     if let Err(e) = spawned {
         crate::warn_log!("no se pudo crear el hilo de uso del plan: {e}");
     }
@@ -103,13 +124,41 @@ mod tests {
             active,
             rank,
         };
-        let u = Usage { limits: vec![limit("5 h", 100.0, true, 0), limit("semana", 40.0, false, 1)], plan: Some("max".into()), fetched_ms: 7 };
+        let u = Usage {
+            limits: vec![
+                limit("5 h", 100.0, true, 0),
+                limit("semana", 40.0, false, 1),
+            ],
+            plan: Some("max".into()),
+            fetched_ms: 7,
+        };
         let a = to_agent(&u);
-        assert_eq!((a.harness, a.plan.as_deref(), a.source, a.observed_ms, a.fetched_ms), (Harness::Claude, Some("Max"), Source::Api, 7, 7));
+        assert_eq!(
+            (
+                a.harness,
+                a.plan.as_deref(),
+                a.source,
+                a.observed_ms,
+                a.fetched_ms
+            ),
+            (Harness::Claude, Some("Max"), Source::Api, 7, 7)
+        );
         assert_eq!(a.windows.len(), 2);
         assert!(a.windows[0].limited && !a.windows[1].limited && !a.windows[1].active);
-        assert_eq!(state(Outcome::Fresh(u.clone())), AgentState::Ready(a.clone()));
-        let failed = state(Outcome::Failed { reason: "sin conexión".into(), last: Some(u) });
-        assert_eq!(failed, AgentState::NoData { reason: "sin conexión".into(), last: Some(a) });
+        assert_eq!(
+            state(Outcome::Fresh(u.clone())),
+            AgentState::Ready(a.clone())
+        );
+        let failed = state(Outcome::Failed {
+            reason: "sin conexión".into(),
+            last: Some(u),
+        });
+        assert_eq!(
+            failed,
+            AgentState::NoData {
+                reason: "sin conexión".into(),
+                last: Some(a)
+            }
+        );
     }
 }

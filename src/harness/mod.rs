@@ -27,7 +27,9 @@ pub mod sqlite;
 /// Sesiones del escaneo anterior de un harness, por clave de índice.
 pub type Prev = HashMap<PathBuf, SessionMeta>;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default, Serialize, Deserialize,
+)]
 #[serde(rename_all = "kebab-case")]
 pub enum Harness {
     #[default]
@@ -84,7 +86,13 @@ pub struct Info {
 }
 
 impl Harness {
-    pub const ALL: [Harness; 5] = [Harness::Claude, Harness::Codex, Harness::Opencode, Harness::Antigravity, Harness::Pi];
+    pub const ALL: [Harness; 5] = [
+        Harness::Claude,
+        Harness::Codex,
+        Harness::Opencode,
+        Harness::Antigravity,
+        Harness::Pi,
+    ];
 
     pub fn info(self) -> &'static Info {
         match self {
@@ -180,7 +188,12 @@ impl Harness {
     /// Argumentos del harness para un modo y opciones. Devuelve también el id
     /// de sesión si se conoce de antemano. `file` es el archivo de la sesión
     /// que se reanuda o bifurca (Pi lo necesita).
-    pub fn args(self, mode: &Mode, opts: &LaunchOptions, file: Option<&Path>) -> (Vec<String>, Option<String>) {
+    pub fn args(
+        self,
+        mode: &Mode,
+        opts: &LaunchOptions,
+        file: Option<&Path>,
+    ) -> (Vec<String>, Option<String>) {
         match self {
             Harness::Claude => claude::args(mode, opts),
             Harness::Codex => codex::args(mode, opts),
@@ -233,7 +246,8 @@ impl Harness {
         match self {
             Harness::Antigravity => antigravity::locate(),
             Harness::Codex => paths::which(program).or_else(codex::locate),
-            _ => paths::which(program).or_else(|| paths::which_in(&self.install_dir(&paths::home())?, program)),
+            _ => paths::which(program)
+                .or_else(|| paths::which_in(&self.install_dir(&paths::home())?, program)),
         }
     }
 
@@ -268,10 +282,18 @@ mod tests {
             assert_eq!(Harness::parse(h.id()), Some(h));
             assert_eq!(Harness::parse(h.tag()), Some(h));
             // El id es el nombre con el que serde lo guarda en la config.
-            assert_eq!(serde_json::to_string(&h).unwrap(), format!("\"{}\"", h.id()));
+            assert_eq!(
+                serde_json::to_string(&h).unwrap(),
+                format!("\"{}\"", h.id())
+            );
             let i = h.info();
             assert!(crate::ui::theme::parse_hex(i.color).is_some(), "{}", i.id);
-            assert_eq!(i.permissions.first().map(|p| p.value), Some(""), "{}: el primer modo es «por defecto»", i.id);
+            assert_eq!(
+                i.permissions.first().map(|p| p.value),
+                Some(""),
+                "{}: el primer modo es «por defecto»",
+                i.id
+            );
         }
         assert_eq!(Harness::parse("AGY"), Some(Harness::Antigravity));
         assert_eq!(Harness::parse("gemini"), None);
@@ -279,10 +301,21 @@ mod tests {
 
     #[test]
     fn official_install_folders_are_searched_when_not_in_path() {
-        let home = std::env::temp_dir().join("claunch-tests").join(format!("install-dirs-{}", std::process::id()));
+        let home = std::env::temp_dir()
+            .join("claunch-tests")
+            .join(format!("install-dirs-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&home);
-        let exe = |name: &str| if cfg!(windows) { format!("{name}.exe") } else { name.to_string() };
-        for (h, dir) in [(Harness::Claude, ".local"), (Harness::Opencode, ".opencode")] {
+        let exe = |name: &str| {
+            if cfg!(windows) {
+                format!("{name}.exe")
+            } else {
+                name.to_string()
+            }
+        };
+        for (h, dir) in [
+            (Harness::Claude, ".local"),
+            (Harness::Opencode, ".opencode"),
+        ] {
             let bin = home.join(dir).join("bin");
             assert_eq!(h.install_dir(&home), Some(bin.clone()));
             let program = h.info().program;
@@ -300,7 +333,11 @@ mod tests {
             assert_eq!(paths::which_in(&bin, program), Some(file));
         }
         // Los que se instalan con npm o tienen su propia búsqueda no llevan carpeta fija aquí.
-        assert!([Harness::Codex, Harness::Antigravity, Harness::Pi].iter().all(|h| h.install_dir(&home).is_none()));
+        assert!(
+            [Harness::Codex, Harness::Antigravity, Harness::Pi]
+                .iter()
+                .all(|h| h.install_dir(&home).is_none())
+        );
         let _ = std::fs::remove_dir_all(&home);
     }
 
@@ -313,7 +350,12 @@ mod tests {
             assert_eq!(id.as_deref(), Some("abc"), "{}", h.id());
             let (resume, _) = h.args(&Mode::Resume("abc".into()), &opts, Some(file));
             let (new, _) = h.args(&Mode::New, &opts, None);
-            assert_ne!(resume, new, "{}: reanudar no puede ser igual que una sesión nueva", h.id());
+            assert_ne!(
+                resume,
+                new,
+                "{}: reanudar no puede ser igual que una sesión nueva",
+                h.id()
+            );
             if h.info().fork {
                 let (fork, id) = h.args(&Mode::Fork("abc".into()), &opts, Some(file));
                 assert_ne!(id.as_deref(), Some("abc"), "{}: el fork estrena id", h.id());

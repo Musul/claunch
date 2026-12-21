@@ -12,11 +12,13 @@ use std::sync::Arc;
 
 use super::app::App;
 use crate::claude_settings::BypassStatus;
-use crate::config::{Config, LaunchOptions, SessionRef, SessionSet, SetEntry, SetLayout, SetWindow};
-use crate::data::sessions::PeerLink;
+use crate::config::{
+    Config, LaunchOptions, SessionRef, SessionSet, SetEntry, SetLayout, SetWindow,
+};
 use crate::data::limits::{AgentState, AgentUsage, Source, Today, Tokens, Window};
 use crate::data::prompt_index::PromptIndex;
-use crate::data::{Aliases, Catalog, LiveSession, RootKind, Repo, Session, SessionMeta};
+use crate::data::sessions::PeerLink;
+use crate::data::{Aliases, Catalog, LiveSession, Repo, RootKind, Session, SessionMeta};
 use crate::harness::Harness;
 use crate::launch::{Env, Terminal};
 use crate::paths;
@@ -56,24 +58,240 @@ struct Demo {
 /// Sesiones ficticias de los cinco harness (la primera letra del id identifica
 /// la sesión en los mensajes; solo las de Claude se escriben entre sí).
 const SESSIONS: [Demo; 18] = [
-    Demo { harness: Harness::Claude, id: "a1f0c2d4-7b3e-4c1a-9e2f-5d6b7a8c9e01", repo: 0, title: "Migrar cobros a la API nueva", prompt: "pasa los cobros recurrentes al endpoint v2 y avisa a la sesión del checkout", branch: "feat/cobros-v2", surface: "cli", age: 0, prompts: 34, pr: Some(128), model: "" },
-    Demo { harness: Harness::Claude, id: "b2e1d3c5-8a4f-4d2b-8f30-6e7c8b9daf02", repo: 1, title: "Rediseño del checkout", prompt: "adapta el checkout a la respuesta nueva de cobros", branch: "main", surface: "cli", age: MIN, prompts: 21, pr: None, model: "" },
-    Demo { harness: Harness::Claude, id: "c3d2e4b6-9b5a-4e3c-a041-7f8d9cae0b03", repo: 2, title: "Notificaciones push de pedidos", prompt: "manda una push cuando el cobro quede confirmado", branch: "feat/push", surface: "claude-desktop", age: 2 * MIN, prompts: 17, pr: Some(64), model: "" },
-    Demo { harness: Harness::Claude, id: "d4c3f5a7-ac6b-4f4d-b152-8a9eadbf1c04", repo: 0, title: "Reintentos de webhooks", prompt: "los webhooks fallidos deben reintentarse con backoff", branch: "fix/webhooks", surface: "claude-vscode", age: 9 * MIN, prompts: 12, pr: None, model: "" },
-    Demo { harness: Harness::Claude, id: "e5b4a6f8-bd7c-4a5e-8263-9bafbec02d05", repo: 3, title: "Revisión de alertas de producción", prompt: "revisa por qué saltó la alerta de latencia anoche", branch: "main", surface: "cli", age: 14 * MIN, prompts: 8, pr: None, model: "" },
-    Demo { harness: Harness::Claude, id: "f6a5b7e9-ce8d-4b6f-9374-acb0cfd13e06", repo: 0, title: "Auditoría de seguridad de pagos", prompt: "audita el manejo de tarjetas y secretos", branch: "chore/auditoria", surface: "cli", age: 5 * HOUR, prompts: 26, pr: Some(121), model: "" },
-    Demo { harness: Harness::Claude, id: "a7f6c8da-df9e-4c70-a485-bdc1d0e24f07", repo: 1, title: "Accesibilidad del carrito", prompt: "revisa contraste y foco del carrito", branch: "feat/a11y", surface: "claude-vscode", age: 7 * HOUR, prompts: 15, pr: Some(97), model: "" },
-    Demo { harness: Harness::Claude, id: "b8a7d9eb-e0af-4d81-b596-ced2e1f35008", repo: 4, title: "Respuestas automáticas de soporte", prompt: "clasifica los tickets por urgencia", branch: "main", surface: "cli", age: 3 * HOUR, prompts: 19, pr: None, model: "" },
-    Demo { harness: Harness::Claude, id: "c9b8eafc-f1b0-4e92-86a7-dfe3f2046109", repo: 5, title: "Guía de onboarding para clientes", prompt: "escribe la guía de primeros pasos", branch: "main", surface: "claude-desktop", age: 26 * HOUR, prompts: 11, pr: None, model: "" },
-    Demo { harness: Harness::Pi, id: "dac9fb0d-02c1-4fa3-97b8-e0f4031572a0", repo: 6, title: "Panel de ventas semanal", prompt: "arma el panel con ventas por canal", branch: "", surface: "cli", age: 50 * HOUR, prompts: 23, pr: None, model: "" },
-    Demo { harness: Harness::Codex, id: "ebdafc1e-13d2-40b4-a8c9-f105142683b1", repo: 2, title: "Modo oscuro de la app", prompt: "agrega modo oscuro respetando el sistema", branch: "feat/dark", surface: "vscode", age: 30 * HOUR, prompts: 9, pr: None, model: "" },
-    Demo { harness: Harness::Antigravity, id: "fcebad2f-24e3-41c5-b9da-0216253794c2", repo: 3, title: "Costos de la nube de octubre", prompt: "resume los costos por servicio", branch: "main", surface: "cli", age: 3 * 24 * HOUR, prompts: 6, pr: None, model: "" },
-    Demo { harness: Harness::Claude, id: "0dfcbe30-35f4-42d6-8aeb-1327364805d3", repo: 1, title: "Buscador de productos", prompt: "mejora la relevancia del buscador", branch: "feat/busqueda", surface: "cli", age: 4 * 24 * HOUR, prompts: 31, pr: Some(88), model: "" },
-    Demo { harness: Harness::Opencode, id: "ses_1e0dcf414605a3e79bfc243847", repo: 4, title: "Plantillas de respuesta", prompt: "crea plantillas para devoluciones", branch: "", surface: "", age: 5 * 24 * HOUR, prompts: 7, pr: None, model: "claude-sonnet-5-5" },
-    Demo { harness: Harness::Codex, id: "019f8a1c-2f1e-7d3c-8b4a-5e6f7a8b9c14", repo: 0, title: "Tests de integración de cobros", prompt: "cubre con tests de integración el endpoint v2 de cobros", branch: "feat/cobros-v2", surface: "cli", age: 3 * MIN, prompts: 14, pr: None, model: "gpt-5.6" },
-    Demo { harness: Harness::Opencode, id: "ses_3a2f1e0dcf41b605c3e7d9bf24", repo: 6, title: "Migración a Postgres 17", prompt: "planifica la migración del almacén a Postgres 17", branch: "", surface: "", age: 20 * MIN, prompts: 9, pr: None, model: "claude-sonnet-5-5" },
-    Demo { harness: Harness::Antigravity, id: "4b3a2f1e-0dcf-4146-85c3-e7d9bf243816", repo: 5, title: "Diagramas de arquitectura", prompt: "dibuja el diagrama de despliegue con los servicios nuevos", branch: "main", surface: "cli", age: 45 * MIN, prompts: 6, pr: None, model: "gemini-3.8-flash" },
-    Demo { harness: Harness::Pi, id: "5c4b3a2f-1e0d-4f41-9605-c3e7d9bf2417", repo: 9, title: "Limpieza de scripts de despliegue", prompt: "unifica los scripts de despliegue en uno solo", branch: "", surface: "cli", age: 70 * MIN, prompts: 11, pr: None, model: "claude-fable-5-1" },
+    Demo {
+        harness: Harness::Claude,
+        id: "a1f0c2d4-7b3e-4c1a-9e2f-5d6b7a8c9e01",
+        repo: 0,
+        title: "Migrar cobros a la API nueva",
+        prompt: "pasa los cobros recurrentes al endpoint v2 y avisa a la sesión del checkout",
+        branch: "feat/cobros-v2",
+        surface: "cli",
+        age: 0,
+        prompts: 34,
+        pr: Some(128),
+        model: "",
+    },
+    Demo {
+        harness: Harness::Claude,
+        id: "b2e1d3c5-8a4f-4d2b-8f30-6e7c8b9daf02",
+        repo: 1,
+        title: "Rediseño del checkout",
+        prompt: "adapta el checkout a la respuesta nueva de cobros",
+        branch: "main",
+        surface: "cli",
+        age: MIN,
+        prompts: 21,
+        pr: None,
+        model: "",
+    },
+    Demo {
+        harness: Harness::Claude,
+        id: "c3d2e4b6-9b5a-4e3c-a041-7f8d9cae0b03",
+        repo: 2,
+        title: "Notificaciones push de pedidos",
+        prompt: "manda una push cuando el cobro quede confirmado",
+        branch: "feat/push",
+        surface: "claude-desktop",
+        age: 2 * MIN,
+        prompts: 17,
+        pr: Some(64),
+        model: "",
+    },
+    Demo {
+        harness: Harness::Claude,
+        id: "d4c3f5a7-ac6b-4f4d-b152-8a9eadbf1c04",
+        repo: 0,
+        title: "Reintentos de webhooks",
+        prompt: "los webhooks fallidos deben reintentarse con backoff",
+        branch: "fix/webhooks",
+        surface: "claude-vscode",
+        age: 9 * MIN,
+        prompts: 12,
+        pr: None,
+        model: "",
+    },
+    Demo {
+        harness: Harness::Claude,
+        id: "e5b4a6f8-bd7c-4a5e-8263-9bafbec02d05",
+        repo: 3,
+        title: "Revisión de alertas de producción",
+        prompt: "revisa por qué saltó la alerta de latencia anoche",
+        branch: "main",
+        surface: "cli",
+        age: 14 * MIN,
+        prompts: 8,
+        pr: None,
+        model: "",
+    },
+    Demo {
+        harness: Harness::Claude,
+        id: "f6a5b7e9-ce8d-4b6f-9374-acb0cfd13e06",
+        repo: 0,
+        title: "Auditoría de seguridad de pagos",
+        prompt: "audita el manejo de tarjetas y secretos",
+        branch: "chore/auditoria",
+        surface: "cli",
+        age: 5 * HOUR,
+        prompts: 26,
+        pr: Some(121),
+        model: "",
+    },
+    Demo {
+        harness: Harness::Claude,
+        id: "a7f6c8da-df9e-4c70-a485-bdc1d0e24f07",
+        repo: 1,
+        title: "Accesibilidad del carrito",
+        prompt: "revisa contraste y foco del carrito",
+        branch: "feat/a11y",
+        surface: "claude-vscode",
+        age: 7 * HOUR,
+        prompts: 15,
+        pr: Some(97),
+        model: "",
+    },
+    Demo {
+        harness: Harness::Claude,
+        id: "b8a7d9eb-e0af-4d81-b596-ced2e1f35008",
+        repo: 4,
+        title: "Respuestas automáticas de soporte",
+        prompt: "clasifica los tickets por urgencia",
+        branch: "main",
+        surface: "cli",
+        age: 3 * HOUR,
+        prompts: 19,
+        pr: None,
+        model: "",
+    },
+    Demo {
+        harness: Harness::Claude,
+        id: "c9b8eafc-f1b0-4e92-86a7-dfe3f2046109",
+        repo: 5,
+        title: "Guía de onboarding para clientes",
+        prompt: "escribe la guía de primeros pasos",
+        branch: "main",
+        surface: "claude-desktop",
+        age: 26 * HOUR,
+        prompts: 11,
+        pr: None,
+        model: "",
+    },
+    Demo {
+        harness: Harness::Pi,
+        id: "dac9fb0d-02c1-4fa3-97b8-e0f4031572a0",
+        repo: 6,
+        title: "Panel de ventas semanal",
+        prompt: "arma el panel con ventas por canal",
+        branch: "",
+        surface: "cli",
+        age: 50 * HOUR,
+        prompts: 23,
+        pr: None,
+        model: "",
+    },
+    Demo {
+        harness: Harness::Codex,
+        id: "ebdafc1e-13d2-40b4-a8c9-f105142683b1",
+        repo: 2,
+        title: "Modo oscuro de la app",
+        prompt: "agrega modo oscuro respetando el sistema",
+        branch: "feat/dark",
+        surface: "vscode",
+        age: 30 * HOUR,
+        prompts: 9,
+        pr: None,
+        model: "",
+    },
+    Demo {
+        harness: Harness::Antigravity,
+        id: "fcebad2f-24e3-41c5-b9da-0216253794c2",
+        repo: 3,
+        title: "Costos de la nube de octubre",
+        prompt: "resume los costos por servicio",
+        branch: "main",
+        surface: "cli",
+        age: 3 * 24 * HOUR,
+        prompts: 6,
+        pr: None,
+        model: "",
+    },
+    Demo {
+        harness: Harness::Claude,
+        id: "0dfcbe30-35f4-42d6-8aeb-1327364805d3",
+        repo: 1,
+        title: "Buscador de productos",
+        prompt: "mejora la relevancia del buscador",
+        branch: "feat/busqueda",
+        surface: "cli",
+        age: 4 * 24 * HOUR,
+        prompts: 31,
+        pr: Some(88),
+        model: "",
+    },
+    Demo {
+        harness: Harness::Opencode,
+        id: "ses_1e0dcf414605a3e79bfc243847",
+        repo: 4,
+        title: "Plantillas de respuesta",
+        prompt: "crea plantillas para devoluciones",
+        branch: "",
+        surface: "",
+        age: 5 * 24 * HOUR,
+        prompts: 7,
+        pr: None,
+        model: "claude-sonnet-5-5",
+    },
+    Demo {
+        harness: Harness::Codex,
+        id: "019f8a1c-2f1e-7d3c-8b4a-5e6f7a8b9c14",
+        repo: 0,
+        title: "Tests de integración de cobros",
+        prompt: "cubre con tests de integración el endpoint v2 de cobros",
+        branch: "feat/cobros-v2",
+        surface: "cli",
+        age: 3 * MIN,
+        prompts: 14,
+        pr: None,
+        model: "gpt-5.6",
+    },
+    Demo {
+        harness: Harness::Opencode,
+        id: "ses_3a2f1e0dcf41b605c3e7d9bf24",
+        repo: 6,
+        title: "Migración a Postgres 17",
+        prompt: "planifica la migración del almacén a Postgres 17",
+        branch: "",
+        surface: "",
+        age: 20 * MIN,
+        prompts: 9,
+        pr: None,
+        model: "claude-sonnet-5-5",
+    },
+    Demo {
+        harness: Harness::Antigravity,
+        id: "4b3a2f1e-0dcf-4146-85c3-e7d9bf243816",
+        repo: 5,
+        title: "Diagramas de arquitectura",
+        prompt: "dibuja el diagrama de despliegue con los servicios nuevos",
+        branch: "main",
+        surface: "cli",
+        age: 45 * MIN,
+        prompts: 6,
+        pr: None,
+        model: "gemini-3.8-flash",
+    },
+    Demo {
+        harness: Harness::Pi,
+        id: "5c4b3a2f-1e0d-4f41-9605-c3e7d9bf2417",
+        repo: 9,
+        title: "Limpieza de scripts de despliegue",
+        prompt: "unifica los scripts de despliegue en uno solo",
+        branch: "",
+        surface: "cli",
+        age: 70 * MIN,
+        prompts: 11,
+        pr: None,
+        model: "claude-fable-5-1",
+    },
 ];
 
 fn pipe(i: usize) -> String {
@@ -86,8 +304,20 @@ const OPS: &str = "bridge:session_01DEMOOPS";
 /// Mensajes entre sesiones: (sesión, sale, otro extremo, nombre del otro, hace).
 fn links(now: i64) -> Vec<(usize, PeerLink)> {
     let title = |i: usize| SESSIONS[i].title.to_string();
-    let out = |peer: String, age: i64| PeerLink { out: true, peer, name: None, id: None, ts_ms: now - age };
-    let inc = |peer: String, name: String, age: i64| PeerLink { out: false, peer, name: Some(name), id: None, ts_ms: now - age };
+    let out = |peer: String, age: i64| PeerLink {
+        out: true,
+        peer,
+        name: None,
+        id: None,
+        ts_ms: now - age,
+    };
+    let inc = |peer: String, name: String, age: i64| PeerLink {
+        out: false,
+        peer,
+        name: Some(name),
+        id: None,
+        ts_ms: now - age,
+    };
     let mut v = Vec::new();
     // Cobros ↔ checkout: conversación en curso.
     for age in [25_000, 4 * MIN, 12 * MIN] {
@@ -168,7 +398,11 @@ pub fn catalog(now: i64) -> Catalog {
                 id: d.id.into(),
                 file: PathBuf::from(format!("demo/{}.jsonl", d.id)),
                 // opencode guarda sus sesiones en una base de datos: no hay archivo propio.
-                size: if d.harness == Harness::Opencode { 0 } else { 40_000 + u64::from(d.prompts) * 18_500 },
+                size: if d.harness == Harness::Opencode {
+                    0
+                } else {
+                    40_000 + u64::from(d.prompts) * 18_500
+                },
                 mtime_ms: mtime,
                 cwd: Some(root.to_string_lossy().into_owned()),
                 custom_title: Some(d.title.into()),
@@ -192,18 +426,41 @@ pub fn catalog(now: i64) -> Catalog {
             handoff: handoff_marks(i),
         });
     }
-    repos.sort_by(|a, b| b.last_activity_ms.cmp(&a.last_activity_ms).then(a.name.cmp(&b.name)));
-    let by_id = sessions.iter().enumerate().map(|(i, s)| (s.meta.id.clone(), i)).collect();
-    let repo_by_key = repos.iter().enumerate().map(|(i, r)| (r.key.clone(), i)).collect();
-    Catalog { sessions, by_id, repos, repo_by_key }
+    repos.sort_by(|a, b| {
+        b.last_activity_ms
+            .cmp(&a.last_activity_ms)
+            .then(a.name.cmp(&b.name))
+    });
+    let by_id = sessions
+        .iter()
+        .enumerate()
+        .map(|(i, s)| (s.meta.id.clone(), i))
+        .collect();
+    let repo_by_key = repos
+        .iter()
+        .enumerate()
+        .map(|(i, r)| (r.key.clone(), i))
+        .collect();
+    Catalog {
+        sessions,
+        by_id,
+        repos,
+        repo_by_key,
+    }
 }
 
 /// Un traspaso de ejemplo: la migración de cobros (Claude) se continuó en
 /// Codex con los tests de integración.
 fn handoff_marks(i: usize) -> crate::handoff::Marks {
     match i {
-        0 => crate::handoff::Marks { from: None, to: vec![Harness::Codex] },
-        14 => crate::handoff::Marks { from: Some(Harness::Claude), to: Vec::new() },
+        0 => crate::handoff::Marks {
+            from: None,
+            to: vec![Harness::Codex],
+        },
+        14 => crate::handoff::Marks {
+            from: Some(Harness::Claude),
+            to: Vec::new(),
+        },
         _ => Default::default(),
     }
 }
@@ -230,7 +487,11 @@ fn live(now: i64) -> HashMap<String, LiveSession> {
                 pid: 4120 + i as u32 * 1337,
                 session_id: d.id.into(),
                 cwd: repo_root(d.repo).to_string_lossy().into_owned(),
-                entrypoint: if claude { d.surface.into() } else { "cli".into() },
+                entrypoint: if claude {
+                    d.surface.into()
+                } else {
+                    "cli".into()
+                },
                 status: status.into(),
                 waiting_for: waiting.map(Into::into),
                 name: Some(d.title.into()),
@@ -238,6 +499,8 @@ fn live(now: i64) -> HashMap<String, LiveSession> {
                 socket: claude.then(|| format!("demo-pipe-{i}")),
                 bridge_id: None,
                 subagents,
+                processes: Vec::new(),
+                set_name: None,
                 external: i == 15,
             };
             (d.id.to_string(), l)
@@ -251,7 +514,10 @@ fn live(now: i64) -> HashMap<String, LiveSession> {
 fn prompts() -> PromptIndex {
     let earlier = |i: usize| -> &'static [&'static str] {
         match i {
-            0 => &["revisa la idempotencia de los cobros duplicados", "quita el endpoint v1 cuando migren todos"],
+            0 => &[
+                "revisa la idempotencia de los cobros duplicados",
+                "quita el endpoint v1 cuando migren todos",
+            ],
             3 => &["usa una cola con idempotencia para los reintentos"],
             5 => &["comprueba que no se registra el número de tarjeta"],
             15 => &["calcula cuánto ocupa el almacén con los índices nuevos"],
@@ -261,14 +527,28 @@ fn prompts() -> PromptIndex {
     let rows: Vec<(Harness, &str, Vec<&str>)> = SESSIONS
         .iter()
         .enumerate()
-        .map(|(i, d)| (d.harness, d.id, earlier(i).iter().copied().chain([d.prompt]).collect()))
+        .map(|(i, d)| {
+            (
+                d.harness,
+                d.id,
+                earlier(i).iter().copied().chain([d.prompt]).collect(),
+            )
+        })
         .collect();
-    let refs: Vec<(Harness, &str, &[&str])> = rows.iter().map(|(h, id, p)| (*h, *id, p.as_slice())).collect();
+    let refs: Vec<(Harness, &str, &[&str])> = rows
+        .iter()
+        .map(|(h, id, p)| (*h, *id, p.as_slice()))
+        .collect();
     PromptIndex::with(&refs)
 }
 
 fn aliases() -> Aliases {
-    SESSIONS.iter().enumerate().filter(|(_, d)| d.harness == Harness::Claude).map(|(i, d)| (pipe(i), d.id.to_string())).collect()
+    SESSIONS
+        .iter()
+        .enumerate()
+        .filter(|(_, d)| d.harness == Harness::Claude)
+        .map(|(i, d)| (pipe(i), d.id.to_string()))
+        .collect()
 }
 
 /// Límites de ejemplo: un caso de cada tipo de la fila (porcentaje, consumo de
@@ -283,22 +563,41 @@ fn usage(now: i64) -> std::collections::BTreeMap<Harness, AgentState> {
         limited: false,
         rank,
     };
-    let agent = |h: Harness, source: Source, age: i64| AgentUsage { observed_ms: now - age, ..AgentUsage::empty(h, source, now) };
+    let agent = |h: Harness, source: Source, age: i64| AgentUsage {
+        observed_ms: now - age,
+        ..AgentUsage::empty(h, source, now)
+    };
     let claude = AgentUsage {
         plan: Some("Max".into()),
-        windows: vec![window("sesión (5 h)", "5 h", 38.0, 2 * HOUR + 10 * MIN, 0), window("semana", "semana", 61.0, 28 * HOUR, 1)],
+        windows: vec![
+            window("sesión (5 h)", "5 h", 38.0, 2 * HOUR + 10 * MIN, 0),
+            window("semana", "semana", 61.0, 28 * HOUR, 1),
+        ],
         ..agent(Harness::Claude, Source::Api, 0)
     };
     let codex = AgentUsage {
         plan: Some("Plus".into()),
-        windows: vec![window("5 h", "5 h", 12.0, 3 * HOUR, 0), window("semana", "sem", 7.0, 5 * 24 * HOUR, 1)],
+        windows: vec![
+            window("5 h", "5 h", 12.0, 3 * HOUR, 0),
+            window("semana", "sem", 7.0, 5 * 24 * HOUR, 1),
+        ],
         ..agent(Harness::Codex, Source::LocalLog, 25 * MIN)
     };
     let opencode = AgentUsage {
         plan: Some("Go".into()),
-        windows: vec![window("5 h", "5 h", 22.0, 4 * HOUR, 0), window("semana", "semana", 76.0, 3 * 24 * HOUR, 1), window("mes", "mes", 41.0, 12 * 24 * HOUR, 3)],
+        windows: vec![
+            window("5 h", "5 h", 22.0, 4 * HOUR, 0),
+            window("semana", "semana", 76.0, 3 * 24 * HOUR, 1),
+            window("mes", "mes", 41.0, 12 * 24 * HOUR, 3),
+        ],
         today: Some(Today {
-            tokens: Tokens { fresh_in: 500_000, cache_read: 73_300_000, cache_write: 0, output: 250_000, reasoning: 190_000 },
+            tokens: Tokens {
+                fresh_in: 500_000,
+                cache_read: 73_300_000,
+                cache_write: 0,
+                output: 250_000,
+                reasoning: 190_000,
+            },
             cost_usd: Some(0.0),
             cost_estimated: false,
             since_ms: now - 10 * HOUR,
@@ -307,14 +606,23 @@ fn usage(now: i64) -> std::collections::BTreeMap<Harness, AgentState> {
     };
     let pi = AgentUsage {
         today: Some(Today {
-            tokens: Tokens { fresh_in: 600_000, cache_read: 73_300_000, cache_write: 0, output: 100_000, reasoning: 30_000 },
+            tokens: Tokens {
+                fresh_in: 600_000,
+                cache_read: 73_300_000,
+                cache_write: 0,
+                output: 100_000,
+                reasoning: 30_000,
+            },
             cost_usd: Some(0.42),
             cost_estimated: true,
             since_ms: now - 10 * HOUR,
         }),
         ..agent(Harness::Pi, Source::LocalLog, 0)
     };
-    let agy = AgentState::NoData { reason: "sin consultar todavía: pulsa r en este panel (unos 20 s)".into(), last: None };
+    let agy = AgentState::NoData {
+        reason: "sin consultar todavía: pulsa r en este panel (unos 20 s)".into(),
+        last: None,
+    };
     [
         (Harness::Claude, AgentState::Ready(claude)),
         (Harness::Codex, AgentState::Ready(codex)),
@@ -340,6 +648,8 @@ fn sets() -> Vec<SessionSet> {
             name: "Lanzamiento de la tienda".into(),
             layout: SetLayout::Panes,
             window: SetWindow::New,
+            pane_arrangement: crate::config::PaneArrangement::Tiled,
+            pane_main_size: 60,
             entries: vec![
                 entry(0, SessionRef::Latest, Harness::Claude, "#D97757"),
                 entry(1, SessionRef::Latest, Harness::Claude, "#7AAAE0"),
@@ -351,7 +661,12 @@ fn sets() -> Vec<SessionSet> {
             name: "Guardia de infraestructura".into(),
             layout: SetLayout::Tabs,
             window: SetWindow::New,
-            entries: vec![entry(3, SessionRef::Latest, Harness::Claude, "#E8B94F"), entry(4, SessionRef::New, Harness::Opencode, "#B997E0")],
+            pane_arrangement: crate::config::PaneArrangement::Tiled,
+            pane_main_size: 60,
+            entries: vec![
+                entry(3, SessionRef::Latest, Harness::Claude, "#E8B94F"),
+                entry(4, SessionRef::New, Harness::Opencode, "#B997E0"),
+            ],
         },
     ]
 }
@@ -367,22 +682,33 @@ pub fn refresh(app: &mut App) {
 }
 
 pub fn app() -> App {
-    let cfg = Config { sets: sets(), ..Default::default() };
+    let cfg = Config {
+        sets: sets(),
+        ..Default::default()
+    };
     let general = cfg.general.clone();
     let mut app = App::new(cfg, None, None);
     app.demo = true;
+    app.account_emails.clear();
     app.read_only = true;
     app.dry_run = Some(Vec::new());
     app.env = Ok(Env {
         // En la demo están todos los agentes, sin mirar qué hay instalado.
-        commands: Harness::ALL.into_iter().map(|h| (h, vec![h.info().program.to_string()])).collect(),
+        commands: Harness::ALL
+            .into_iter()
+            .map(|h| (h, vec![h.info().program.to_string()]))
+            .collect(),
         problems: Default::default(),
         git_bash: None,
         terminal: Terminal::Unavailable,
         self_exe: std::env::current_exe().unwrap_or_default(),
         general,
     });
-    app.bypass = Ok(BypassStatus { enabled: false, mode: None, blocked_by_policy: false });
+    app.bypass = Ok(BypassStatus {
+        enabled: false,
+        mode: None,
+        blocked_by_policy: false,
+    });
     app.toasts.clear();
     app.prompts = Arc::new(prompts());
     refresh(&mut app);
@@ -406,20 +732,43 @@ mod tests {
         for id in app.live.keys() {
             assert!(c.session(id).is_some());
         }
-        let g = crate::data::graph::build(c, &app.live, &app.aliases, crate::util::now_ms(), 24 * HOUR, 18);
+        let g = crate::data::graph::build(
+            c,
+            &app.live,
+            &app.aliases,
+            crate::util::now_ms(),
+            24 * HOUR,
+            18,
+        );
         // Sesiones vivas (7) + auditoría + soporte + 2 remotas, sin duplicados.
-        assert_eq!(g.nodes.len(), 11, "{:?}", g.nodes.iter().map(|n| &n.label).collect::<Vec<_>>());
-        assert!(g.nodes.iter().all(|n| n.status != crate::data::graph::Status::Unknown));
+        assert_eq!(
+            g.nodes.len(),
+            11,
+            "{:?}",
+            g.nodes.iter().map(|n| &n.label).collect::<Vec<_>>()
+        );
+        assert!(
+            g.nodes
+                .iter()
+                .all(|n| n.status != crate::data::graph::Status::Unknown)
+        );
         assert!(app.read_only && app.dry_run.is_some());
     }
 
     #[test]
     fn the_demo_filter_finds_sessions_by_their_prompts() {
         let app = app();
-        let ids: Vec<&str> = app.recent_rows("idempotencia").into_iter().map(|i| app.catalog.sessions[i].meta.id.as_str()).collect();
+        let ids: Vec<&str> = app
+            .recent_rows("idempotencia")
+            .into_iter()
+            .map(|i| app.catalog.sessions[i].meta.id.as_str())
+            .collect();
         assert_eq!(ids, [SESSIONS[0].id, SESSIONS[3].id]);
         let s = app.catalog.session(SESSIONS[3].id).unwrap();
-        assert_eq!(app.prompt_excerpt(s, "idempotencia", 80).as_deref(), Some("usa una cola con idempotencia para los reintentos"));
+        assert_eq!(
+            app.prompt_excerpt(s, "idempotencia", 80).as_deref(),
+            Some("usa una cola con idempotencia para los reintentos")
+        );
     }
 
     #[test]
@@ -433,11 +782,22 @@ mod tests {
             app.on_key(ch('2'));
             app.on_key(ch('/'));
             typed(&mut app, filter);
-            let n = app.recent_rows(filter).iter().filter(|&&i| app.hidden_word(&app.catalog.sessions[i], filter).is_some()).count();
+            let n = app
+                .recent_rows(filter)
+                .iter()
+                .filter(|&&i| app.hidden_word(&app.catalog.sessions[i], filter).is_some())
+                .count();
             assert!(n > 0, "«{filter}» casa por algún prompt");
             let buf = render(&mut app, 140, 40);
             let rows: Vec<String> = (0..40).map(|y| row_text(&buf, y)).collect();
-            let shown = rows.iter().filter(|r| r.split('«').skip(1).any(|q| q.split('»').next().unwrap_or("").contains(filter))).count();
+            let shown = rows
+                .iter()
+                .filter(|r| {
+                    r.split('«')
+                        .skip(1)
+                        .any(|q| q.split('»').next().unwrap_or("").contains(filter))
+                })
+                .count();
             assert_eq!(shown, n, "«{filter}»:\n{}", rows.join("\n"));
         }
     }
@@ -446,15 +806,27 @@ mod tests {
     fn demo_shows_every_harness() {
         let app = app();
         for h in Harness::ALL {
-            assert!(app.catalog.sessions.iter().any(|s| s.meta.harness == h), "{h:?}");
+            assert!(
+                app.catalog.sessions.iter().any(|s| s.meta.harness == h),
+                "{h:?}"
+            );
         }
         assert_eq!(app.installed(), Harness::ALL);
         // Solo Claude habla entre sesiones: las demás no llevan mensajes.
-        assert!(app.catalog.sessions.iter().all(|s| s.meta.harness == Harness::Claude || s.meta.links.is_empty()));
+        assert!(
+            app.catalog
+                .sessions
+                .iter()
+                .all(|s| s.meta.harness == Harness::Claude || s.meta.links.is_empty())
+        );
         // El set mezcla agentes y su «última» de Codex existe.
         let set = &app.cfg.sets[0];
         assert!(set.entries.iter().any(|e| e.harness == Harness::Codex));
         let codex_root = paths::key(&paths::expand(&set.entries[3].repo));
-        assert!(app.catalog.sessions.iter().any(|s| s.meta.harness == Harness::Codex && paths::key(&s.launch_cwd) == codex_root));
+        assert!(
+            app.catalog.sessions.iter().any(
+                |s| s.meta.harness == Harness::Codex && paths::key(&s.launch_cwd) == codex_root
+            )
+        );
     }
 }

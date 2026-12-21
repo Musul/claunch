@@ -45,9 +45,30 @@ pub struct LiveSession {
     pub bridge_id: Option<String>,
     /// Subagentes con actividad reciente (lo rellena el worker).
     pub subagents: usize,
+    /// Procesos descendientes del arnés iniciados durante esta ejecución.
+    pub processes: Vec<TrackedProcess>,
+    /// Set que inició esta sesión, si se abrió desde uno.
+    pub set_name: Option<String>,
     /// Abierta fuera de claunch y detectada por su proceso (marca «ext»; ver
     /// `external`). Solo la pone `external::Tracker`.
     pub external: bool,
+}
+
+/// Proceso visto bajo una sesión lanzada por claunch. No se persiste argv,
+/// porque puede contener prompts, tokens o secretos.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrackedProcess {
+    pub pid: u32,
+    pub parent_pid: u32,
+    pub name: String,
+    pub started_ms: i64,
+    pub proc_start: String,
+    pub first_seen_ms: i64,
+    pub last_seen_ms: i64,
+    /// `running` o `ended` (ya no aparece bajo la sesión en un escaneo).
+    pub state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_ms: Option<i64>,
 }
 
 impl LiveSession {
@@ -89,16 +110,22 @@ struct Raw {
 pub fn scan(claude_home: &Path) -> HashMap<String, LiveSession> {
     let mut out = HashMap::new();
     let dir = claude_home.join("sessions");
-    let Ok(entries) = std::fs::read_dir(&dir) else { return out };
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return out;
+    };
     for e in entries.flatten() {
         let name = e.file_name();
         let name = name.to_string_lossy();
         // Solo `<pid>.json`; jamás `*.key`.
-        let Some(stem) = name.strip_suffix(".json") else { continue };
+        let Some(stem) = name.strip_suffix(".json") else {
+            continue;
+        };
         if stem.is_empty() || !stem.bytes().all(|b| b.is_ascii_digit()) {
             continue;
         }
-        let Ok(text) = std::fs::read_to_string(e.path()) else { continue };
+        let Ok(text) = std::fs::read_to_string(e.path()) else {
+            continue;
+        };
         let raw: Raw = match serde_json::from_str(&text) {
             Ok(r) => r,
             Err(err) => {
@@ -124,6 +151,8 @@ pub fn scan(claude_home: &Path) -> HashMap<String, LiveSession> {
                 socket: raw.socket.filter(|s| !s.is_empty()),
                 bridge_id: raw.bridge_id.filter(|s| !s.is_empty()),
                 subagents: 0,
+                processes: Vec::new(),
+                set_name: None,
                 external: false,
             },
         );
@@ -157,6 +186,10 @@ pub struct Marker {
     pub cwd_real: Option<String>,
     #[serde(default)]
     pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub set_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub processes: Vec<TrackedProcess>,
     #[serde(rename = "startedAt", default)]
     pub started_ms: i64,
 }
@@ -166,7 +199,10 @@ impl Marker {
     /// se escriba con la ruta lógica o con la real.
     pub fn in_cwd(&self, cwd: &str) -> bool {
         let key = crate::paths::key(Path::new(cwd));
-        [Some(&self.cwd), self.cwd_real.as_ref()].into_iter().flatten().any(|c| crate::paths::key(Path::new(c)) == key)
+        [Some(&self.cwd), self.cwd_real.as_ref()]
+            .into_iter()
+            .flatten()
+            .any(|c| crate::paths::key(Path::new(c)) == key)
     }
 }
 
@@ -183,7 +219,12 @@ const UNREADABLE_AFTER: std::time::Duration = std::time::Duration::from_secs(60)
 /// para borrarlo al salir. Si no se puede escribir, la sesión no se verá
 /// abierta. `started_ms` es la hora tomada justo antes de arrancar el proceso:
 /// ninguna sesión suya puede ser anterior.
-pub fn publish(dir: &Path, spec: &crate::launch::RunSpec, pid: u32, started_ms: i64) -> Option<PathBuf> {
+pub fn publish(
+    dir: &Path,
+    spec: &crate::launch::RunSpec,
+    pid: u32,
+    started_ms: i64,
+) -> Option<PathBuf> {
     let cwd = spec.cwd.to_string_lossy().into_owned();
     let cwd_real = std::fs::canonicalize(&spec.cwd)
         .ok()
@@ -198,13 +239,18 @@ pub fn publish(dir: &Path, spec: &crate::launch::RunSpec, pid: u32, started_ms: 
         cwd,
         cwd_real,
         title: spec.title.clone(),
+        set_name: spec.set_name.clone(),
+        processes: Vec::new(),
         started_ms,
     };
     let path = dir.join(format!("{pid}.json"));
     match write_marker(&path, &marker) {
         Ok(()) => Some(path),
         Err(e) => {
-            crate::warn_log!("run: no se pudo publicar la sesión abierta en {}: {e}", path.display());
+            crate::warn_log!(
+                "run: no se pudo publicar la sesión abierta en {}: {e}",
+                path.display()
+            );
             None
         }
     }
@@ -235,11 +281,22 @@ pub fn save(dir: &Path, marker: &Marker) {
 /// reciclado) se borran.
 pub fn scan_markers(dir: &Path) -> Vec<Marker> {
     let mut out = Vec::new();
-    let Ok(entries) = std::fs::read_dir(dir) else { return out };
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return out;
+    };
     for e in entries.flatten() {
         let path = e.path();
-        let ext = path.extension().map(|x| x.to_string_lossy().into_owned()).unwrap_or_default();
-        let old = || e.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|age| age > UNREADABLE_AFTER);
+        let ext = path
+            .extension()
+            .map(|x| x.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let old = || {
+            e.metadata()
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.elapsed().ok())
+                .is_some_and(|age| age > UNREADABLE_AFTER)
+        };
         // Temporal de una escritura que se quedó a medias (proceso matado).
         if ext.starts_with("tmp-") && old() {
             let _ = std::fs::remove_file(&path);
@@ -247,7 +304,9 @@ pub fn scan_markers(dir: &Path) -> Vec<Marker> {
         if ext != "json" {
             continue;
         }
-        let Ok(text) = std::fs::read_to_string(&path) else { continue };
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
         match serde_json::from_str::<Marker>(&text) {
             Ok(m) if process_alive(m.pid, m.proc_start.as_deref()) => out.push(m),
             Ok(_) => {
@@ -258,7 +317,10 @@ pub fn scan_markers(dir: &Path) -> Vec<Marker> {
             // solo aviso. Sin esto se registraría en cada pasada.
             Err(err) => {
                 if old() && std::fs::remove_file(&path).is_ok() {
-                    crate::warn_log!("live/{}: aviso ilegible, borrado: {err}", e.file_name().to_string_lossy());
+                    crate::warn_log!(
+                        "live/{}: aviso ilegible, borrado: {err}",
+                        e.file_name().to_string_lossy()
+                    );
                 }
             }
         }
@@ -272,14 +334,19 @@ pub fn scan_markers(dir: &Path) -> Vec<Marker> {
 #[cfg(windows)]
 pub fn process_started(pid: u32) -> Option<String> {
     use windows_sys::Win32::Foundation::{CloseHandle, FILETIME};
-    use windows_sys::Win32::System::Threading::{GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+    use windows_sys::Win32::System::Threading::{
+        GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
     // SAFETY: llamadas Win32 con handle propio que se cierra siempre.
     unsafe {
         let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
         if h.is_null() {
             return None;
         }
-        let zero = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+        let zero = FILETIME {
+            dwLowDateTime: 0,
+            dwHighDateTime: 0,
+        };
         let (mut c, mut e, mut k, mut u) = (zero, zero, zero, zero);
         let ok = GetProcessTimes(h, &mut c, &mut e, &mut k, &mut u) != 0;
         CloseHandle(h);
@@ -313,8 +380,13 @@ const TICKS: &str = "ticks:";
 #[cfg(target_os = "linux")]
 fn boot_id() -> Option<&'static str> {
     static ID: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
-    ID.get_or_init(|| std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()))
-        .as_deref()
+    ID.get_or_init(|| {
+        std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    })
+    .as_deref()
 }
 
 #[cfg(not(any(windows, target_os = "linux")))]
@@ -339,16 +411,18 @@ pub fn process_alive(pid: u32, proc_start: Option<&str>) -> bool {
         let mut code = 0u32;
         let running = GetExitCodeProcess(h, &mut code) != 0 && code == STILL_ACTIVE as u32;
         let mut matches = true;
-        if running
-            && let Some(expected) = created {
-                let zero = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
-                let (mut c, mut e, mut k, mut u) = (zero, zero, zero, zero);
-                if GetProcessTimes(h, &mut c, &mut e, &mut k, &mut u) != 0 {
-                    let actual = (u64::from(c.dwHighDateTime) << 32) | u64::from(c.dwLowDateTime);
-                    // Tolerancia de 1 s (10^7 unidades de 100 ns).
-                    matches = actual.abs_diff(expected) <= 10_000_000;
-                }
+        if running && let Some(expected) = created {
+            let zero = FILETIME {
+                dwLowDateTime: 0,
+                dwHighDateTime: 0,
+            };
+            let (mut c, mut e, mut k, mut u) = (zero, zero, zero, zero);
+            if GetProcessTimes(h, &mut c, &mut e, &mut k, &mut u) != 0 {
+                let actual = (u64::from(c.dwHighDateTime) << 32) | u64::from(c.dwLowDateTime);
+                // Tolerancia de 1 s (10^7 unidades de 100 ns).
+                matches = actual.abs_diff(expected) <= 10_000_000;
             }
+        }
         CloseHandle(h);
         running && matches
     }
@@ -359,7 +433,9 @@ pub fn process_alive(pid: u32, proc_start: Option<&str>) -> bool {
 /// de claunch ([`process_started`]). Lee `/proc`, sin lanzar procesos.
 #[cfg(target_os = "linux")]
 pub fn process_alive(pid: u32, proc_start: Option<&str>) -> bool {
-    let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else { return false };
+    let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+        return false;
+    };
     let Some((state, start_ticks)) = parse_stat(&stat) else {
         crate::warn_log!("/proc/{pid}/stat ilegible");
         return false;
@@ -370,15 +446,20 @@ pub fn process_alive(pid: u32, proc_start: Option<&str>) -> bool {
     if let Some(own) = proc_start.and_then(|s| s.strip_prefix(TICKS)) {
         // Mismo arranque del sistema (si se pudo leer) y mismos ticks: exacto.
         let (boot, ticks) = own.rsplit_once(':').unwrap_or(("", own));
-        return (boot.is_empty() || boot_id().is_none_or(|b| b == boot)) && ticks.parse::<u64>().ok() == Some(start_ticks);
+        return (boot.is_empty() || boot_id().is_none_or(|b| b == boot))
+            && ticks.parse::<u64>().ok() == Some(start_ticks);
     }
-    let Some(expected) = proc_start.and_then(parse_lstart) else { return true };
+    let Some(expected) = proc_start.and_then(parse_lstart) else {
+        return true;
+    };
     match (boot_time_secs(), clock_ticks()) {
         // `ps` calcula lstart igual: arranque del sistema + ticks / CLK_TCK.
         (Some(btime), Some(hz)) => (btime + (start_ticks / hz) as i64).abs_diff(expected) <= 2,
         // Sin hora de arranque no se puede descartar un pid reciclado: se da por vivo.
         _ => {
-            crate::warn_log!("no se pudo leer la hora de arranque del sistema; pid {pid} sin verificar");
+            crate::warn_log!(
+                "no se pudo leer la hora de arranque del sistema; pid {pid} sin verificar"
+            );
             true
         }
     }
@@ -404,14 +485,24 @@ fn parse_stat(stat: &str) -> Option<(char, u64)> {
 /// `Wed Nov 11 15:59:02 2026` (UTC) → segundos Unix.
 #[cfg(any(target_os = "linux", test))]
 fn parse_lstart(s: &str) -> Option<i64> {
-    const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
     let parts: Vec<&str> = s.split_whitespace().collect();
-    let [_, mon, day, hms, year] = parts.as_slice() else { return None };
+    let [_, mon, day, hms, year] = parts.as_slice() else {
+        return None;
+    };
     let month = MONTHS.iter().position(|m| m == mon)? as i8 + 1;
     let mut t = hms.split(':').map(|x| x.parse::<i8>().ok());
     let (h, m, sec) = (t.next()??, t.next()??, t.next()??);
-    let dt = jiff::civil::DateTime::new(year.parse().ok()?, month, day.parse().ok()?, h, m, sec, 0).ok()?;
-    Some(dt.to_zoned(jiff::tz::TimeZone::UTC).ok()?.timestamp().as_second())
+    let dt = jiff::civil::DateTime::new(year.parse().ok()?, month, day.parse().ok()?, h, m, sec, 0)
+        .ok()?;
+    Some(
+        dt.to_zoned(jiff::tz::TimeZone::UTC)
+            .ok()?
+            .timestamp()
+            .as_second(),
+    )
 }
 
 #[cfg(target_os = "linux")]
@@ -419,7 +510,11 @@ pub(super) fn boot_time_secs() -> Option<i64> {
     static BTIME: std::sync::OnceLock<Option<i64>> = std::sync::OnceLock::new();
     *BTIME.get_or_init(|| {
         let text = std::fs::read_to_string("/proc/stat").ok()?;
-        text.lines().find_map(|l| l.strip_prefix("btime "))?.trim().parse().ok()
+        text.lines()
+            .find_map(|l| l.strip_prefix("btime "))?
+            .trim()
+            .parse()
+            .ok()
     })
 }
 
@@ -444,14 +539,22 @@ mod tests {
     #[test]
     fn parses_ps_lstart() {
         // 2026-11-11T15:59:02Z
-        assert_eq!(parse_lstart("Wed Nov 11 15:59:02 2026"), Some(1_794_412_742));
-        assert_eq!(parse_lstart("Sun Mar  1 09:05:00 2026"), Some(1_772_355_900));
+        assert_eq!(
+            parse_lstart("Wed Nov 11 15:59:02 2026"),
+            Some(1_794_412_742)
+        );
+        assert_eq!(
+            parse_lstart("Sun Mar  1 09:05:00 2026"),
+            Some(1_772_355_900)
+        );
         assert_eq!(parse_lstart("134388807592906634"), None);
     }
 
     #[test]
     fn markers_of_dead_processes_are_dropped() {
-        let dir = std::env::temp_dir().join("claunch-tests").join(format!("live-{}", std::process::id()));
+        let dir = std::env::temp_dir()
+            .join("claunch-tests")
+            .join(format!("live-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let me = std::process::id();
@@ -465,10 +568,23 @@ mod tests {
             started_ms,
             ..Default::default()
         };
-        let write = |name: &str, m: &Marker| std::fs::write(dir.join(name), serde_json::to_vec(m).unwrap()).unwrap();
+        let write = |name: &str, m: &Marker| {
+            std::fs::write(dir.join(name), serde_json::to_vec(m).unwrap()).unwrap()
+        };
         write("vivo.json", &marker(me, process_started(me), 20));
         // Mismo pid con otra hora de creación: un pid reciclado.
-        write("reciclado.json", &marker(me, Some(if cfg!(windows) { "1".into() } else { "Thu Jan  1 00:00:00 2015".to_string() }), 10));
+        write(
+            "reciclado.json",
+            &marker(
+                me,
+                Some(if cfg!(windows) {
+                    "1".into()
+                } else {
+                    "Thu Jan  1 00:00:00 2015".to_string()
+                }),
+                10,
+            ),
+        );
         write("muerto.json", &marker(u32::MAX - 1, None, 5));
         std::fs::write(dir.join("roto.json"), "{").unwrap();
         std::fs::write(dir.join("9.tmp-123"), "{").unwrap();
@@ -482,24 +598,44 @@ mod tests {
         }
         // Un aviso ilegible reciente se respeta (puede ser de otra versión), igual
         // que el temporal de una escritura en curso; otros archivos, siempre.
-        assert!(dir.join("roto.json").exists() && dir.join("9.tmp-123").exists() && dir.join("otro.txt").exists());
+        assert!(
+            dir.join("roto.json").exists()
+                && dir.join("9.tmp-123").exists()
+                && dir.join("otro.txt").exists()
+        );
         // Pasado un rato, el ilegible y el temporal abandonado se borran.
         for name in ["roto.json", "9.tmp-123"] {
-            let f = std::fs::File::options().write(true).open(dir.join(name)).unwrap();
-            f.set_modified(std::time::SystemTime::now() - UNREADABLE_AFTER * 2).unwrap();
+            let f = std::fs::File::options()
+                .write(true)
+                .open(dir.join(name))
+                .unwrap();
+            f.set_modified(std::time::SystemTime::now() - UNREADABLE_AFTER * 2)
+                .unwrap();
         }
         scan_markers(&dir);
-        assert!(!dir.join("roto.json").exists() && !dir.join("9.tmp-123").exists() && dir.join("otro.txt").exists());
+        assert!(
+            !dir.join("roto.json").exists()
+                && !dir.join("9.tmp-123").exists()
+                && dir.join("otro.txt").exists()
+        );
         assert!(scan_markers(&dir.join("no-existe")).is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn save_updates_a_marker_but_never_recreates_it() {
-        let dir = std::env::temp_dir().join("claunch-tests").join(format!("live-save-{}", std::process::id()));
+        let dir = std::env::temp_dir()
+            .join("claunch-tests")
+            .join(format!("live-save-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let mut m = Marker { harness: Harness::Opencode, pid: 77, cwd: "/r/app".into(), started_ms: 5, ..Default::default() };
+        let mut m = Marker {
+            harness: Harness::Opencode,
+            pid: 77,
+            cwd: "/r/app".into(),
+            started_ms: 5,
+            ..Default::default()
+        };
         let path = dir.join("77.json");
         // El proceso ya salió (no hay aviso): no se recrea.
         save(&dir, &m);
@@ -533,7 +669,9 @@ mod tests {
 
     #[test]
     fn publish_writes_next_to_the_given_dir() {
-        let dir = std::env::temp_dir().join("claunch-tests").join(format!("publish-{}", std::process::id()));
+        let dir = std::env::temp_dir()
+            .join("claunch-tests")
+            .join(format!("publish-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let cwd = std::env::temp_dir();
         let spec = crate::launch::RunSpec {
@@ -543,6 +681,7 @@ mod tests {
             program: "pi".into(),
             args: Vec::new(),
             title: "App".into(),
+            set_name: None,
             label: "app".into(),
             session_id: Some("abc".into()),
         };
@@ -550,7 +689,10 @@ mod tests {
         let path = publish(&dir, &spec, me, 1_234).expect("aviso escrito");
         assert_eq!(path, dir.join(format!("{me}.json")));
         let m: Marker = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-        assert_eq!((m.harness, m.pid, m.session_id.as_deref(), m.started_ms), (Harness::Pi, me, Some("abc"), 1_234));
+        assert_eq!(
+            (m.harness, m.pid, m.session_id.as_deref(), m.started_ms),
+            (Harness::Pi, me, Some("abc"), 1_234)
+        );
         assert!(m.in_cwd(&cwd.to_string_lossy()));
         if cfg!(any(windows, target_os = "linux")) {
             assert_eq!(scan_markers(&dir).len(), 1);
@@ -561,9 +703,21 @@ mod tests {
     #[test]
     fn marker_json_shape() {
         let m: Marker = serde_json::from_str(r#"{"harness":"pi","pid":7,"cwd":"/r"}"#).unwrap();
-        assert_eq!((m.harness, m.pid, m.session_id.as_deref(), m.proc_start.as_deref(), m.started_ms), (Harness::Pi, 7, None, None, 0));
+        assert_eq!(
+            (
+                m.harness,
+                m.pid,
+                m.session_id.as_deref(),
+                m.proc_start.as_deref(),
+                m.started_ms
+            ),
+            (Harness::Pi, 7, None, None, 0)
+        );
         let text = serde_json::to_string(&m).unwrap();
-        assert!(text.contains("\"sessionId\":null") && text.contains("\"startedAt\":0"), "{text}");
+        assert!(
+            text.contains("\"sessionId\":null") && text.contains("\"startedAt\":0"),
+            "{text}"
+        );
     }
 
     #[cfg(target_os = "linux")]
@@ -573,13 +727,25 @@ mod tests {
         assert!(process_alive(me, None));
         // El de los avisos de claunch: arranque del sistema y ticks, sin reloj.
         let own = process_started(me).expect("identidad del propio proceso");
-        assert!(own.starts_with(TICKS) && process_alive(me, Some(&own)), "{own}");
+        assert!(
+            own.starts_with(TICKS) && process_alive(me, Some(&own)),
+            "{own}"
+        );
         let (head, ticks) = own.rsplit_once(':').unwrap();
         let other = ticks.parse::<u64>().unwrap() + 1;
-        assert!(!process_alive(me, Some(&format!("{head}:{other}"))), "otros ticks: pid reciclado");
-        assert!(process_alive(me, Some(&format!("{TICKS}:{ticks}"))), "sin id de arranque bastan los ticks");
+        assert!(
+            !process_alive(me, Some(&format!("{head}:{other}"))),
+            "otros ticks: pid reciclado"
+        );
+        assert!(
+            process_alive(me, Some(&format!("{TICKS}:{ticks}"))),
+            "sin id de arranque bastan los ticks"
+        );
         if boot_id().is_some() {
-            assert!(!process_alive(me, Some(&format!("{TICKS}otro-arranque:{ticks}"))), "otro arranque del sistema");
+            assert!(
+                !process_alive(me, Some(&format!("{TICKS}otro-arranque:{ticks}"))),
+                "otro arranque del sistema"
+            );
         }
         // Lo mismo que escribe Claude Code: `ps -o lstart= -p <pid>` en UTC.
         if let Ok(out) = std::process::Command::new("ps")
