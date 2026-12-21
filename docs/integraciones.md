@@ -1,12 +1,13 @@
 # Integraciones opt-in
 
 claunch no toca la configuración de los agentes al arrancar, al abrir sets ni al
-ejecutar `claunch setup`. Todo lo que instala un MCP, una skill, hooks o requiere
+Ejecutar `claunch setup`. Todo lo que instala un MCP, una skill, hooks o requiere
 credenciales vive en el modal **Integraciones** (tecla `I` en Inicio) y en
 comandos explícitos `claunch integrations ...`. Las acciones que modifican
 archivos de agentes se muestran primero en una pantalla de aviso y se pueden
-revertir. El mismo modal descubre y consulta los opt-in de idioma/traducción y
-de continuidad, que guardan sus preferencias en `config.toml`.
+revertir. El mismo modal descubre y consulta los opt-in de idioma/traducción, de
+continuidad y de seguridad (aprobación automática en segundo plano y aviso PTY a
+sesiones inactivas), que guardan sus preferencias en `config.toml`.
 
 ## Modal Integraciones (`I`)
 
@@ -45,13 +46,92 @@ aparecen las que tienen sentido con el estado actual.
   entrega la TUI solo avisa al cruzar umbrales; la transferencia automática de
   tareas se integrará con Agent Intercom más adelante. Ver
   [continuidad](continuidad.md).
+- **Aprobación automática de subagentes en segundo plano** (`[ ]` / `[x]`):
+  alterna `[opt_in] background_auto_approval` en `config.toml` y guarda con
+  `save_config`. Apagada por defecto. Solo habilita el modo de aprobación
+  automática del propio arnés para lanzadores en segundo plano que consulten
+  `Harness::background_permission_if` (por ejemplo Agent Intercom); claunch no
+  abre subagentes de mensajería ni cambia los permisos de sesiones ya abiertas.
+  Modos: Claude `--permission-mode auto`, Codex `--approve-for-me`, OpenCode
+  `--auto`, Antigravity `--mode auto`; Pi no tiene avisos de permisos. Nunca se
+  usa un modo sin sandbox.
+- **Aviso en el prompt a agentes inactivos (wake)** (`[ ]` / `[x]`): alterna
+  `[opt_in] wake_inactive` y guarda con `save_config`. Apagado por defecto y
+  solo actúa en Unix con PTY. Habilita el puente local que escribe un aviso fijo
+  y saneado en el prompt de una sesión en reposo (socket privado 0600 por
+  sesión, Enter diferido y tiempos de silencio); `CLAUNCH_NO_WAKE=1` lo
+  desactiva aunque el opt-in esté activo. claunch no embebe un origen de
+  mensajes: Agent Intercom entrega sus propios avisos con sus hooks, canal y
+  vigilante. Este interruptor solo deja disponible el transporte de aviso PTY
+  para una fuente local que lo use; no inventa avisos ni lee buzones.
 - **Actualizar estado** (`r`).
 
-Los demás opt-in que se añadan a claunch (aprobación automática de subagentes,
-aviso a agentes inactivos, etc.) aparecerán en este mismo modal y vendrán
-desactivados por defecto. Las acciones que escriben se bloquean en modo demo o
-solo lectura; las fichas de estado de idioma y continuidad siguen siendo
-consultables.
+Los interruptores opt-in se muestran con `[ ]` (apagado) o `[x]` (activado) y
+se alternan con `⏎` o espacio. Todos vienen desactivados por defecto. Las
+acciones que escriben se bloquean en modo demo o solo lectura; las fichas de
+estado de idioma, continuidad y los propios interruptores siguen siendo
+consultables sin guardar.
+
+## Opt-in de seguridad en `config.toml`
+
+```toml
+[opt_in]
+background_auto_approval = false  # aprobación automática solo para lanzadores en segundo plano
+wake_inactive = false             # aviso PTY local a sesiones inactivas (solo Unix)
+```
+
+Si ambos están en `false`, la tabla `[opt_in]` no se escribe. Activar
+`background_auto_approval` no toca sesiones ya abiertas ni cambia los
+predeterminados de `[harness.<id>]`: solo los lanzadores en segundo plano que
+usen `Harness::background_permission_if(&cfg)` obtienen el modo automático del
+arnés. Activar `wake_inactive` sin el opt-in no activa nada; con él, cada sesión
+lanzada en Unix escucha en `<datos>/wake/<token-de-sesión>.sock` (0600) y, si
+está en reposo, acepta un texto fijo saneado para escribirlo en su prompt. El
+hook periódico del supervisor (cada 2 s) queda disponible para una fuente local;
+Agent Intercom despierta sus sesiones por su propio canal/hooks/vigilante.
+
+## Sets y Agent Intercom (hub local)
+
+Al abrir un set (desde la TUI o con `claunch open <set>`), si el hub activo es
+el **local** de Agent Intercom (en marcha y configurado en `127.0.0.1`), el
+repositorio está clonado, Node ≥ 24 está presente y hay clientes instalados,
+claunch provisiona el set antes de lanzar sus entradas:
+
+1. Asegura el agente local `claunch-local` y su clave con el flujo existente
+   (`ensure_local_key`, guardada en `agent.key` 0600).
+2. Si había un set creado antes por claunch para el mismo nombre de set, lo
+   cierra con `set:close <id>` (sus tokens dejan de valer).
+3. Crea un set nuevo único `claunch:<nombre-del-set>:<timestamp>` (máximo 100
+   caracteres, sin controles) con el CLI del hub local (`set:create`).
+4. Añade una entrada por miembro con `member:add`: nombre único y determinista
+   a partir del título (o carpeta del repo) + harness + índice, rol `lead` si la
+   entrada tiene `lead = true` (si no `member`), harness y ruta del repo. El
+   token `aim_…` se lee de la salida del CLI (se muestra una sola vez).
+5. Guarda el mapa privado `provisioned_sets.json` (0600) en
+   `data/integrations/agent-intercom/` con nombre del set de claunch → id y
+   nombre del set del hub y fecha. Los tokens **no** se guardan en ese archivo
+   ni se imprimen o registran en logs.
+6. Adjunta a cada `LaunchItem`/`RunSpec` el token de su entrada. La especificación
+   privada del lanzamiento (0600) lo contiene solo para pasarlo al arnés como
+   variable de entorno `CLAUNCH_INTERCOM_SET_TOKEN`; nunca va en `argv`, en el
+   banner ni en el log. Los scripts de Agent Intercom leen esa variable y
+   reenvían la cabecera `X-Intercom-Set-Token`. El token queda acotado al set y
+   al miembro correspondiente.
+
+Si la creación de un miembro o el guardado del mapa fallan, claunch cierra el
+set recién creado y devuelve el error; en la apertura del set se muestra un
+aviso (`ToastKind::Warn`) y el set se abre igualmente sin tokens, sin bloquear
+el lanzamiento. Si no hay hub local activo (por ejemplo, solo hay un hub
+remoto), no hay clientes instalados o falta Node/repo, la provisión devuelve
+todos los tokens vacíos en silencio. En modo demo o solo lectura no se provisiona
+ni se escribe nada.
+
+**Limitación del hub remoto**: claunch no tiene una superficie HTTP de
+administración para crear sets/miembros en un hub remoto; en ese caso el
+operador debe provisionar los sets y tokens manualmente y no se inyectan tokens
+de set desde claunch. Los tokens son de un solo uso: volver a abrir el set lo
+provisiona de nuevo y los tokens anteriores quedan invalidados al cerrar el set
+anterior.
 
 ## Qué modifica el instalador de Agent Intercom
 
@@ -111,3 +191,10 @@ La clave también se puede pasar por `AGENT_INTERCOM_KEY` (o la invitación por
   de un agente después de instalar, revertir restaura la versión anterior a la
   instalación y perderás esa edición posterior (la instantánea está en
   `data/integrations/agent-intercom/snapshots/<fecha>/`).
+- La provisión de sets solo funciona con el hub local activo y con clientes
+  instalados; un hub remoto no expone administración por HTTP a claunch y sus
+  sets/tokens deben crearse a mano. El aviso wake solo existe en Unix y el
+  transporte PTY no envía avisos por sí solo.
+- Los tokens `aim_…` se muestran una sola vez en la salida del CLI del hub y no
+  se guardan ni aparecen en logs o en la interfaz; para renovarlos hay que
+  volver a abrir el set.

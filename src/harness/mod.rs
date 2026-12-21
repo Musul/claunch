@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::config::LaunchOptions;
+use crate::config::{Config, LaunchOptions};
 use crate::data::SessionMeta;
 use crate::launch::Mode;
 use crate::paths;
@@ -104,6 +104,38 @@ impl Harness {
 
     pub fn id(self) -> &'static str {
         self.info().id
+    }
+
+    /// Permisos de una sesión auxiliar (subagente) abierta en segundo plano:
+    /// nadie puede responder avisos en esa ventana, así que usa la aprobación
+    /// automática del propio arnés, sin quitar su sandbox ni saltarse sus
+    /// políticas. `None`: el arnés no pregunta o no la ofrece.
+    ///
+    /// No se aplica por sí sola: los lanzadores en segundo plano (por ejemplo
+    /// Agent Intercom) deben usar [`Harness::background_permission_if`] con la
+    /// configuración actual para respetar el opt-in `[opt_in]`.
+    #[allow(dead_code)]
+    pub fn background_permission(self) -> Option<&'static str> {
+        match self {
+            Harness::Claude => Some("auto"),
+            Harness::Codex => Some("approve-for-me"),
+            Harness::Opencode => Some("auto"),
+            Harness::Antigravity => Some("auto"),
+            // Pi no tiene avisos de permisos: nunca espera una respuesta.
+            Harness::Pi => None,
+        }
+    }
+
+    /// Como [`Harness::background_permission`], pero solo devuelve un modo
+    /// cuando `[opt_in] background_auto_approval = true` en la configuración.
+    /// Apagado por defecto: sin opt-in explícito, un lanzador en segundo plano
+    /// no debe cambiar los permisos del arnés.
+    #[allow(dead_code)]
+    pub fn background_permission_if(self, cfg: &Config) -> Option<&'static str> {
+        cfg.opt_in
+            .background_auto_approval
+            .then(|| self.background_permission())
+            .flatten()
     }
 
     pub fn label(self) -> &'static str {
@@ -273,6 +305,54 @@ impl Harness {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn background_permissions_are_valid_options_of_each_harness() {
+        for h in Harness::ALL {
+            if let Some(p) = h.background_permission() {
+                assert!(
+                    h.info().permissions.iter().any(|o| o.value == p),
+                    "{}: «{p}» no es un permiso conocido",
+                    h.id()
+                );
+                // Nunca el modo sin sandbox ni sin preguntas: la aprobación
+                // automática del arnés conserva sus políticas.
+                assert!(!matches!(p, "bypass" | "bypassPermissions"));
+            }
+        }
+        let (args, _) = Harness::Codex.args(
+            &crate::launch::Mode::New,
+            &crate::config::LaunchOptions {
+                permission_mode: Harness::Codex.background_permission().map(String::from),
+                ..Default::default()
+            },
+            None,
+        );
+        assert!(args.contains(&"--approve-for-me".to_string()), "{args:?}");
+    }
+
+    #[test]
+    fn background_permission_is_gated_by_opt_in_config() {
+        let mut cfg = Config::default();
+        assert!(!cfg.opt_in.background_auto_approval);
+        for h in Harness::ALL {
+            assert_eq!(h.background_permission_if(&cfg), None, "{}", h.id());
+        }
+        cfg.opt_in.background_auto_approval = true;
+        for h in Harness::ALL {
+            assert_eq!(
+                h.background_permission_if(&cfg),
+                h.background_permission(),
+                "{}",
+                h.id()
+            );
+        }
+        assert_eq!(
+            Harness::Codex.background_permission_if(&cfg),
+            Some("approve-for-me")
+        );
+        assert_eq!(Harness::Pi.background_permission_if(&cfg), None);
+    }
 
     #[test]
     fn ids_are_unique_and_parse_back() {

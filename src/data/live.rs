@@ -839,6 +839,7 @@ mod tests {
             set_name: None,
             label: "app".into(),
             session_id: Some("abc".into()),
+            intercom_set_token: None,
         };
         let me = std::process::id();
         let path = publish(&dir, &spec, me, 1_234, None).expect("aviso escrito");

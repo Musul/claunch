@@ -351,6 +351,7 @@ impl App {
             mode: Mode::New,
             opts,
             first_prompt: Some(ex.first),
+            intercom_set_token: None,
         };
         let (placement, mut here) = self.single_placement();
         // Sin tmux ni escritorio gráfico (p. ej. por SSH fuera de tmux) no hay

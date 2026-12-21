@@ -54,6 +54,9 @@ pub struct LaunchItem {
     /// Lleva un primer prompt (traspaso): el programa no puede ser un shim
     /// `.cmd`, que no admite saltos de línea (ver `paths::resolve_npm_shim`).
     pub first_prompt: bool,
+    /// Token one-time de miembro del set de Agent Intercom. Solo se pasa al
+    /// entorno del arnés (`CLAUNCH_INTERCOM_SET_TOKEN`), nunca a argv ni al log.
+    pub intercom_set_token: Option<String>,
 }
 
 /// Cómo se reparten los elementos (pestañas de Windows Terminal o ventanas de tmux).
@@ -78,6 +81,10 @@ pub struct RunSpec {
     pub set_name: Option<String>,
     pub label: String,
     pub session_id: Option<String>,
+    /// Token one-time de miembro del set de Agent Intercom; va en el JSON
+    /// privado del lanzamiento (0600) y se inyecta solo como variable de entorno.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub intercom_set_token: Option<String>,
 }
 
 /// Dónde se abren las pestañas y ventanas nuevas.
@@ -234,6 +241,7 @@ impl Env {
             set_name: item.set_name.clone(),
             label: item.label.clone(),
             session_id: item.session_id.clone(),
+            intercom_set_token: item.intercom_set_token.clone(),
         })
     }
 
@@ -672,7 +680,8 @@ fn run_spec(spec: &RunSpec, set_title: bool, markers: &Path) -> anyhow::Result<i
     // puede tardar unos segundos: Ctrl+C aún corta). El aviso se repite al
     // salir, por si el harness limpia la pantalla.
     let mut args = spec.args.clone();
-    let instruction = crate::config::Config::load().0.language.instruction();
+    let cfg = crate::config::Config::load().0;
+    let instruction = cfg.language.instruction();
     apply_language_instruction(&mut args, spec.harness, instruction.as_deref())?;
     let note = spec
         .harness
@@ -694,6 +703,11 @@ fn run_spec(spec: &RunSpec, set_title: bool, markers: &Path) -> anyhow::Result<i
     {
         command.env("CLAUNCH_DATA_DIR", data_dir);
     }
+    // Token de miembro del set de Agent Intercom: solo entorno del arnés, nunca
+    // en argv, banner ni log. Si no hay token, la variable no se toca.
+    if let Some(token) = spec.intercom_set_token.as_deref() {
+        command.env("CLAUNCH_INTERCOM_SET_TOKEN", token);
+    }
     #[cfg(unix)]
     let (mut child, mut pty) = crate::runtime::pty::spawn(&mut command, &spec.token)
         .with_context(|| format!("no se pudo ejecutar {}", spec.program.display()))?;
@@ -701,6 +715,12 @@ fn run_spec(spec: &RunSpec, set_title: bool, markers: &Path) -> anyhow::Result<i
     let mut child = command
         .spawn()
         .with_context(|| format!("no se pudo ejecutar {}", spec.program.display()))?;
+    #[cfg(unix)]
+    if crate::runtime::wake::enabled(&cfg)
+        && let Some(session) = pty.as_mut()
+    {
+        session.enable_wake(&spec.token);
+    }
     #[cfg(unix)]
     let output_log_id = pty.as_ref().map(crate::runtime::pty::Session::log_id);
     #[cfg(not(unix))]
@@ -831,6 +851,7 @@ mod tests {
             fixed_title: false,
             session_id: None,
             first_prompt: false,
+            intercom_set_token: None,
         }
     }
 
@@ -985,6 +1006,31 @@ mod tests {
         let mut it = item("x");
         it.cwd = PathBuf::from(r"C:\r\App");
         assert_eq!(e.spec_for(&it).unwrap().cwd, PathBuf::from(r"c:\r\App"));
+    }
+
+    #[test]
+    fn intercom_token_is_kept_out_of_args_and_old_specs_default_to_none() {
+        let e = env(&[(Harness::Claude, &["claude"])]);
+        let mut it = item("x");
+        it.intercom_set_token = Some("aim_demo_token_1234567890abcdef".into());
+        let spec = e.spec_for(&it).unwrap();
+        assert_eq!(
+            spec.intercom_set_token.as_deref(),
+            Some("aim_demo_token_1234567890abcdef")
+        );
+        assert!(
+            !spec.args.iter().any(|a| a.contains("aim_")),
+            "{:?}",
+            spec.args
+        );
+        let back: RunSpec = serde_json::from_str(&serde_json::to_string(&spec).unwrap()).unwrap();
+        assert_eq!(back.intercom_set_token, spec.intercom_set_token);
+        // Un spec sin token (o de una versión anterior) no lo inventa.
+        let old = r#"{"token":"t","cwd":"/r","program":"claude","args":[],"title":"a","label":"b","session_id":null}"#;
+        let old: RunSpec = serde_json::from_str(old).unwrap();
+        assert_eq!(old.intercom_set_token, None);
+        let serialized = serde_json::to_string(&old).unwrap();
+        assert!(!serialized.contains("intercom_set_token"), "{serialized}");
     }
 
     #[test]

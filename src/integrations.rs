@@ -11,7 +11,7 @@
 //! de tocar archivos guarda una instantánea para poder revertir exactamente esos
 //! cambios.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::Read;
 #[cfg(unix)]
@@ -24,6 +24,7 @@ use anyhow::{Context, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::config::{SessionSet, SetEntry};
 use crate::harness::Harness;
 
 pub const AGENT_INTERCOM_REPO_URL: &str = "https://github.com/Musul/agent-intercom-hub.git";
@@ -93,6 +94,47 @@ fn db_path() -> PathBuf {
 
 fn log_path() -> PathBuf {
     base_dir().join("hub.log")
+}
+
+fn provisioned_sets_path() -> PathBuf {
+    base_dir().join("provisioned_sets.json")
+}
+
+/// Mapa privado (0600) de sets que claunch creó en el hub local: nombre del
+/// set de claunch → id/nombre del set del hub. Los tokens de miembro son de un
+/// solo uso y no se guardan aquí.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+struct ProvisionedSets {
+    #[serde(default)]
+    sets: BTreeMap<String, ProvisionedSet>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct ProvisionedSet {
+    set_id: String,
+    #[serde(default)]
+    set_name: String,
+    #[serde(default)]
+    created_ms: i64,
+}
+
+fn load_provisioned_sets() -> ProvisionedSets {
+    let path = provisioned_sets_path();
+    let Ok(text) = fs::read_to_string(&path) else {
+        return ProvisionedSets::default();
+    };
+    serde_json::from_str(&text).unwrap_or_else(|e| {
+        crate::warn_log!(
+            "integraciones: sets provisionados ilegibles en {}: {e}",
+            path.display()
+        );
+        ProvisionedSets::default()
+    })
+}
+
+fn save_provisioned_sets(sets: &ProvisionedSets) -> anyhow::Result<()> {
+    let bytes = serde_json::to_vec_pretty(sets)?;
+    write_private(&provisioned_sets_path(), &bytes)
 }
 
 fn load_state() -> State {
@@ -418,7 +460,7 @@ fn free_port() -> anyhow::Result<u16> {
     bail!("no encontré un puerto libre entre 8787 y 8819")
 }
 
-fn run_node_cli(repo: &Path, args: &[&str]) -> anyhow::Result<std::process::Output> {
+fn run_node_cli_owned(repo: &Path, args: &[String]) -> anyhow::Result<std::process::Output> {
     let mut cmd = Command::new("node");
     cmd.arg("--disable-warning=ExperimentalWarning")
         .arg("src/cli.ts")
@@ -429,6 +471,11 @@ fn run_node_cli(repo: &Path, args: &[&str]) -> anyhow::Result<std::process::Outp
         .stdin(Stdio::null());
     cmd.output()
         .context("no se pudo ejecutar el CLI de Agent Intercom")
+}
+
+fn run_node_cli(repo: &Path, args: &[&str]) -> anyhow::Result<std::process::Output> {
+    let args: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
+    run_node_cli_owned(repo, &args)
 }
 
 fn extract_key(text: &str) -> Option<String> {
@@ -478,6 +525,289 @@ fn ensure_local_key(repo: &Path, url: &str) -> anyhow::Result<String> {
     })?;
     save_key(&key)?;
     Ok(key)
+}
+
+// ------------------------------------------------------ sets en hub local
+
+/// Limpia un nombre para el hub: sin controles y con espacios colapsados.
+fn clean_label(raw: &str) -> String {
+    raw.chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Recorta por unidades UTF-16 (el límite de Agent Intercom es `String.length`
+/// de JavaScript) para que nunca supere `max` ni en caracteres ni en bytes de
+/// nombre visible.
+fn truncate_chars(s: &str, max: usize) -> String {
+    let mut out = String::new();
+    let mut units = 0usize;
+    for c in s.chars() {
+        let width = c.len_utf16();
+        if units + width > max {
+            break;
+        }
+        out.push(c);
+        units += width;
+    }
+    out
+}
+
+fn repo_basename(repo: &str) -> String {
+    repo.trim_end_matches(['/', '\\'])
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or("")
+        .to_string()
+}
+
+/// Nombre único para el set del hub: `claunch:<nombre>:<timestamp>`, sin
+/// controles y con un máximo de 100 caracteres (límite de Agent Intercom).
+pub fn provisioned_set_name(set_name: &str, timestamp_ms: i64) -> String {
+    let prefix = "claunch:";
+    let suffix = format!(":{timestamp_ms}");
+    let clean = clean_label(set_name);
+    let budget = 100usize.saturating_sub(prefix.len() + suffix.len());
+    let mut base = truncate_chars(&clean, budget).trim().to_string();
+    if base.is_empty() {
+        base = truncate_chars("set", budget.max(1));
+    }
+    format!("{prefix}{base}{suffix}")
+}
+
+/// Extrae el id `set_…` de la salida de `set:create`:
+/// `Set creado: set_xxx (nombre).`
+pub fn parse_set_created(stdout: &str) -> Option<String> {
+    for line in stdout.lines() {
+        let line = line.trim();
+        let Some(rest) = line.strip_prefix("Set creado:") else {
+            continue;
+        };
+        let id: String = rest
+            .trim_start()
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+            .collect();
+        if id.starts_with("set_") && id.len() > 4 {
+            return Some(id);
+        }
+    }
+    None
+}
+
+/// Extrae el token one-time `aim_…` de la salida de `member:add`. El token va
+/// en su propia línea tras el mensaje de confirmación; nunca se registra.
+pub fn parse_member_token(stdout: &str) -> Option<String> {
+    for line in stdout.lines() {
+        let line = line.trim();
+        if !line.starts_with("aim_") {
+            continue;
+        }
+        let token: String = line
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+            .collect();
+        if (24..=204).contains(&token.len())
+            && token[4..]
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+        {
+            return Some(token);
+        }
+    }
+    None
+}
+
+fn unique_member_name(stem: &str, used: &mut HashSet<String>) -> String {
+    let mut candidate = truncate_chars(stem, 100);
+    if candidate.trim().is_empty() {
+        candidate = "miembro".into();
+    }
+    if used.insert(candidate.clone()) {
+        return candidate;
+    }
+    for n in 2..=9_999usize {
+        let suffix = format!("-{n}");
+        let keep = 100usize.saturating_sub(suffix.len());
+        let mut base = truncate_chars(stem, keep).trim_end().to_string();
+        if base.is_empty() {
+            base = "miembro".into();
+        }
+        let next = format!("{base}{suffix}");
+        if used.insert(next.clone()) {
+            return next;
+        }
+    }
+    // Inalcanzable en la práctica; mantiene el contrato de unicidad.
+    let suffix = format!("-{}", used.len());
+    let keep = 100usize.saturating_sub(suffix.len());
+    let base = truncate_chars(stem, keep).trim_end().to_string();
+    let fallback = format!(
+        "{}{suffix}",
+        if base.is_empty() { "miembro" } else { &base }
+    );
+    used.insert(fallback.clone());
+    fallback
+}
+
+/// Nombre de miembro único y determinista para una entrada del set:
+/// título (o carpeta del repo) + harness + índice, sin controles y ≤ 100.
+pub fn member_name(entry: &SetEntry, index: usize, used: &mut HashSet<String>) -> String {
+    let raw_title = entry
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| repo_basename(&entry.repo));
+    let clean = clean_label(&raw_title);
+    let tail = format!(" · {} · {}", entry.harness.id(), index + 1);
+    let budget = 100usize.saturating_sub(tail.len());
+    let base = truncate_chars(&clean, budget).trim().to_string();
+    let base = if base.is_empty() {
+        "miembro".to_string()
+    } else {
+        base
+    };
+    unique_member_name(&format!("{base}{tail}"), used)
+}
+
+fn cli_error_detail(out: &std::process::Output) -> String {
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let stderr = stderr.trim();
+    if stderr.is_empty() {
+        "sin detalle".into()
+    } else {
+        crate::util::truncate(stderr, 300)
+    }
+}
+
+fn active_local_hub(status: &AgentIntercomStatus) -> Option<String> {
+    let port = status.local_port?;
+    let expected = format!("http://127.0.0.1:{port}");
+    (status.local_running
+        && status.configured
+        && status.hub_url.as_deref() == Some(expected.as_str()))
+    .then_some(expected)
+}
+
+fn close_hub_set(repo: &Path, set_ref: &str) -> anyhow::Result<()> {
+    let args = vec!["set:close".to_string(), set_ref.to_string()];
+    let out = run_node_cli_owned(repo, &args)?;
+    if !out.status.success() {
+        bail!(
+            "no se pudo cerrar el set de Agent Intercom: {}",
+            cli_error_detail(&out)
+        );
+    }
+    Ok(())
+}
+
+/// Crea en el hub local de Agent Intercom un set para `set` y un miembro por
+/// entrada, devolviendo sus tokens one-time en el mismo orden que
+/// `set.entries` (o `None` para las entradas sin token).
+///
+/// Solo actúa si el hub activo es el local (en marcha, configurado, con
+/// repositorio listo, Node ≥ 24 y clientes instalados). En un hub remoto no
+/// hay superficie HTTP de administración: devuelve `None` y el operador debe
+/// provisionar los sets/tokens. El llamador debe omitirla en modo demo o solo
+/// lectura. Un fallo cierra el set recién creado y devuelve el error; los
+/// tokens nunca se registran ni se guardan en disco.
+pub fn provision_agent_intercom_set(set: &SessionSet) -> anyhow::Result<Vec<Option<String>>> {
+    let none = vec![None; set.entries.len()];
+    if set.entries.is_empty() {
+        return Ok(none);
+    }
+    let status = agent_intercom_status();
+    let Some(local_url) = active_local_hub(&status) else {
+        return Ok(none);
+    };
+    if !status.repo_ready || !status.node_ok || status.installed_clients.is_empty() {
+        return Ok(none);
+    }
+    let repo = status.repo_path.clone();
+    ensure_local_key(&repo, &local_url)?;
+
+    let mut mapping = load_provisioned_sets();
+    if let Some(previous) = mapping.sets.remove(&set.name) {
+        if let Err(err) = close_hub_set(&repo, &previous.set_id) {
+            crate::warn_log!(
+                "integraciones: no se pudo cerrar el set anterior de Agent Intercom: {err:#}"
+            );
+        }
+    }
+
+    let created_ms = crate::util::now_ms();
+    let hub_set_name = provisioned_set_name(&set.name, created_ms);
+    let create_args = vec!["set:create".to_string(), hub_set_name.clone()];
+    let out = run_node_cli_owned(&repo, &create_args)?;
+    if !out.status.success() {
+        bail!(
+            "no se pudo crear el set en Agent Intercom: {}",
+            cli_error_detail(&out)
+        );
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let set_id =
+        parse_set_created(&stdout).context("Agent Intercom no devolvió el id del set creado")?;
+
+    let result = (|| -> anyhow::Result<Vec<Option<String>>> {
+        let mut tokens = Vec::with_capacity(set.entries.len());
+        let mut used_names = HashSet::new();
+        for (index, entry) in set.entries.iter().enumerate() {
+            let name = member_name(entry, index, &mut used_names);
+            let role = if entry.lead { "lead" } else { "member" };
+            let repo_path = crate::paths::expand(&entry.repo)
+                .to_string_lossy()
+                .into_owned();
+            let args = vec![
+                "member:add".to_string(),
+                set_id.clone(),
+                LOCAL_AGENT_ID.to_string(),
+                format!("--name={name}"),
+                format!("--role={role}"),
+                format!("--harness={}", entry.harness.id()),
+                format!("--repo={repo_path}"),
+            ];
+            let out = run_node_cli_owned(&repo, &args)?;
+            if !out.status.success() {
+                bail!(
+                    "no se pudo añadir el miembro «{name}» a Agent Intercom: {}",
+                    cli_error_detail(&out)
+                );
+            }
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let token = parse_member_token(&stdout)
+                .with_context(|| format!("respuesta sin token al añadir el miembro «{name}»"))?;
+            tokens.push(Some(token));
+        }
+        Ok(tokens)
+    })();
+
+    match result {
+        Ok(tokens) => {
+            mapping.sets.insert(
+                set.name.clone(),
+                ProvisionedSet {
+                    set_id: set_id.clone(),
+                    set_name: hub_set_name,
+                    created_ms,
+                },
+            );
+            if let Err(err) = save_provisioned_sets(&mapping) {
+                let _ = close_hub_set(&repo, &set_id);
+                return Err(err);
+            }
+            Ok(tokens)
+        }
+        Err(err) => {
+            let _ = close_hub_set(&repo, &set_id);
+            Err(err)
+        }
+    }
 }
 
 fn tail_file(path: &Path, max: usize) -> String {
@@ -1322,6 +1652,89 @@ mod tests {
         let text = "Clave creada (key_123). Guárdala ahora:\n\naik_abcdEFGH_12345\n";
         assert_eq!(extract_key(text).as_deref(), Some("aik_abcdEFGH_12345"));
         assert_eq!(extract_key("no hay clave"), None);
+    }
+
+    #[test]
+    fn set_and_member_cli_output_are_parsed() {
+        assert_eq!(
+            parse_set_created("Set creado: set_0123456789abcdef01234567 (claunch:Mi set:123).\n"),
+            Some("set_0123456789abcdef01234567".into())
+        );
+        assert_eq!(parse_set_created("otra cosa"), None);
+        assert_eq!(parse_set_created("Set creado: set_\n"), None);
+
+        let token = "aim_abcdefghijklmnopqrstuvwxyz012345";
+        let out = format!(
+            "Miembro creado (mem_123) en set set_456 (claunch:x:1) como lead. Guárdalo ahora: el token no se puede volver a ver.\n\n{token}\n\n"
+        );
+        assert_eq!(parse_member_token(&out).as_deref(), Some(token));
+        assert_eq!(parse_member_token("Miembro creado sin token\n\n"), None);
+        // Un texto con prefijo parecido pero demasiado corto no es token.
+        assert_eq!(parse_member_token("aim_corto"), None);
+    }
+
+    #[test]
+    fn provisioned_set_names_are_bounded_and_unique() {
+        let long = format!("Set {} con\ncontroles\x1b", "muy largo ".repeat(20));
+        let name = provisioned_set_name(&long, 1_700_000_000_000);
+        assert!(name.len() <= 100, "{}: {}", name.len(), name);
+        assert!(name.starts_with("claunch:"), "{name}");
+        assert!(name.ends_with(":1700000000000"), "{name}");
+        assert!(!name.chars().any(char::is_control), "{name:?}");
+        assert_ne!(
+            provisioned_set_name("Mi set", 1),
+            provisioned_set_name("Mi set", 2)
+        );
+        let empty = provisioned_set_name("\n\t", 42);
+        assert!(
+            empty.starts_with("claunch:") && empty.ends_with(":42"),
+            "{empty}"
+        );
+    }
+
+    #[test]
+    fn member_names_are_unique_deterministic_and_sanitized() {
+        let entry = |title: Option<&str>, harness: Harness| SetEntry {
+            repo: r"c:\r\app".into(),
+            cwd: None,
+            branch: None,
+            session: crate::config::SessionRef::New,
+            lead: false,
+            harness,
+            title: title.map(str::to_string),
+            tab_color: None,
+            options: Default::default(),
+        };
+        let mut used = HashSet::new();
+        let a = member_name(&entry(Some("App\n\x1b"), Harness::Codex), 0, &mut used);
+        let b = member_name(&entry(Some("App"), Harness::Claude), 1, &mut used);
+        assert!(a.contains("Codex") || a.contains("codex"), "{a}");
+        assert!(a.contains(" · 1"), "{a}");
+        assert!(b.contains(" · 2"), "{b}");
+        assert_ne!(a, b);
+        assert!(!a.chars().any(char::is_control), "{a:?}");
+        assert!(a.chars().count() <= 100 && b.chars().count() <= 100);
+        // Mismo título con distinto índice: deterministas y distintos.
+        let mut used2 = HashSet::new();
+        let first = member_name(&entry(Some("App"), Harness::Claude), 0, &mut used2);
+        let second = member_name(&entry(Some("App"), Harness::Claude), 0, &mut used2);
+        assert_ne!(first, second, "una colisión recibe sufijo determinista");
+        let mut used3 = HashSet::new();
+        let fresh = member_name(&entry(Some("App"), Harness::Claude), 0, &mut used3);
+        let mut used4 = HashSet::new();
+        assert_eq!(
+            fresh,
+            member_name(&entry(Some("App"), Harness::Claude), 0, &mut used4)
+        );
+        assert_eq!(fresh, first);
+        // Repo sin título usa la carpeta; una colisión recibe sufijo.
+        let from_repo = member_name(&entry(None, Harness::Pi), 2, &mut used);
+        assert!(from_repo.starts_with("app"), "{from_repo}");
+        let mut collisions = HashSet::new();
+        collisions.insert("dup · claude · 1".to_string());
+        let resolved = member_name(&entry(Some("dup"), Harness::Claude), 0, &mut collisions);
+        assert!(resolved.starts_with("dup · claude · 1-"), "{resolved}");
+        assert!(resolved.chars().count() <= 100);
     }
 
     #[test]

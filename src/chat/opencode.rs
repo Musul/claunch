@@ -216,6 +216,7 @@ fn start_turn(
             .to_string_lossy()
             .into_owned(),
         session_id: session_id.map(str::to_string),
+        intercom_set_token: None,
     };
     let marker = crate::data::live::publish(
         &crate::data::live::markers_dir(),

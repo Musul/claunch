@@ -612,6 +612,30 @@ impl ContinuityPolicy {
     }
 }
 
+/// Opt-in de seguridad/avisos, apagados por defecto. Se activan solo desde el
+/// modal «Integraciones opt-in» (`I`) o escribiendo esta tabla en `config.toml`.
+/// Ningún lanzamiento automático los usa si siguen en `false`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default)]
+pub struct OptInConfig {
+    /// Aprobación automática de permisos en sesiones auxiliares en segundo
+    /// plano. Los lanzadores en segundo plano (por ejemplo Agent Intercom)
+    /// deben consultar `Harness::background_permission_if` para aplicarla.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub background_auto_approval: bool,
+    /// Habilita el puente PTY local que escribe un aviso fijo en el prompt de
+    /// una sesión inactiva cuando una fuente local lo usa (solo Unix). No crea
+    /// mensajes por sí solo; Agent Intercom entrega sus propios avisos.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub wake_inactive: bool,
+}
+
+impl OptInConfig {
+    fn is_empty(&self) -> bool {
+        !self.background_auto_approval && !self.wake_inactive
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 pub struct Config {
     #[serde(default)]
@@ -626,6 +650,10 @@ pub struct Config {
     /// Preferencia común de idioma; la aplican adaptadores compatibles.
     #[serde(default, skip_serializing_if = "LanguageConfig::is_empty")]
     pub language: LanguageConfig,
+    /// Opt-in explícitos (aprobación automática en segundo plano y wake PTY).
+    /// Si ambos están apagados la tabla no se escribe.
+    #[serde(default, skip_serializing_if = "OptInConfig::is_empty")]
+    pub opt_in: OptInConfig,
     #[serde(default, rename = "set")]
     pub sets: Vec<SessionSet>,
 }
@@ -655,6 +683,10 @@ const HEADER: &str = "\
 # [language] response_locale = \"es-VE\"; enforce = true; auto_translate = false
 #   La instrucción se aplica al arrancar Claude/Pi/Codex CLI y en traspasos manuales;
 #   auto_translate usa CLAUNCH_GOOGLE_TRANSLATE_API_KEY del entorno (la clave no se guarda aquí).
+# [opt_in] background_auto_approval = false; wake_inactive = false
+#   Apagados por defecto; se activan desde el modal Integraciones (I).
+#   background_auto_approval permite a lanzadores en segundo plano usar la aprobación
+#   automática del arnés; wake_inactive habilita el aviso PTY local (solo Unix).
 
 ";
 
@@ -1004,6 +1036,39 @@ enabled = false
         let again: Config =
             toml::from_str(&format!("{HEADER}{}", toml::to_string_pretty(&c).unwrap())).unwrap();
         assert_eq!(again, c);
+    }
+
+    #[test]
+    fn opt_in_flags_default_off_and_roundtrip() {
+        let def = Config::default();
+        assert_eq!(def.opt_in, OptInConfig::default());
+        assert!(!def.opt_in.background_auto_approval && !def.opt_in.wake_inactive);
+        let fresh = toml::to_string_pretty(&def).unwrap();
+        assert!(!fresh.contains("[opt_in]"), "{fresh}");
+
+        let parsed =
+            Config::parse("[opt_in]\nbackground_auto_approval = true\nwake_inactive = true\n")
+                .unwrap();
+        assert!(parsed.opt_in.background_auto_approval && parsed.opt_in.wake_inactive);
+        let body = toml::to_string_pretty(&parsed).unwrap();
+        assert!(
+            body.contains("[opt_in]")
+                && body.contains("background_auto_approval = true")
+                && body.contains("wake_inactive = true"),
+            "{body}"
+        );
+        let again = Config::parse(&body).unwrap();
+        assert_eq!(again.opt_in, parsed.opt_in);
+
+        // Solo se escribe la clave activada; el resto sigue apagado.
+        let one = Config::parse("[opt_in]\nwake_inactive = true\n").unwrap();
+        assert!(!one.opt_in.background_auto_approval && one.opt_in.wake_inactive);
+        let one_body = toml::to_string_pretty(&one).unwrap();
+        assert!(one_body.contains("wake_inactive = true"), "{one_body}");
+        assert!(!one_body.contains("background_auto_approval"), "{one_body}");
+        let off = Config::parse("[opt_in]\nbackground_auto_approval = false\n").unwrap();
+        assert!(!off.opt_in.background_auto_approval);
+        assert!(!toml::to_string_pretty(&off).unwrap().contains("[opt_in]"));
     }
 
     #[test]

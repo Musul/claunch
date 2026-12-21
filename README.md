@@ -127,6 +127,7 @@ Detalles de cada agente (qué se lee, qué flags se usan y qué no se puede hace
 | **Idioma fijado** (`L`) | Configura locale, exigencia e instrucción de idioma; se aplica al arrancar Claude/Pi/Codex CLI, en traspasos manuales y como prompt de cada turno en el chat central. La traducción opt-in de respuestas del chat con Google se activa con una clave en el entorno, nunca guardada en `config.toml`; `v` en el chat alterna original y traducción. |
 | **Chat central** (`i`) | Codex, Claude Code y OpenCode integrados en la propia TUI: conversaciones, envío de mensajes, herramientas y comandos con salida acotada, permisos de Codex, historial al reabrir, traducción opt-in y visor de salida de terminal (`l`). Pi y Antigravity se abren en su terminal. `i` en Inicio, Recientes o un repo abre o crea el chat. |
 | **Continuidad por umbrales** (opt-in) | Políticas por arnés en `config.toml`, apagadas por defecto: la vista de límites muestra estado, ventana, umbrales y destinos, y la TUI avisa una vez por transición. En esta entrega solo avisa; la transferencia automática se integrará con Agent Intercom. |
+| **Integraciones opt-in** (`I`) | Agent Intercom local/remoto e instalación en agentes con instantánea y reversión; interruptores opt-in apagados por defecto para aprobación automática en segundo plano y aviso wake PTY; provisión de sets en el hub local con tokens `aim_…` por sesión vía `CLAUNCH_INTERCOM_SET_TOKEN` (nunca en argv/logs). |
 | **Continuar en otro agente** (`c`) | ¿Se acabó la cuota o quieres otra opinión? Exporta la conversación a un Markdown y abre una sesión nueva de otro agente (o del mismo, limpia) que arranca leyéndola. |
 | **Busca en lo que pediste** (`/`) | El filtro encuentra una sesión por cualquier prompt que le escribiste, no solo por su título, y enseña el trozo donde está. |
 | **Qué está pasando ahora** | Junto a las sesiones activas, cuántas están **trabajando** y cuántas **esperan tu respuesta**. Cada sesión muestra su estado en la lista, también las que abriste fuera de claunch (`ext`). |
@@ -459,6 +460,10 @@ cooldown_seconds = 300
 max_hops_per_task = 2
 require_approved_policy = true
 
+[opt_in]                        # opcional y opt-in: apagado por defecto (no se escribe si todo es false)
+background_auto_approval = false # aprobación automática solo para lanzadores en segundo plano
+wake_inactive = false            # aviso PTY local a sesiones inactivas (solo Unix)
+
 [[set]]
 name = "Mi proyecto"
 layout = "panes"                # tabs | panes | windows
@@ -489,7 +494,9 @@ la 0.4) siguen significando «cada agente con su color», y las que dicen
 las políticas de `[continuity.harness.<id>]` son opcionales y no se escriben si
 no se configuran; las políticas se validan al cargar y guardar y permanecen
 apagadas hasta `enabled = true` (ver [idioma](docs/idioma.md) y
-[continuidad](docs/continuidad.md)).
+[continuidad](docs/continuidad.md)). La tabla `[opt_in]` también es opcional y
+sus dos interruptores (aprobación automática en segundo plano y aviso wake PTY)
+están apagados por defecto hasta activarlos en el modal Integraciones (`I`).
 
 ## Bypass global de permisos (Claude Code)
 
@@ -622,4 +629,11 @@ Para ensayar sin publicar (p. ej. tras tocar `release.yml`): Actions → release
 
 ## Integraciones opt-in (`I`)
 
-claunch no toca la configuración de tus agentes al arrancar ni durante `claunch setup`. Pulsa `I` en Inicio para abrir el modal **Integraciones opt-in**: conectar un hub de Agent Intercom existente o correr el hub en local, instalarlo en agentes seleccionados (con aviso de qué archivos modifica) y revertir exactamente esos cambios. Agent Intercom es un proyecto aparte; el modal también aloja el resto de opciones opt-in, incluido el acceso a la configuración de idioma/traducción (`L`) y a la ficha de políticas de continuidad en `config.toml`. Detalles en [docs/integraciones.md](docs/integraciones.md).
+claunch no toca la configuración de tus agentes al arrancar ni durante `claunch setup`. Pulsa `I` en Inicio para abrir el modal **Integraciones opt-in**: conectar un hub de Agent Intercom existente o correr el hub en local, instalarlo en agentes seleccionados (con aviso de qué archivos modifica) y revertir exactamente esos cambios. Agent Intercom es un proyecto aparte; el modal también aloja el resto de opciones opt-in, incluido el acceso a la configuración de idioma/traducción (`L`) y a la ficha de políticas de continuidad en `config.toml`.
+
+Dentro del mismo modal están los dos interruptores opt-in de seguridad, ambos con `[ ]` por defecto y guardados en `[opt_in]` de `config.toml` al activarlos con `⏎` o espacio (no se escriben si siguen apagados):
+
+- **Aprobación automática de subagentes en segundo plano**: habilita el modo de aprobación automática del arnés (Claude `auto`, Codex `--approve-for-me`, OpenCode `--auto`, Antigravity `--mode auto`) solo para lanzadores en segundo plano que consulten `Harness::background_permission_if`; nunca usa modos sin sandbox ni cambia sesiones ya abiertas.
+- **Aviso en el prompt a agentes inactivos (wake)**: habilita en Unix el puente PTY local (socket privado 0600 por sesión, aviso fijo saneado y Enter diferido) para que una fuente local avise a una sesión en reposo; `CLAUNCH_NO_WAKE=1` lo desactiva. Agent Intercom entrega sus propios avisos por sus hooks/canal/vigilante; claunch no embebe mensajería.
+
+Al abrir un set (TUI o `claunch open`) con el hub local de Agent Intercom activo, el repo listo, Node ≥ 24 y clientes instalados, claunch provisiona el set con su CLI (`set:create`, `member:add`), guarda solo el mapa de sets en `provisioned_sets.json` (0600), cierra el set anterior del mismo nombre y pasa a cada sesión su token `aim_…` únicamente como variable de entorno `CLAUNCH_INTERCOM_SET_TOKEN` (nunca en `argv` ni en logs). Si la provisión falla, avisa y abre el set sin tokens. Con un hub remoto no hay administración HTTP: los sets y tokens deben crearse manualmente. Detalles, modos por arnés, alcance de tokens y límites en [docs/integraciones.md](docs/integraciones.md).

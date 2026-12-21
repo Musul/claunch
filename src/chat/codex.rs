@@ -70,6 +70,7 @@ pub(super) fn run(
             .to_string_lossy()
             .into_owned(),
         session_id: thread_id.clone(),
+        intercom_set_token: None,
     };
     let marker = crate::data::live::publish(
         &crate::data::live::markers_dir(),

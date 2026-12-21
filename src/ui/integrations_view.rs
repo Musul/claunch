@@ -10,7 +10,7 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Paragraph, Wrap};
 
-use crate::config::{Config, ContinuityConfig, LanguageConfig};
+use crate::config::{Config, ContinuityConfig, LanguageConfig, OptInConfig};
 use crate::harness::Harness;
 use crate::integrations::{self, AgentIntercomStatus};
 use crate::ui::theme::{
@@ -31,6 +31,8 @@ pub enum MenuAction {
     ForgetConnection,
     Language,
     Continuity,
+    BackgroundApproval,
+    WakeInactive,
     Refresh,
     Close,
 }
@@ -47,6 +49,10 @@ impl MenuAction {
             MenuAction::ForgetConnection => "Olvidar conexión guardada",
             MenuAction::Language => "Idioma y traducción…",
             MenuAction::Continuity => "Ver continuidad (config.toml)…",
+            MenuAction::BackgroundApproval => {
+                "Aprobación automática de subagentes en segundo plano"
+            }
+            MenuAction::WakeInactive => "Aviso en el prompt a agentes inactivos (wake)",
             MenuAction::Refresh => "Actualizar estado",
             MenuAction::Close => "Cerrar",
         }
@@ -65,9 +71,20 @@ impl MenuAction {
             MenuAction::ForgetConnection => "borra URL y clave guardadas por claunch",
             MenuAction::Language => "abre el mismo modal que L; traducción opt-in apagada",
             MenuAction::Continuity => "políticas opt-in en config.toml; apagadas por defecto",
+            MenuAction::BackgroundApproval => {
+                "opt-in apagado por defecto; solo lanzadores en segundo plano compatibles"
+            }
+            MenuAction::WakeInactive => "opt-in apagado por defecto; aviso PTY local solo en Unix",
             MenuAction::Refresh => "vuelve a leer estado y procesos",
             MenuAction::Close => "esc",
         }
+    }
+
+    pub fn is_toggle(self) -> bool {
+        matches!(
+            self,
+            MenuAction::BackgroundApproval | MenuAction::WakeInactive
+        )
     }
 }
 
@@ -100,6 +117,7 @@ pub struct IntegrationsModal {
     pub status: AgentIntercomStatus,
     pub language: LanguageConfig,
     pub continuity: ContinuityConfig,
+    pub opt_in: OptInConfig,
     pub translate_key_present: bool,
     pub note: Option<String>,
     pub error: Option<String>,
@@ -128,6 +146,7 @@ impl IntegrationsModal {
             status,
             language: cfg.language.clone(),
             continuity: cfg.continuity.clone(),
+            opt_in: cfg.opt_in.clone(),
             translate_key_present: crate::language::api_key_present(),
             note: None,
             error: None,
@@ -140,6 +159,7 @@ impl IntegrationsModal {
         self.status = integrations::agent_intercom_status();
         self.language = cfg.language.clone();
         self.continuity = cfg.continuity.clone();
+        self.opt_in = cfg.opt_in.clone();
         self.translate_key_present = crate::language::api_key_present();
         // Conserva lo que el usuario marcó si el agente sigue disponible.
         for (harness, checked) in &mut self.clients {
@@ -184,9 +204,20 @@ impl IntegrationsModal {
         }
         actions.push(MenuAction::Language);
         actions.push(MenuAction::Continuity);
+        actions.push(MenuAction::BackgroundApproval);
+        actions.push(MenuAction::WakeInactive);
         actions.push(MenuAction::Refresh);
         actions.push(MenuAction::Close);
         actions
+    }
+
+    /// Estado marcado (`[x]`/`[ ]`) de cada fila que es un interruptor opt-in.
+    pub fn toggle_checked(&self, action: MenuAction) -> Option<bool> {
+        match action {
+            MenuAction::BackgroundApproval => Some(self.opt_in.background_auto_approval),
+            MenuAction::WakeInactive => Some(self.opt_in.wake_inactive),
+            _ => None,
+        }
     }
 
     pub fn selected_action(&self) -> Option<MenuAction> {
@@ -250,7 +281,7 @@ pub fn hints(m: &IntegrationsModal) -> Vec<(&'static str, &'static str)> {
     match &m.view {
         View::Menu => vec![
             ("↑↓", "mover"),
-            ("⏎", "elegir"),
+            ("⏎/espacio", "elegir/alternar"),
             ("r", "actualizar"),
             ("esc", "cerrar"),
         ],
@@ -296,6 +327,24 @@ pub fn language_status_text(language: &LanguageConfig, key_present: bool) -> Str
         parts.push("traducir: no".into());
     }
     parts.join(" · ")
+}
+
+/// Resumen de los opt-in de seguridad; siempre deja claro que están apagados
+/// por defecto hasta que el usuario los activa.
+#[allow(dead_code)]
+pub fn opt_in_status_text(opt_in: &OptInConfig) -> String {
+    let state = |on: bool| {
+        if on {
+            "activado"
+        } else {
+            "apagado por defecto"
+        }
+    };
+    format!(
+        "aprobación auto: {} · wake: {}",
+        state(opt_in.background_auto_approval),
+        state(opt_in.wake_inactive)
+    )
 }
 
 /// Resumen de políticas de continuidad: siempre indica que viven en config.toml.
@@ -438,6 +487,42 @@ fn status_lines(m: &IntegrationsModal, width: usize) -> Vec<Line<'static>> {
             }),
         ),
     ]));
+    lines.push(Line::from(vec![
+        Span::styled("Aprobación auto ", bold(TEXT)),
+        Span::styled(
+            util::truncate(
+                if m.opt_in.background_auto_approval {
+                    "activada (opt-in)"
+                } else {
+                    "apagada por defecto"
+                },
+                width.saturating_sub(16),
+            ),
+            Style::new().fg(if m.opt_in.background_auto_approval {
+                ACCENT_SOFT
+            } else {
+                TEXT_DIM
+            }),
+        ),
+    ]));
+    lines.push(Line::from(vec![
+        Span::styled("Aviso wake      ", bold(TEXT)),
+        Span::styled(
+            util::truncate(
+                if m.opt_in.wake_inactive {
+                    "activado (opt-in, Unix)"
+                } else {
+                    "apagado por defecto"
+                },
+                width.saturating_sub(16),
+            ),
+            Style::new().fg(if m.opt_in.wake_inactive {
+                ACCENT_SOFT
+            } else {
+                TEXT_DIM
+            }),
+        ),
+    ]));
     lines
 }
 
@@ -446,7 +531,7 @@ pub fn draw_modal(f: &mut Frame, area: Rect, m: &IntegrationsModal) -> Rect {
         View::Menu => (
             " Integraciones opt-in ",
             "Nada se activa solo: todo lo opt-in se confirma aquí.",
-            27,
+            34,
         ),
         View::Url => (
             " Agent Intercom · hub existente (1/2) ",
@@ -498,15 +583,18 @@ pub fn draw_modal(f: &mut Frame, area: Rect, m: &IntegrationsModal) -> Rect {
             let actions = m.actions();
             for (i, action) in actions.iter().enumerate() {
                 let on = i == m.sel;
+                let label = match m.toggle_checked(*action) {
+                    Some(checked) => {
+                        format!("{} {}", if checked { "[x]" } else { "[ ]" }, action.label())
+                    }
+                    None => action.label().to_string(),
+                };
                 let mut spans = vec![
                     Span::styled(if on { "▶ " } else { "  " }, bold(ACCENT)),
-                    Span::styled(
-                        action.label().to_string(),
-                        if on { bold(TEXT) } else { dim() },
-                    ),
+                    Span::styled(label.clone(), if on { bold(TEXT) } else { dim() }),
                 ];
                 if on {
-                    let room = w.saturating_sub(2 + util::width(action.label()) + 3);
+                    let room = w.saturating_sub(2 + util::width(&label) + 3);
                     if room >= 8 {
                         spans.push(Span::styled(
                             format!("  {}", util::truncate(action.hint(), room)),
@@ -847,5 +935,54 @@ mod tests {
             "{lines}"
         );
         assert!(lines.contains("config.toml"), "{lines}");
+    }
+
+    #[test]
+    fn menu_exposes_opt_in_toggles_off_by_default() {
+        let cfg = Config::default();
+        let modal = IntegrationsModal::from_status(&cfg, status());
+        let actions = modal.actions();
+        assert!(
+            actions.contains(&MenuAction::BackgroundApproval),
+            "{actions:?}"
+        );
+        assert!(actions.contains(&MenuAction::WakeInactive), "{actions:?}");
+        assert_eq!(
+            modal.toggle_checked(MenuAction::BackgroundApproval),
+            Some(false)
+        );
+        assert_eq!(modal.toggle_checked(MenuAction::WakeInactive), Some(false));
+        assert_eq!(modal.toggle_checked(MenuAction::Language), None);
+        assert!(MenuAction::BackgroundApproval.is_toggle());
+        assert!(MenuAction::WakeInactive.is_toggle());
+        let text = opt_in_status_text(&cfg.opt_in);
+        assert!(
+            text.contains("aprobación auto: apagado por defecto")
+                && text.contains("wake: apagado por defecto"),
+            "{text}"
+        );
+        let mut enabled = cfg.clone();
+        enabled.opt_in.background_auto_approval = true;
+        enabled.opt_in.wake_inactive = true;
+        let modal = IntegrationsModal::from_status(&enabled, status());
+        assert_eq!(
+            modal.toggle_checked(MenuAction::BackgroundApproval),
+            Some(true)
+        );
+        assert_eq!(modal.toggle_checked(MenuAction::WakeInactive), Some(true));
+        let lines = status_lines(&modal, 70)
+            .iter()
+            .map(|line| {
+                line.spans
+                    .iter()
+                    .map(|span| span.content.as_ref())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            lines.contains("activada (opt-in)") && lines.contains("activado (opt-in, Unix)"),
+            "{lines}"
+        );
     }
 }

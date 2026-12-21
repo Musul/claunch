@@ -182,8 +182,13 @@ pub fn serve() -> anyhow::Result<()> {
     let monitor_stopping = Arc::clone(&stopping);
     let monitor = std::thread::spawn(move || {
         let mut last_log_cleanup = Instant::now();
+        let mut last_wake = Instant::now();
         while !monitor_stopping.load(Ordering::Acquire) {
             crate::data::monitor_processes_once();
+            if last_wake.elapsed() >= Duration::from_secs(2) {
+                last_wake = Instant::now();
+                super::wake::tick();
+            }
             if last_log_cleanup.elapsed() >= Duration::from_secs(24 * 60 * 60) {
                 super::pty::cleanup_expired();
                 last_log_cleanup = Instant::now();

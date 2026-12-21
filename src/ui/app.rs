@@ -454,6 +454,8 @@ pub struct Planned {
     pub opts: LaunchOptions,
     /// Primer prompt que el agente envía solo (sesión nueva nacida de un traspaso).
     pub first_prompt: Option<crate::handoff::FirstPrompt>,
+    /// Token de miembro del set de Agent Intercom, cuando se provisionó.
+    pub intercom_set_token: Option<String>,
 }
 
 pub struct LaunchRequest {
@@ -3131,6 +3133,13 @@ impl App {
                     m.error = None;
                     m.note = Some("Estado actualizado".into());
                 }
+                KeyCode::Char(' ') if !ctrl_alt => {
+                    if let Some(action) = m.selected_action()
+                        && action.is_toggle()
+                    {
+                        self.toggle_integration_opt_in(&mut m, action);
+                    }
+                }
                 KeyCode::Enter => match m.selected_action() {
                     Some(MenuAction::ConnectExisting) => {
                         m.url = TextInput::new(m.status.hub_url.as_deref().unwrap_or(""));
@@ -3193,6 +3202,12 @@ impl App {
                         m.error = None;
                         m.note = None;
                         m.view = IntegrationsView::Continuity;
+                    }
+                    Some(MenuAction::BackgroundApproval)
+                    | Some(MenuAction::WakeInactive) => {
+                        if let Some(action) = m.selected_action() {
+                            self.toggle_integration_opt_in(&mut m, action);
+                        }
                     }
                     Some(MenuAction::Refresh) => {
                         m.refresh(&self.cfg);
@@ -3343,6 +3358,54 @@ impl App {
             },
         }
         self.modal = Some(Modal::Integrations(m));
+    }
+
+    /// Alterna un opt-in del modal Integraciones y lo guarda en `config.toml`.
+    /// En demo o solo lectura no se escribe nada; si guardar falla se revierte
+    /// el cambio en memoria para no dejar la config a medias.
+    fn toggle_integration_opt_in(&mut self, m: &mut IntegrationsModal, action: MenuAction) {
+        if self.demo || self.read_only {
+            m.error = Some("modo demo/solo lectura: no se guarda nada".into());
+            return;
+        }
+        let (label, on) = match action {
+            MenuAction::BackgroundApproval => {
+                self.cfg.opt_in.background_auto_approval =
+                    !self.cfg.opt_in.background_auto_approval;
+                (
+                    "Aprobación automática en segundo plano",
+                    self.cfg.opt_in.background_auto_approval,
+                )
+            }
+            MenuAction::WakeInactive => {
+                self.cfg.opt_in.wake_inactive = !self.cfg.opt_in.wake_inactive;
+                ("Aviso wake a agentes inactivos", self.cfg.opt_in.wake_inactive)
+            }
+            _ => return,
+        };
+        if self.save_config() {
+            m.opt_in = self.cfg.opt_in.clone();
+            m.error = None;
+            m.note = Some(format!(
+                "{label}: {}",
+                if on { "activado" } else { "desactivado" }
+            ));
+        } else {
+            match action {
+                MenuAction::BackgroundApproval => {
+                    self.cfg.opt_in.background_auto_approval =
+                        !self.cfg.opt_in.background_auto_approval;
+                    m.opt_in.background_auto_approval =
+                        self.cfg.opt_in.background_auto_approval;
+                }
+                MenuAction::WakeInactive => {
+                    self.cfg.opt_in.wake_inactive = !self.cfg.opt_in.wake_inactive;
+                    m.opt_in.wake_inactive = self.cfg.opt_in.wake_inactive;
+                }
+                _ => {}
+            }
+            m.error = Some("no se pudo guardar la configuración".into());
+        }
     }
 
     fn options_key(&mut self, mut m: OptionsModal, key: KeyEvent) {
@@ -3522,6 +3585,7 @@ impl App {
                         ..opts
                     },
                     first_prompt: None,
+                    intercom_set_token: None,
                 };
                 self.request(LaunchRequest {
                     label: planned.title.clone(),
@@ -3835,6 +3899,7 @@ impl App {
             },
             opts,
             first_prompt: None,
+            intercom_set_token: None,
         }
     }
 
@@ -3891,6 +3956,7 @@ impl App {
             // Sin elegir nada: los predeterminados del agente (`[harness.<id>]`).
             opts: self.cfg.harness_defaults(harness),
             first_prompt: None,
+            intercom_set_token: None,
         };
         let (placement, here) = self.single_placement();
         self.request(LaunchRequest {
@@ -3936,9 +4002,10 @@ impl App {
             }
         }
         let mut items = Vec::new();
+        let mut entry_indices = Vec::new();
         let mut skipped = Vec::new();
         let mut recovered = Vec::new();
-        for e in &s.entries {
+        for (entry_index, e) in s.entries.iter().enumerate() {
             let dir = if let Some(branch) = &e.branch {
                 let repo_root = paths::expand(&e.repo);
                 let configured_dir = e.launch_dir();
@@ -4039,7 +4106,9 @@ impl App {
                 mode,
                 opts,
                 first_prompt: None,
+                intercom_set_token: None,
             });
+            entry_indices.push(entry_index);
         }
         if !skipped.is_empty() {
             self.toast(ToastKind::Warn, format!("Omitidas: {}", skipped.join(", ")));
@@ -4055,6 +4124,26 @@ impl App {
         }
         if items.is_empty() {
             return;
+        }
+        // Provisiona el set en el hub local de Agent Intercom, si está
+        // configurado y con clientes instalados. Un fallo avisa pero no impide
+        // abrir el set: simplemente se lanza sin tokens de miembro.
+        let mut tokens: Vec<Option<String>> = vec![None; s.entries.len()];
+        if !self.demo && !self.read_only && self.cfg_error.is_none() {
+            match crate::integrations::provision_agent_intercom_set(&s) {
+                Ok(provisioned) if provisioned.len() == s.entries.len() => tokens = provisioned,
+                Ok(_) => {}
+                Err(err) => self.toast(
+                    ToastKind::Warn,
+                    format!(
+                        "Agent Intercom: no se pudo preparar el set «{}»; se abre sin tokens ({err:#})",
+                        s.name
+                    ),
+                ),
+            }
+        }
+        for (item, entry_index) in items.iter_mut().zip(entry_indices) {
+            item.intercom_set_token = tokens.get(entry_index).cloned().flatten();
         }
         self.request(LaunchRequest {
             label: s.name.clone(),
@@ -4167,6 +4256,7 @@ impl App {
                     fixed_title: p.fixed_title,
                     session_id,
                     first_prompt: p.first_prompt.is_some(),
+                    intercom_set_token: p.intercom_set_token.clone(),
                 }
             })
             .collect();
@@ -5860,6 +5950,75 @@ mod tests {
             unreachable!()
         };
         assert_eq!(m.view, IntegrationsView::Menu);
+    }
+
+    #[test]
+    fn integrations_opt_in_toggles_are_off_and_blocked_in_read_only_or_demo() {
+        let (mut app, _a, _b) = fixture("integraciones-toggles");
+        let status = crate::integrations::AgentIntercomStatus {
+            configured: false,
+            has_hub: false,
+            hub_url: None,
+            local_running: false,
+            local_port: None,
+            repo_ready: false,
+            repo_path: PathBuf::new(),
+            node_version: None,
+            node_ok: false,
+            installed_clients: Vec::new(),
+            snapshot_available: false,
+            key_present: false,
+            available_clients: Vec::new(),
+        };
+        app.modal = Some(Modal::Integrations(IntegrationsModal::from_status(
+            &app.cfg,
+            status.clone(),
+        )));
+        let Some(Modal::Integrations(m)) = &app.modal else {
+            unreachable!()
+        };
+        let approval = m
+            .actions()
+            .iter()
+            .position(|a| *a == MenuAction::BackgroundApproval)
+            .unwrap();
+        for _ in 0..approval {
+            app.on_key(key(KeyCode::Down));
+        }
+        app.on_key(key(KeyCode::Enter));
+        let Some(Modal::Integrations(m)) = &app.modal else {
+            unreachable!()
+        };
+        assert_eq!(m.view, IntegrationsView::Menu);
+        assert_eq!(m.error.as_deref(), Some("modo demo/solo lectura: no se guarda nada"));
+        assert!(!app.cfg.opt_in.background_auto_approval);
+        assert_eq!(m.toggle_checked(MenuAction::BackgroundApproval), Some(false));
+
+        // En modo demo tampoco se guarda ni se toca la config.
+        let mut demo = crate::ui::demo::app();
+        demo.cfg.opt_in = crate::config::OptInConfig::default();
+        demo.modal = Some(Modal::Integrations(IntegrationsModal::from_status(
+            &demo.cfg,
+            status,
+        )));
+        let Some(Modal::Integrations(m)) = &demo.modal else {
+            unreachable!()
+        };
+        let wake = m
+            .actions()
+            .iter()
+            .position(|a| *a == MenuAction::WakeInactive)
+            .unwrap();
+        for _ in 0..wake {
+            demo.on_key(key(KeyCode::Down));
+        }
+        demo.on_key(key(KeyCode::Char(' ')));
+        let Some(Modal::Integrations(m)) = &demo.modal else {
+            unreachable!()
+        };
+        assert_eq!(m.error.as_deref(), Some("modo demo/solo lectura: no se guarda nada"));
+        assert!(!demo.cfg.opt_in.wake_inactive);
+        assert_eq!(m.toggle_checked(MenuAction::WakeInactive), Some(false));
     }
 
     #[test]

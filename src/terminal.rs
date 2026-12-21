@@ -565,6 +565,7 @@ mod tests {
             fixed_title: false,
             session_id: None,
             first_prompt: false,
+            intercom_set_token: None,
         }
     }
 

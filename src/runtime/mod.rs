@@ -19,6 +19,8 @@ pub(crate) mod pty {
 }
 #[cfg_attr(not(unix), allow(dead_code))]
 mod store;
+#[cfg(unix)]
+pub(crate) mod wake;
 #[cfg(not(unix))]
 #[allow(dead_code)]
 mod ipc {
