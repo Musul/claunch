@@ -592,8 +592,12 @@ mod tests {
         let s = inv[0].join(" ");
         assert!(s.starts_with("new-window -c /r/0 -n p0 '/bin/sh'"), "{s}");
         assert_eq!(s.matches("split-window").count(), 2);
-        assert!(s.contains("split-window -c /r/2 '/bin/sh' ; select-layout tiled"));
-        assert!(s.ends_with("; select-pane -t {top-left}"));
+        assert!(s.contains("split-window -h -c /r/2 '/bin/sh'"), "{s}");
+        assert!(s.contains("; select-layout tiled"), "{s}");
+        assert!(
+            s.ends_with("; select-pane -t {top-left} ; select-layout tiled"),
+            "{s}"
+        );
         // Un panel solo es una ventana normal.
         let one = tmux_invocations(
             &items[..1],

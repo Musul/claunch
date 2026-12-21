@@ -90,6 +90,7 @@ pub fn fixture_with(
     }
     let mut cfg = Config::default();
     cfg.general.animations = false;
+    cfg.general.scan_roots = vec![base.to_string_lossy().into_owned()];
     let mut app = App::new(cfg, None, None);
     app.env = Ok(test_env(installed));
     app.catalog = Arc::new(Catalog::build(&metas, &[]));

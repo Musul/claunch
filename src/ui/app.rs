@@ -3781,7 +3781,10 @@ mod tests {
         }
         app.on_key(key(KeyCode::Enter));
         let (items, placement, _) = &launched(&app)[0];
-        assert_eq!(*placement, Placement::Set(SetLayout::Tabs, SetWindow::New, PaneArrangement::Tiled, 60));
+        assert_eq!(
+            *placement,
+            Placement::Set(SetLayout::Tabs, SetWindow::New, PaneArrangement::Tiled, 0)
+        );
         assert_eq!(items[0].cwd, beta);
         assert_eq!(items[0].args, vec!["-r", "s3"]);
         assert_eq!(items[0].harness, Harness::Claude);
