@@ -27,14 +27,14 @@ const SCHEME: &str = "claunch";
 #[cfg_attr(not(windows), allow(dead_code))]
 const LEGACY_SCHEME: &str = "Claude Warm";
 
-const EXE: &str = if cfg!(windows) { "claunch.exe" } else { "claunch" };
+pub(crate) const EXE: &str = if cfg!(windows) { "claunch.exe" } else { "claunch" };
 
 #[cfg(windows)]
 fn fragment_dir() -> PathBuf {
     dirs::data_local_dir().unwrap_or_else(paths::home).join(r"Microsoft\Windows Terminal\Fragments\claunch")
 }
 
-fn install_dir() -> PathBuf {
+pub(crate) fn install_dir() -> PathBuf {
     paths::home().join(".local").join("bin")
 }
 
@@ -87,27 +87,48 @@ fn install_binary() -> anyhow::Result<PathBuf> {
         .context("no se pudo resolver un ejecutable vigente de claunch")?;
     let dir = install_dir();
     let dst = dir.join(EXE);
-    std::fs::create_dir_all(&dir)?;
     if paths::key(&src) != paths::key(&dst) {
-        replace_binary(&src, &dst)?;
-        let a = std::fs::metadata(&src)?.len();
+        install_file(&src)?;
         let b = std::fs::metadata(&dst)?.len();
-        anyhow::ensure!(a == b, "la copia no coincide en tamaño ({a} vs {b} bytes)");
         println!("✓ instalado {} ({} KB)", dst.display(), b / 1024);
     } else {
         println!("· ya se ejecuta desde {}", dst.display());
     }
-    if paths::which(EXE).is_none_or(|p| paths::key(&p) != paths::key(&dst)) {
-        println!("  ⚠ {} no está primero en el PATH", dir.display());
-        #[cfg(not(windows))]
-        println!("    Añade a tu ~/.bashrc o ~/.zshrc:  export PATH=\"$HOME/.local/bin:$PATH\"");
+    warn_if_not_in_path(&dst);
+    Ok(dst)
+}
+
+/// Instala `src` como el claunch de `~/.local/bin`, creando la carpeta si falta.
+pub(crate) fn install_file(src: &Path) -> anyhow::Result<PathBuf> {
+    install_file_in(src, &install_dir())
+}
+
+/// Como [`install_file`], pero en `dir`: separado para probar el reemplazo sin tocar `~/.local/bin`.
+pub(crate) fn install_file_in(src: &Path, dir: &Path) -> anyhow::Result<PathBuf> {
+    let dst = dir.join(EXE);
+    std::fs::create_dir_all(dir)?;
+    if paths::key(src) != paths::key(&dst) {
+        replace_binary(src, &dst)?;
+        let a = std::fs::metadata(src)?.len();
+        let b = std::fs::metadata(&dst)?.len();
+        anyhow::ensure!(a == b, "la copia no coincide en tamaño ({a} vs {b} bytes)");
     }
     Ok(dst)
 }
 
+/// Avisa si el `claunch` que se ejecuta al escribir `claunch` en el PATH no es `dst`.
+pub(crate) fn warn_if_not_in_path(dst: &Path) {
+    if paths::which(EXE).is_none_or(|p| paths::key(&p) != paths::key(dst)) {
+        let dir = dst.parent().unwrap_or_else(|| Path::new("."));
+        println!("  ⚠ {} no está primero en el PATH", dir.display());
+        #[cfg(not(windows))]
+        println!("    Añade a tu ~/.bashrc o ~/.zshrc:  export PATH=\"$HOME/.local/bin:$PATH\"");
+    }
+}
+
 /// Un .exe en uso no se puede sobrescribir, pero sí renombrar.
 #[cfg(windows)]
-fn replace_binary(src: &std::path::Path, dst: &std::path::Path) -> anyhow::Result<()> {
+pub(crate) fn replace_binary(src: &std::path::Path, dst: &std::path::Path) -> anyhow::Result<()> {
     if dst.exists() {
         let old = dst.with_extension("old.exe");
         let _ = std::fs::remove_file(&old);
@@ -120,7 +141,7 @@ fn replace_binary(src: &std::path::Path, dst: &std::path::Path) -> anyhow::Resul
 /// Copia a un temporal y lo renombra encima: un binario en ejecución no se
 /// puede sobrescribir («Text file busy»), pero sí reemplazar.
 #[cfg(not(windows))]
-fn replace_binary(src: &std::path::Path, dst: &std::path::Path) -> anyhow::Result<()> {
+pub(crate) fn replace_binary(src: &std::path::Path, dst: &std::path::Path) -> anyhow::Result<()> {
     use std::os::unix::fs::PermissionsExt;
     let tmp = dst.with_extension(format!("tmp-{}", std::process::id()));
     std::fs::copy(src, &tmp).with_context(|| format!("no se pudo copiar a {}", tmp.display()))?;
@@ -718,6 +739,24 @@ mod tests {
             assert_eq!(g[e], images[k].0, "ancho de la entrada {k}");
             assert_eq!(u32_at(g, e + 8) as usize, icons.get(&id).expect("id del grupo sin RT_ICON").len());
         }
+    }
+
+    #[test]
+    fn install_file_in_copies_and_replaces_the_binary() {
+        let root = std::env::temp_dir().join("claunch-tests").join(format!("install-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let src = root.join("origen");
+        let bin = root.join("bin");
+        std::fs::write(&src, b"version-uno").unwrap();
+        let dst = install_file_in(&src, &bin).unwrap();
+        assert_eq!(dst, bin.join(EXE));
+        assert_eq!(std::fs::read(&dst).unwrap(), b"version-uno");
+        // Reemplazo con otro contenido (con el binario ya existente).
+        std::fs::write(&src, b"version-dos-mas-larga").unwrap();
+        let dst = install_file_in(&src, &bin).unwrap();
+        assert_eq!(std::fs::read(&dst).unwrap(), b"version-dos-mas-larga");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

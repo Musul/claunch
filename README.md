@@ -29,7 +29,7 @@ curl -fsSL https://raw.githubusercontent.com/Musul/claunch/main/install.sh | sh
 
 Listo: abre una terminal nueva y escribe `claunch` (en Windows también tienes el
 perfil **claunch** de Windows Terminal). Para actualizar, vuelve a ejecutar el
-mismo comando.
+mismo comando o escribe `claunch update`.
 
 ### Qué hace en Windows
 
@@ -256,6 +256,9 @@ claunch demo                 # la interfaz con datos de ejemplo (para mostrarla)
 claunch bypass status        # estado del bypass global de permisos de Claude
 claunch bypass on --yes      # activa permissions.defaultMode = bypassPermissions
 claunch bypass off
+claunch update               # última versión publicada en GitHub: descarga, verifica SHA-256 e instala
+claunch update --check       # solo dice si hay una versión nueva
+claunch update --version v0.5.0   # instala o reinstala una release concreta
 claunch setup                # reinstala el ejecutable (y en Windows, los perfiles de Windows Terminal)
 claunch setup --uninstall    # borra los perfiles de Windows Terminal
 ```
@@ -269,6 +272,14 @@ Antes de instalar un binario candidato, `claunch preflight` ejecuta
 comprobaciones CLI locales en un HOME y directorio de datos temporales, con
 salida `PASS`/`FAIL`/`SKIP` y sin instalar ni abrir sesiones reales; el detalle
 está en [docs/preflight.md](docs/preflight.md).
+
+`claunch update` usa las mismas variables que los instaladores:
+`CLAUNCH_REPO=owner/repo` (fork), `CLAUNCH_VERSION=vX.Y.Z` (versión concreta) y
+`CLAUNCH_DOWNLOAD_URL=https://…` (espejo con el binario y su `.sha256`). Si
+GitHub limita las peticiones anónimas, respeta `GH_TOKEN` o `GITHUB_TOKEN`. No
+instala versiones anteriores a la tuya salvo con `--force` o `--version`; si tu
+binario es de desarrollo y va por delante de la última release, lo dice y no
+toca nada.
 
 ### Pantallas
 
@@ -411,6 +422,11 @@ sesión no se aplican: sigue con su modelo y sus permisos.
   con retención de 30 días; tus mensajes se envían al CLI del agente que elijas
   y los historiales se leen de sus almacenes locales. La traducción solo hace
   red si activas `auto_translate` y configuras la clave de Google en el entorno.
+- **Actualizaciones** (`claunch update`): consulta `api.github.com` para ver la
+  última release publicada y descarga el binario de tu plataforma y su `.sha256`
+  desde GitHub (o desde `CLAUNCH_DOWNLOAD_URL` si lo indicas); el SHA-256 se
+  verifica antes de sustituir `~/.local/bin/claunch`. No envía nada tuyo: solo
+  la petición de descarga.
 - Ninguna otra conexión de red. Los archivos `.key` de `~/.claude/sessions` no se abren.
 
 ## Configuración
@@ -551,6 +567,10 @@ demás agentes.
 - **Límites**: un hilo propio lee los registros locales cada minuto, la API de
   Claude cada minuto y `opencode api` cada 5 min; `agy` solo cuando se pide
   ([docs/limites.md](docs/limites.md)).
+- **Actualización**: `claunch update` pide la última release a la API de GitHub
+  (o usa `--version`/`CLAUNCH_VERSION`), descarga el `.zip`/`.tar.gz` de la
+  plataforma y su `.sha256`, compara la versión, verifica el hash y reemplaza el
+  binario de `~/.local/bin` (renombrándolo antes si está en uso en Windows).
 - **Traspaso**: un lector por agente saca del historial los mensajes, las
   respuestas y una línea por herramienta; el Markdown se escribe en segundo
   plano y la sesión nueva se lanza con el primer prompt detrás de sus
@@ -606,7 +626,8 @@ versionan; si cambias el dibujo, regenéralos con
 3. El workflow `release` prueba y compila en Windows y Linux, y publica
    `claunch-windows-x64.zip` y `claunch-linux-x64.tar.gz` (estático, musl) con sus
    `.sha256`. Si uno falla no se publica nada. Desde ese momento los comandos de
-   instalación descargan esa versión.
+   instalación descargan esa versión y `claunch update` la ofrece a quien tenga
+   una anterior.
 
 Para ensayar sin publicar (p. ej. tras tocar `release.yml`): Actions → release →
 *Run workflow*. Compila, empaqueta y verifica los SHA-256, pero no crea la release.
@@ -621,6 +642,7 @@ Para ensayar sin publicar (p. ej. tras tocar `release.yml`): Actions → release
 - `src/launch.rs`: Windows Terminal y `claunch run`.
 - `src/terminal.rs`: Linux, tmux o emulador gráfico.
 - `src/claude_settings.rs`: interruptor del bypass global de Claude.
+- `src/update.rs`: `claunch update` (release de GitHub, SHA-256 y reemplazo del binario).
 - `src/ui/`: interfaz (ratatui + tachyonfx); `demo.rs`, los datos de ejemplo.
 - `install.ps1` / `install.sh`: instaladores de un comando (Windows / Linux).
 - `assets/`: icono del ejecutable (`claunch.ico`, `claunch.res`) y el script que los genera; `build.rs` lo enlaza en Windows.

@@ -20,6 +20,7 @@ mod runtime;
 mod setup;
 mod terminal;
 mod ui;
+mod update;
 mod util;
 
 use std::process::ExitCode;
@@ -55,6 +56,10 @@ uso:
                                 límites y consumo de hoy de todos los agentes
                                 (--agy: pregunta también a Antigravity)
   claunch demo                  la interfaz con datos de ejemplo (para mostrarla)
+  claunch update [--check] [--force] [--version <etiqueta>]
+                                descarga la última versión publicada de GitHub,
+                                verifica su SHA-256 y actualiza ~/.local/bin
+                                (--check: solo dice si hay una versión nueva)
 ";
 
 #[cfg(windows)]
@@ -93,6 +98,7 @@ fn main() -> ExitCode {
         #[cfg(unix)]
         Some("__capture-pty") => runtime::pty::cli(rest),
         Some("usage") => data::limits::cli(rest),
+        Some("update") => update::main(rest),
         Some("snapshot") => report(ui::snapshot(rest)),
         Some("demo") => report(ui::run_demo()),
         Some("-h" | "--help" | "help") => {
